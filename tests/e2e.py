@@ -26,7 +26,12 @@ def inspect(*names):
 
 
 def all_containers():
-    return inspect(*docker('ps','-aq','--no-trunc').split())
+    for _ in range(10):
+        try:
+            return inspect(*docker('ps','-aq','--no-trunc').split())
+        except AssertionError:  # one was removed between the two commands
+            pass
+    raise AssertionError('container list kept changing')
 
 
 def snapshot(rows):
@@ -83,40 +88,55 @@ def inputs():
         api('stacks/'+project+'-missing/start',404,'POST')
 
 
-def inventory():
+def expected(kind):
+    """What Docker's own command line says, in the shape hemodock should report."""
     rows = all_containers()
-    names, groups = {},{}
-    for x in rows:
-        labels = x['Config']['Labels'] or {}
-        group = labels.get(label)
-        running = x['State']['Status']=='running'
-        names[x['Name'][1:]] = (x['State']['Status'],group)
-        if group and labels.get('com.docker.compose.oneoff','').lower()!='true':
-            groups.setdefault(group,[]).append(running)
-    stacks = {k:('running' if all(v) else 'partial' if any(v) else 'stopped',sum(v),len(v)) for k,v in groups.items()}
-    resources = {'images':{x['Image'] for x in rows},
-                 'volumes':{m['Name'] for x in rows for m in x['Mounts'] if 'Name' in m},
-                 'networks':{n for x in rows for n in x['NetworkSettings']['Networks']}}
-    expected = {'ps':names,'stacks':stacks}
-    for kind,used in resources.items():
-        cmd = {'images':('image','ls','--no-trunc','-q'), 'volumes':('volume','ls','-q'),
-               'networks':('network','ls','--format','{{.Name}}')}[kind]
-        found = docker(*cmd).splitlines()
-        if kind=='images':  # newer Docker CLIs leave untagged images out of the plain list
-            found += docker('image','ls','--no-trunc','-q','--filter','dangling=true').splitlines()
-        expected[kind] = {key:key in used for key in found}
-    for kind,want in expected.items():
+    if kind in ('ps','stacks'):
+        names, groups = {},{}
+        for x in rows:
+            labels = x['Config']['Labels'] or {}
+            group = labels.get(label)
+            names[x['Name'][1:]] = (x['State']['Status'],group)
+            if group and labels.get('com.docker.compose.oneoff','').lower()!='true':
+                groups.setdefault(group,[]).append(x['State']['Status']=='running')
+        if kind=='ps':
+            return names
+        return {k:('running' if all(v) else 'partial' if any(v) else 'stopped',sum(v),len(v)) for k,v in groups.items()}
+    if kind=='images':
+        used = {x['Image'] for x in rows}
+        # Newer Docker CLIs leave untagged images out of the plain list.
+        found = [i for extra in ([],['--filter','dangling=true'])
+                 for i in docker('image','ls','--no-trunc','-q',*extra).splitlines()]
+    elif kind=='volumes':
+        used = {m['Name'] for x in rows for m in x['Mounts'] if 'Name' in m}
+        found = docker('volume','ls','-q').splitlines()
+    else:
+        used = {n for x in rows for n in x['NetworkSettings']['Networks']}
+        found = docker('network','ls','--format','{{.Name}}').splitlines()
+    return {key:key in used for key in found}
+
+
+def reported(kind,source):
+    if source=='CLI':
+        return listing(kind)
+    return api('overview')['containers' if kind=='ps' else kind] if kind in ('ps','stacks') else api(kind)
+
+
+def inventory():
+    for kind in ('ps','stacks','images','volumes','networks'):
         with check(kind+' text table'):
             text = cli(kind).stdout
             require(text.strip() and (kind not in ('ps','stacks') or project.encode() in text),'missing table or project')
         for source in ('CLI','HTTP'):
             with check(source+' '+kind+' identity, state/counts or used flags vs docker'):
-                if source=='CLI':
-                    items = listing(kind)
-                elif kind in ('ps','stacks'):
-                    items = api('overview')['containers' if kind=='ps' else kind]
+                # Other work on the machine changes these lists; compare only when Docker's stood still.
+                for _ in range(10):
+                    want = expected(kind)
+                    items = reported(kind,source)
+                    if expected(kind)==want:
+                        break
                 else:
-                    items = api(kind)
+                    raise AssertionError('Docker lists kept changing')
                 key = 'id' if kind=='images' else 'name'
                 if kind in ('ps','stacks'):
                     require([x[key] for x in items]==sorted(want),'wrong names or order')
