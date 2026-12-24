@@ -1,0 +1,68 @@
+/// Decode multiplexed Engine streams and neutralize terminal control characters.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Line {
+    pub at: str
+    pub stream: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Logs {
+    pub name: str
+    pub lines: Vec<Line>
+}
+
+priv fn clean(text: str, multiline: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        let keep = multiline && (c == 10 || c == 9)
+        if !keep && (c < 32 || (c >= 127 && c < 160)) { out.push("?") }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn lines_of(mut out: Vec<Line>, bytes: [u8], stream: str) {
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.lines() {
+        let space = line.find(" ") ?? 0
+        let stamped = space >= 19 && line.byte(4) == '-' && line.byte(10) == 'T'
+        let at = if stamped { line[0..space].clone() } else { "" }
+        let body = if stamped { line[space+1..].clone() } else { line.clone() }
+        out.push(Line { at, stream: stream.clone(), text: body })
+    }
+}
+
+priv fn decode_logs(bytes: [u8], tty: bool) -> Vec<Line> fails { Problem } {
+    let out: Vec<Line> = []
+    if tty { lines_of(mut out, bytes,"out"); return out }
+    let i: u64 = 0
+    while i+8 <= bytes.len() {
+        if (bytes[i] != 1 && bytes[i] != 2) || bytes[i+1] != 0 || bytes[i+2] != 0 || bytes[i+3] != 0 { fail Problem { message: BAD_REPLY } }
+        let n: u64 = 0
+        for k in 4..8 { n = 256*n + bytes[i+k].to_u64() }
+        if i+8+n > bytes.len() { break }
+        lines_of(mut out, bytes[i+8..i+8+n], if bytes[i] == 2 { "err" } else { "out" })
+        i += 8+n
+    }
+    out
+}
+
+priv fn inspect(socket: str, name: str, logs: bool, tail: u64, json: bool) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let id = resolve(records(socket)?, name)?
+    let body = engine(socket,"/containers/$id/json", false)?
+    let row = std.json.Cursor.new(body)
+    if !logs { return std.json.encode(detail(row, name, id)?) }
+    let tty = row.field("Config")?.field("Tty")?.as_bool()?
+    let data = engine(socket,"/containers/$id/logs?stdout=1&stderr=1&timestamps=1&tail=$tail", false)?
+    let lines = decode_logs(data, tty)?
+    if json { return std.json.encode(Logs { name: name.clone(), lines }) }
+    let text = ""
+    for l in lines {
+        if !l.at.is_empty() { text.push("${l.at} ") }
+        text.push("${l.text}\n")
+    }
+    clean(text, true)
+}

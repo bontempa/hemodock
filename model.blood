@@ -1,0 +1,234 @@
+/// Project Engine records onto public summaries and check stack deployment facts.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Summary {
+    pub name: str
+    pub image: str
+    pub state: str
+    pub status: str
+    pub health: Option<str>
+    pub stack: Option<str>
+    pub service: Option<str>
+    pub created: u64
+    pub ports: Vec<str>
+}
+
+pub struct Record {
+    pub summary: Summary
+    pub id: str
+    pub image_id: str
+    pub mounts: Vec<str>
+    pub nets: Vec<str>
+    pub directory: str
+    pub configs: str
+    pub env: Option<str>
+    pub oneoff: bool
+}
+
+@derive(std.Json)
+pub struct Stack {
+    pub name: str
+    pub state: str
+    pub running: u64
+    pub total: u64
+    pub files: Vec<str>
+    pub directory: Option<str>
+    pub deploy_blocked: Option<str>
+}
+
+priv fn alnum(c: u8, stack: bool) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (!stack && c >= 'A' && c <= 'Z')
+}
+
+priv fn valid_name(name: str, stack: bool) -> bool {
+    if name.is_empty() || name.len() > 128 || !alnum(name.byte(0), stack) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !alnum(c, stack) && c != '-' && c != '_' && (stack || c != '.') { return false }
+    }
+    true
+}
+
+priv fn label(row: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(labels) = row.opt_field("Labels")? else { return .None }
+    labels.opt_str("com.docker.compose.$key")?
+}
+
+priv fn networks(row: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    if row.opt_field("NetworkSettings")? is .Some(n) {
+        if n.opt_field("Networks")? is .Some(ns) {
+            let obj = ns
+            while obj.next_field()? is .Some(f) { names.push(f.key_str()?) }
+        }
+    }
+    names
+}
+
+priv fn ports(row: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = row.opt_field("Ports")? else { return out }
+    while list.next_elem()? is .Some(p) {
+        let ip = p.str_or("IP", "")?
+        if ip.contains(":") { ip = "[$ip]" }
+        let host = p.u64_or("PublicPort", 0)?
+        let dest = p.field("PrivatePort")?.as_u64()?
+        let proto = p.str_or("Type", "tcp")?
+        let text = "$dest/$proto"
+        if host > 0 {
+            let prefix = if ip.is_empty() { "" } else { "$ip:" }
+            text = "$prefix$host->$text"
+        }
+        if !out.contains(text) { out.push(text) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn health(row: std.json.Cursor, status: str) -> Option<str> {
+    if status.contains("(healthy)") { return .Some("healthy") }
+    if status.contains("(unhealthy)") { return .Some("unhealthy") }
+    if status.contains("(health: starting)") { return .Some("starting") }
+    row.opt_str("Health") ?? .None
+}
+
+/// Legacy links add aliases such as `/web/db`. Docker drops the name while it removes a container,
+/// which then shows as its short id instead of making the whole list unreadable.
+priv fn own_name(row: std.json.Cursor, id: str) -> str fails { std.json.Bad } {
+    if row.opt_field("Names")? is .Some(list) {
+        for entry in list.decode<Vec<str>>()? {
+            let name = if entry.starts_with("/") { entry[1..].clone() } else { entry.clone() }
+            if !name.is_empty() && !name.contains("/") { return name }
+        }
+    }
+    id[0..std.num.min(id.len(), 12)].clone()
+}
+
+priv fn parse_records(body: [u8]) -> Vec<Record> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(body)
+    let out: Vec<Record> = []
+    while list.next_elem()? is .Some(c) {
+        let id = c.field("Id")?.as_str()?
+        let name = own_name(c, id)?
+        let mounts: Vec<str> = []
+        if c.opt_field("Mounts")? is .Some(items) {
+            let ms = items
+            while ms.next_elem()? is .Some(item) {
+                if item.opt_str("Name")? is .Some(volume) { mounts.push(volume.clone()) }
+            }
+        }
+        let status = c.field("Status")?.as_str()?
+        out.push(Record {
+            id, image_id: c.field("ImageID")?.as_str()?
+            mounts, nets: networks(c)?, directory: label(c,"project.working_dir")? ?? ""
+            configs: label(c,"project.config_files")? ?? "", env: label(c,"project.environment_file")?
+            oneoff: std.text.lower(label(c,"oneoff")? ?? "") == "true"
+            summary: Summary {
+                name, image: c.field("Image")?.as_str()?, state: c.field("State")?.as_str()?
+                health: health(c, status), status, ports: ports(c)?, created: c.field("Created")?.as_u64()?
+                stack: label(c,"project")?, service: label(c,"service")?
+            }
+        })
+    }
+    out.sort_by { a, b => a.summary.name.cmp(b.summary.name) }
+    out
+}
+
+priv fn records(socket: str) -> Vec<Record> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let rows = parse_records(engine(socket,"/containers/json?all=1", false)?) ?? fail Problem { message: BAD_REPLY }
+    for c in rows {
+        if !is_container_id(c.id) || c.summary.name.is_empty() { fail Problem { message: BAD_REPLY } }
+    }
+    rows
+}
+
+priv fn resolve(rows: Vec<Record>, name: str) -> str fails { Problem } {
+    let id = ""
+    for c in rows {
+        if c.summary.name != name { continue }
+        if !id.is_empty() { fail Problem { code: 409, message: "container name is ambiguous" } }
+        if !is_container_id(c.id) { fail Problem { message: BAD_REPLY } }
+        id = c.id.clone()
+    }
+    if id.is_empty() { fail Problem { code: 404, message: "no such container" } }
+    id
+}
+
+priv fn belongs(c: Record, name: str) -> bool {
+    !c.oneoff && (c.summary.stack ?? "") == name
+}
+
+priv fn path_issue(path: str, directory: bool) -> Option<str> needs { std.sys.Fs } {
+    let what = if directory { "working directory" } else { "file" }
+    if path.is_empty() { return .Some("missing $what path") }
+    if !path.starts_with("/") { return .Some("$what is not absolute: $path") }
+    let error = "missing or unreadable $what: $path"
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .Some(error)
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .Some(error)
+    let expected = if directory { std.sys.FileKind.Dir } else { std.sys.FileKind.File }
+    // The virtual test filesystem has no POSIX permission bits.
+    let denied = st.mode != 0 && ((st.mode & 292) == 0 || (directory && (st.mode & 73) == 0))
+    if st.kind != expected || denied { return .Some(error) }
+    .None
+}
+
+/// Compose records several `--env-file` options as one comma separated label.
+priv fn env_files(c: Record) -> Vec<str> {
+    let text = c.env ?? ""
+    if text.is_empty() { return [] }
+    text.split(",")
+}
+
+priv fn blocked(c: Record, files: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if path_issue(c.directory, true) is .Some(msg) { return .Some(msg.clone()) }
+    if files.is_empty() { return .Some("missing config files") }
+    for f in files {
+        if path_issue(f, false) is .Some(msg) { return .Some(msg.clone()) }
+    }
+    for f in env_files(c) {
+        if f != "/dev/null" && path_issue(f, false) is .Some(msg) { return .Some(msg.clone()) }
+    }
+    .None
+}
+
+priv fn stack_info(rows: Vec<Record>, name: str) -> Stack needs { std.sys.Fs } fails { Problem } {
+    let total: u64 = 0
+    let running: u64 = 0
+    let first: u64 = 0
+    let issue: Option<str> = .None
+    for i in 0..rows.len() {
+        let c = rows[i]
+        if !belongs(c, name) { continue }
+        if total == 0 { first = i }
+        total += 1
+        if c.summary.state == "running" { running += 1 }
+        if c.directory != rows[first].directory { issue = .Some("containers disagree on working directory") }
+        if c.configs != rows[first].configs { issue = .Some("containers disagree on config files") }
+        if c.env != rows[first].env { issue = .Some("containers disagree on environment file") }
+    }
+    if total == 0 { fail Problem { code: 404, message: "no such stack" } }
+    let c = rows[first]
+    let files: Vec<str> = []
+    if !c.configs.is_empty() { files = c.configs.split(",") }
+    if issue is .None { issue = blocked(c, files) }
+    Stack { name: name.clone(), running, total, files, deploy_blocked: issue
+        directory: if c.directory.is_empty() { .None } else { .Some(c.directory.clone()) }
+        state: if running == 0 { "stopped" } else if running == total { "running" } else { "partial" }
+    }
+}
+
+priv fn stacks(rows: Vec<Record>) -> Vec<Stack> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Stack> = []
+    let seen: Vec<str> = []
+    for c in rows {
+        let name = c.summary.stack ?? ""
+        if !c.oneoff && !name.is_empty() && !seen.contains(name) {
+            out.push(stack_info(rows, name)?)
+            seen.push(name.clone())
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

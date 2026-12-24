@@ -1,0 +1,94 @@
+/// Socket reads and writes that always finish by a deadline.
+namespace hemodock
+
+/// Waits until `fd` is ready, answering false once `until` (monotonic nanoseconds) passes.
+priv fn ready_by(fd: std.os.Fd, want: std.sys.InterestFlag, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(want))?
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? > 0 { return true }
+    }
+    false
+}
+
+/// Sends everything, answering false if the deadline passes first.
+priv fn send_by(fd: std.os.Fd, tx: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < tx.len() {
+        if !ready_by(fd, .Writable, until)? { return false }
+        at += std.sys.Net.send_from(fd, tx, at)?
+    }
+    true
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? return
+}
+
+priv fn is_container_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub struct Problem { pub message: str, pub code: u64 = 503 }
+const BAD_REPLY: str = "could not understand the Docker reply"
+
+priv fn split_reply(raw: [u8], post: bool) -> Vec<u8> fails { Problem } {
+    let bad = Problem { message: BAD_REPLY }
+    for i in 0..raw.len() {
+        if i + 4 > raw.len() || raw[i] != 13 || raw[i+1] != 10 || raw[i+2] != 13 || raw[i+3] != 10 { continue }
+        let head = std.text.from_utf8_lossy(raw[0..i]).split("\r\n")
+        let first = head[0].split(" ")
+        if first.len() < 2 || (first[0] != "HTTP/1.0" && first[0] != "HTTP/1.1") { fail bad }
+        let body = raw[i+4..].to_vec()
+        for h in head {
+            let line = std.text.lower(h)
+            if line.starts_with("transfer-encoding:") { fail bad }
+            if line.starts_with("content-length:") && (std.num.parse_u64(line[15..].trim()) ?? std.u64.MAX) != body.len() { fail bad }
+        }
+        if post && (first[1] == "204" || first[1] == "304") { return body }
+        if !post && first[1] == "200" { return body }
+        let msg = std.json.Cursor.new(body).str_or("message", BAD_REPLY) ?? BAD_REPLY
+        fail Problem { message: msg }
+    }
+    fail bad
+}
+
+priv fn engine(socket: str, path: str, post: bool) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let raw = try {
+        let until = std.sys.Clock.now() + (if post { 300000000000u64 } else { 5000000000u64 })
+        let fd = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let ask = std.bytes.Bytes.new()
+        let method = if post { "POST" } else { "GET" }
+        ask.push_str("$method $path HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n")
+        let timeout = Problem { message: "Docker timed out" }
+        if !send_by(fd, ask, until)? { fail timeout }
+        let got = std.bytes.Bytes.new()
+        while true {
+            if !ready_by(fd, .Readable, until)? { fail timeout }
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+            if got.len() > 16777216 { fail Problem { message: "Docker reply exceeds 16 MiB" } }
+        }
+        got
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot reach Docker at $socket: ${kind.message()}" }
+        _ => ?
+    }
+    let body = split_reply(raw.view_of(),post)?
+    if !post && !path.contains("/logs?") {
+        let cursor = std.json.Cursor.new(body)
+        cursor.skip_value() ?? fail Problem { message: BAD_REPLY }
+        if !cursor.at_end() { fail Problem { message: BAD_REPLY } }
+    }
+    body
+}

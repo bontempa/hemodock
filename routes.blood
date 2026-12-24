@@ -1,0 +1,91 @@
+/// Authenticated routes; published responses never serialize raw Engine objects.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Overview {
+    pub host: str
+    pub docker: str
+    pub version: str
+    pub actions_allowed: bool
+    pub now: u64
+    pub containers: Vec<Summary>
+    pub stacks: Vec<Stack>
+    pub job: Option<Job>
+}
+
+@derive(std.Json)
+pub struct Login {
+    pub token: str
+}
+
+priv fn overview(s: Server) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let rows = records(s.settings.socket)?
+    let data = engine(s.settings.socket,"/version", false)?
+    let docker = std.json.Cursor.new(data).field("Version")?.as_str()?
+    std.json.encode(Overview { host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(), containers: summaries(rows), stacks: stacks(rows)?, job: s.job.clone() })
+}
+
+priv fn set_cookie(id: str, secure: bool) -> Reply {
+    let age = if id.is_empty() { "0" } else { "43200" }
+    let cookie = "hemodock=$id; HttpOnly; SameSite=Strict; Path=/; Max-Age=$age"
+    if secure { cookie.push("; Secure") }
+    Reply { status: "204 No Content", body: "", cookie }
+}
+
+priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem, std.json.Bad } {
+    let url = req.path.split("?")
+    let path = url[0].clone()
+    let now = wall_seconds()
+    if !req.post {
+        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: PAGE } }
+        if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
+        if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
+    } else if path == "/login" {
+        let login = std.json.decode<Login>(body) ?? return refuse(401,"sign in")
+        if !same(login.token, s.token) { return refuse(401,"sign in") }
+        let id = random_hex()?
+        remember(mut s.sessions, id, now)
+        return set_cookie(id, s.settings.secure)
+    }
+    if !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
+    if path == "/logout" && req.post {
+        for i in 0..s.sessions.len() {
+            if same(s.sessions[i].id, req.cookie) { let _ = s.sessions.try_remove(i); break }
+        }
+        return set_cookie("", s.settings.secure)
+    }
+    let parts = path.split("/")
+    let wrong = refuse(405,"method not allowed")
+    let missing = refuse(404,"not found")
+    if path == "/" || path == "/health" || path == "/version" || path == "/login" || path == "/logout" { return wrong }
+    if parts.len() < 3 || parts[1] != "api" { return missing }
+    let kind = parts[2].clone()
+    if parts.len() == 3 {
+        if req.post { return wrong }
+        if kind == "overview" { return Reply { body: overview(s)? } }
+        if kind == "job" { return Reply { body: std.json.encode(s.job) } }
+        if kind == "images" || kind == "volumes" || kind == "networks" || kind == "history" {
+            return Reply { body: listing(s.settings.socket, s.settings.state, kind)? }
+        }
+        return missing
+    }
+    let stack = kind == "stacks"
+    if !stack && kind != "containers" { return missing }
+    let name = segment(parts[3], stack)?
+    let logs = parts.len() == 5 && parts[4] == "logs"
+    if !stack && (parts.len() == 4 || logs) {
+        if req.post { return wrong }
+        let tail: u64 = 200
+        if logs && url.len() > 1 {
+            if url.len() != 2 || !url[1].starts_with("tail=") { return refuse(400,"invalid query") }
+            tail = number(url[1][5..])
+            if tail == 0 || tail > 5000 { return refuse(400,"invalid tail") }
+        }
+        return Reply { body: inspect(s.settings.socket, name, logs, tail, true)? }
+    }
+    if parts.len() == 5 && is_action(parts[4], stack) {
+        if !req.post { return wrong }
+        return launch(mut s, mut poll, mut slot, stack, name, parts[4])?
+    }
+    missing
+}

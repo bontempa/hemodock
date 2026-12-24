@@ -1,0 +1,236 @@
+/// The browser page: session, inventory, container logs and one job at a time.
+namespace hemodock
+
+const PAGE: str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hemodock</title><style>
+:root{color-scheme:light dark;--bg:#f6f3ee;--ink:#23201c;--dim:#6d665d;--line:#ddd6cb;--card:#fffdf9;--ok:#2f7d6b;--warn:#995c00;--hot:#b8322a}
+@media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#a49b8e;--line:#35302a;--card:#1f1c19;--ok:#62c2aa;--warn:#e5a443;--hot:#f0776c}}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0;overflow-wrap:anywhere}
+main{max-width:1180px;padding:24px 16px 60px;margin:auto}h1,h2,h3,p,pre{margin:0}h1{font-size:24px;letter-spacing:-.6px}h2{font-size:19px}h3{font-size:16px}
+.dim,dt,small{color:var(--dim)}.ok{color:var(--ok)}.warn{color:var(--warn)}.hot,[role=alert]{color:var(--hot)}
+button,input,select,.panel,dialog,pre{background:var(--card);border:1px solid var(--line);border-radius:6px;color:inherit}
+button,input,select{font:inherit;padding:6px 11px;min-height:34px;max-width:100%}button,select,label,summary{cursor:pointer;touch-action:manipulation}button,select{font-size:14px;font-weight:500}button:disabled{cursor:not-allowed;color:var(--dim);background:var(--bg)}button:hover:enabled{border-color:var(--dim)}button:active:enabled{background:var(--bg);color:var(--ink)}:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.primary,nav [aria-current]{background:var(--ink);color:var(--card);border-color:var(--ink)}.primary:hover:enabled,nav [aria-current]:hover{background:var(--dim)}
+.row,header,nav,.actions,.members{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.push,.actions{margin-left:auto}header{gap:8px 18px;margin-bottom:20px}
+nav{gap:4px;border-bottom:1px solid var(--line);padding-bottom:14px}nav button{background:none;border-color:transparent}nav button:hover:enabled{border-color:var(--line)}nav span{margin-left:7px;opacity:.8;font-weight:400}
+#tools{margin:18px 0 12px}#filter{width:280px;margin-left:auto}#summary{font-size:14px;margin-left:6px}
+.panel{padding:16px}.panel+.panel,aside,.notice:not(:empty),#readonly{margin-top:12px}.notice:not(:empty){border-left:3px solid currentColor;padding:5px 12px}
+.item{display:grid;grid-template-columns:minmax(0,1fr) 196px 280px;gap:6px 18px;align-items:center}.path,.meta,.reason,.members{grid-column:1/-1}.path,.meta,.reason{font-size:14px}.path,.meta{color:var(--dim)}.actions{gap:6px}.actions:empty{display:none}.reason:empty{display:none}
+.dot:before{content:"";display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;margin-right:7px;vertical-align:2px}
+.members{border-top:1px solid var(--line);margin-top:6px;padding-top:10px;gap:6px 20px}.link{padding:2px 0;background:none;border:0;border-radius:0;min-height:26px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:4px;text-align:left}.link:hover{color:var(--ok);text-decoration-color:currentColor}h3 .link{font:inherit}.members button{color:var(--ink)}.members small{margin-left:6px;font-size:13px}
+.record{display:grid;grid-template-columns:minmax(0,2fr) 1fr 1.4fr 100px;align-items:center;gap:6px 14px}.record span{font-size:14px;white-space:pre-line}.record+.record{margin-top:-1px;border-radius:0}.record:first-child{border-bottom-left-radius:0;border-bottom-right-radius:0}.record:last-child{border-radius:0 0 6px 6px}
+summary{padding:6px 0;font-weight:500;width:fit-content}summary::marker{color:var(--dim)}pre{padding:10px;background:var(--bg);white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;overflow:auto;max-height:30vh}#job{border-left:4px solid var(--ok)}#job.failed{border-left-color:var(--hot)}#job details{margin-top:4px}
+dialog{width:min(460px,94vw);padding:20px;overscroll-behavior:contain}dialog::backdrop{background:#17151388}dialog p{margin:10px 0 20px}dialog .row{justify-content:flex-end}#inspect{width:min(900px,96vw);max-height:92dvh}#inspect h2{flex:1}#inspect summary{margin:10px 0}dl{display:grid;grid-template-columns:145px 1fr;gap:6px;margin:8px 0}dd{margin:0;white-space:pre-wrap}#logs{height:40vh;max-height:none;margin-top:10px}#logs div{padding:2px 0;border-bottom:1px solid var(--line)}#logs b{margin-right:8px}#logs time{color:var(--dim);margin-right:8px}.logbar{border-top:1px solid var(--line);padding-top:14px;margin-top:12px}label.row{font-size:14px}input[type=checkbox]{width:16px;height:16px;min-height:0;accent-color:var(--ok)}
+form{max-width:360px;margin:15vh auto}form.panel{padding:24px}form label{display:block;margin-top:20px}form input,form button{display:block;width:100%;margin-top:8px;min-height:42px}form button{margin-top:16px}
+@media(max-width:800px),(pointer:coarse){button,select,input,summary,.link,label.row{min-height:42px}summary{padding:10px 0}.actions button{min-width:48px}}
+@media(max-width:800px){main{padding:14px 12px 36px}.item,.record{grid-template-columns:1fr auto;gap:6px 10px}.actions{grid-column:1/-1;margin:4px 0 0}.item .actions{order:4}.reason{order:5}.members{gap:0 14px;padding-top:4px}.panel,dialog{padding:12px}.record span:nth-child(3){grid-column:1/-1}.record span:last-child{grid-row:1;grid-column:2}.record span:nth-child(2){grid-column:1/-1}nav{display:grid;grid-template-columns:1fr 1.3fr 1fr;gap:3px}nav button{padding:4px 1px;font-size:13px}nav span{margin-left:4px}header{gap:6px 10px;margin-bottom:12px}#machine{order:3;width:100%;font-size:14px}#state{font-size:13px}#tools{margin:12px 0}#filter{width:100%}input,select{font-size:16px}dl{display:block}dt{margin-top:10px}#inspect .push{margin-left:0}#inspect{padding:12px}#logs{font-size:12px}.logbar h3{margin-right:auto}.logbar{gap:6px}#inspect #tail{margin-left:auto}.members{display:grid;grid-template-columns:1fr 1fr}.members small{display:block;margin:0}.members .link{padding:6px 0;text-decoration:none}.members .link span{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}.item>div:nth-child(2){max-width:150px;text-align:right}#summary{margin-left:auto}.actions button{flex:1;padding:5px 7px}}
+</style></head><body><main>
+<noscript>Turn on JavaScript to use hemodock.</noscript>
+<form id="login" class="panel" hidden><h1>hemodock</h1><label for="token">Access token</label><input id="token" type="password" autocomplete="current-password" required><p class="notice" role="alert" id="denied"></p><button class="primary">Sign in</button></form>
+<div id="app"><header><h1>hemodock</h1><div id="machine" class="row"><strong id="host"></strong><span class="dim" id="engine"></span></div><span class="push dim" id="state" role="status">connecting</span><button id="logout" hidden>Sign out</button></header>
+<p class="notice" role="alert" id="offline"></p>
+<div id="board" hidden><nav aria-label="Views" id="views"></nav>
+<p class="dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
+<aside class="panel" id="job" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button class="push" id="dismiss">Dismiss</button></div><details id="output"><summary>Output</summary><pre tabindex="0" id="transcript"></pre></details><p class="notice" role="alert" id="joberror"></p></aside>
+<p class="notice" role="alert" id="error"></p><div id="tools" class="row"><h2 id="title"></h2><span id="summary" class="dim"></span><input id="filter" type="search" aria-label="Filter" autocomplete="off" spellcheck="false"></div>
+<p class="notice" role="alert" id="listError"></p><div id="list"></div><p id="empty" class="dim" role="status"></p></div></div>
+<dialog id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>
+<dialog id="inspect" aria-labelledby="name"><div class="row"><h2 id="name"></h2><button id="close" autofocus>Close</button></div><p id="status" class="dim"></p><p role="alert" id="detailError"></p>
+<details id="facts"><summary>Container details</summary><dl id="fields"></dl></details><small>Environment values are hidden.</small>
+<div class="row logbar"><h3>Logs</h3><select id="tail" aria-label="Log lines" class="push"><option value="100">100 lines</option><option value="200" selected>200 lines</option><option value="1000">1000 lines</option></select><button id="refresh">Refresh</button><label class="row"><input type="checkbox" id="auto">Refresh every 3 s</label></div>
+<p id="logError" role="alert"></p><pre id="logs" tabindex="0" aria-label="Container logs"></pre></dialog>
+<script>
+(()=>{
+'use strict';
+const $=id=>document.getElementById(id), cap=s=>s.charAt(0).toUpperCase()+s.slice(1), date=t=>new Date(t*1000).toLocaleString();
+function text(node,value){const s=String(value??'');if(node.textContent!==s)node.textContent=s}
+function el(tag,value,cls){const e=document.createElement(tag);text(e,value);if(cls)e.className=cls;return e}
+function button(label,fn,cls){const b=el('button',label,cls);b.onclick=fn;return b}
+const views=['stacks','containers','images','volumes','networks','history'],tabs={},filter=$('filter'),list=$('list'),inspect=$('inspect'),logs=$('logs'),ask=$('ask');
+let data={},view='',session=0,signed=true,online=false,loading=false,posting=false,job=null,dismissed=null,revision=0,checking=false;
+const busy=()=>posting||job?.state==='running';
+function signIn(message){
+ for(const id of ['host','engine','name','status','result'])text($(id),'');
+ session++; signed=false; online=false; data={};job=dismissed=null;revision++;ask.close();inspect.close();
+ $('app').hidden=$('board').hidden=$('job').hidden=$('logout').hidden=true;
+ list.replaceChildren();logs.replaceChildren();$('fields').replaceChildren();filter.value='';
+ for(const id of ['error','offline','listError','transcript','joberror'])text($(id),'');
+ $('login').hidden=false;text($('denied'),message);$('token').value='';$('token').focus();
+}
+async function api(path,body){
+ const key=session,options={redirect:'error',signal:AbortSignal.timeout(12000)};
+ if(body)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json','X-Hemodock':'1'},body:JSON.stringify(body)});
+ let r,v;
+ try{r=await fetch(path,options);v=r.status===204?null:await r.json()}catch{if(r?.status!==401)throw Error('Cannot reach hemodock. Try again.')}
+ if(key!==session)throw Error('');
+ if(r.status===401){signIn(path==='/login'?'That token was not accepted.':$('board').hidden?'':'Sign in again.');throw Error('')}
+ if(!r.ok)throw Error(v?.error||'Request failed.');return v;
+}
+$('login').onsubmit=async e=>{
+ e.preventDefault();const b=e.currentTarget.querySelector('button');b.disabled=true;
+ try{const request=api('/login',{token:$('token').value});$('token').value='';await request;
+ signed=true;$('login').hidden=true;$('app').hidden=false;connection('connecting');poll();
+ }catch(err){if(err.message)text($('denied'),err.message)}finally{b.disabled=false}
+};
+$('logout').onclick=async()=>{try{await api('/logout',{});signIn('')}catch(e){if(signed)text($('error'),e.message)}};
+for(const v of views){const b=button(cap(v),()=>{location.hash=v});b.append(el('span','–'));tabs[v]=b;$('views').append(b)}
+function change(){
+ ask.close();inspect.close();
+ const hash=location.hash.slice(1);view=views.includes(hash)?hash:'stacks';if(view!==hash)history.replaceState(null,'','#'+view);
+ for(const v of views){tabs[v].removeAttribute('aria-current');if(v===view)tabs[v].setAttribute('aria-current','page')}
+ text($('title'),cap(view));text($('error'),'');filter.value='';filter.placeholder='Filter '+view+'…';list.replaceChildren();render();
+}
+onhashchange=change;filter.oninput=render;
+function connection(state,msg=''){
+ online=state==='connected';text($('state'),state);$('state').className='push dot '+(online?'ok':'warn');text($('offline'),msg);lock();
+}
+function lock(){for(const b of document.querySelectorAll('.actions button,#accept'))b.disabled=!online||busy()||!!b.blocked}
+function actions(box,x,kind){
+ const options=[];
+ if(['stopped','partial','exited','created'].includes(x.state))options.push('start');
+ if(['partial','running','restarting'].includes(x.state))options.push('stop','restart');
+ if(kind==='stack')options.push('deploy');
+ if(!data.actions_allowed)return;
+ for(const a of options){const b=button(cap(a),()=>confirmAction(a,kind,x.name));b.blocked=a==='deploy'&&x.deploy_blocked;b.setAttribute('aria-label',cap(a)+' '+x.name);box.append(b)}
+}
+function confirmAction(a,kind,name){
+ if(busy()||!online)return;
+ if(a==='start')return run(a,kind,name);
+ text($('question'),`${cap(a)} ${kind} “${name}”?`);
+ text($('effect'),a==='deploy'?'Deploy pulls the newest images, then runs docker compose up with the files on disk, which can replace containers and start services that were off.':kind==='stack'?`This will ${a} the services in this stack.`:`This will ${a} the container.`);
+ text($('accept'),cap(a));$('accept').onclick=()=>{ask.close();run(a,kind,name)};ask.showModal();
+}
+$('cancel').onclick=()=>ask.close();
+async function run(a,kind,name){
+ if(!online||busy()||!data.actions_allowed)return;
+ posting=true;revision++;lock();text($('error'),'');const key=session;
+ try{const j=await api(`/api/${kind}s/${encodeURIComponent(name)}/${a}`,{});dismissed=null;showJob(j)}
+ catch(e){if(key===session)text($('error'),e.message)}finally{posting=false;revision++;lock();if(signed){scrollTo(0,0);poll()}}
+}
+function showJob(j){
+ if(!j||dismissed===j.id&&j.state!=='running')return;
+ if(j.state==='running')dismissed=null;
+ if(job?.id!==j.id)$('output').open=false;
+ job=j;$('job').hidden=false;const running=j.state==='running';$('dismiss').hidden=running;
+ $('job').classList.toggle('failed',j.state==='failed');
+ text($('result'),`${cap(j.action)} ${j.kind} “${j.target}” · ${j.state==='ok'?'done':j.state}`);
+ text($('elapsed'),j.seconds+' s');text($('transcript'),j.output||'No output yet.');text($('joberror'),'');lock();
+}
+$('dismiss').onclick=()=>{dismissed=job.id;job=null;$('job').hidden=true;filter.focus()};
+async function checkJob(){
+ if(document.hidden||!signed||checking||job?.state!=='running')return;
+ checking=true;const key=session,rev=revision;
+ try{const j=await api('/api/job');if(key!==session||rev!==revision)return;
+ if(!j){text($('result'),`${cap(job.action)} ${job.kind} “${job.target}” · unknown`);text($('joberror'),'Job no longer available. Check history.');job.state='unknown';$('dismiss').hidden=false;lock()}
+ else{showJob(j);if(j.state!=='running'){revision++;poll()}}
+ }catch(e){if(key===session)text($('joberror'),e.message)}finally{checking=false}
+}
+const tone=s=>['healthy','running','ok'].includes(s)?'ok':['unhealthy','failed','dead'].includes(s)?'hot':['partial','starting','restarting'].includes(s)?'warn':'dim';
+function mark(node,state,label=state){node.className='dot '+tone(state);text(node,label)}
+// Reconcile by identity, leaving unchanged nodes and their selections in place.
+function sync(parent,items,key,make,update){
+ const old=new Map(Array.from(parent.children,n=>[n.key,n]));let next=parent.firstChild;
+ for(const item of items){const k=key(item),node=old.get(k)||make(item);old.delete(k);node.key=k;update(node,item);
+ if(node!==next)parent.insertBefore(node,next);next=node.nextSibling}
+ for(const n of old.values())n.remove();
+}
+function member(c){return button('',()=>openDetails(c.name),'link')}
+function makeItem(x){
+ const n=el('section','','panel item'),h=el('h3');if(view==='containers')h.append(member(x));
+ n.append(h,el('div'),el('div','','actions'),el('div','','path'),el('div','','meta'),el('div','','warn reason'),el('div','','members'));return n;
+}
+function item(n,x){
+ const [h,state,box,path,meta,reason,members]=n.children,stack=view==='stacks';
+ text(stack?h:h.firstChild,x.name);
+ if(stack){mark(state,x.state,`${x.state} · ${x.running}/${x.total}`);text(path,x.directory||'No directory recorded');
+ text(reason,x.deploy_blocked?'Deploy unavailable: '+x.deploy_blocked:'');
+ sync(members,x.children,c=>c.name,member,(b,c)=>{
+ if(!b.firstChild)b.append(el('span',c.name),el('small'));
+ const s=c.health||c.state;text(b.lastChild,s);b.lastChild.className=tone(s);
+ });members.hidden=!x.children.length;meta.hidden=true;
+ }else{members.hidden=true;mark(state,x.health==='unhealthy'?'unhealthy':x.state,x.state+(x.health?' · '+x.health:''));
+ text(path,x.image);text(meta,`Stack: ${x.stack||'none'}   ·   Ports: ${x.ports.join(', ')||'none'}`)}
+ const stamp=JSON.stringify([data.actions_allowed,x.state,x.deploy_blocked]);
+ if(box.stamp!==stamp){box.stamp=stamp;box.replaceChildren();actions(box,x,stack?'stack':'container')}
+}
+function size(b){let i=0;while(b>=1000&&i<5){b/=1000;i++}return b.toFixed(i?1:0)+' '+['B','KB','MB','GB','TB','PB'][i]}
+function makeRecord(){const n=el('section','','panel record');n.append(el('strong'),el('span','','dim'),el('span','','dim'),el('span'));return n}
+function record(n,x){
+ const [a,b,c,d]=n.children;
+ if(view==='history'){text(a,`${cap(x.action)} ${x.kind} “${x.target}”`);text(b,x.source+' · '+x.seconds+' s');text(c,date(x.at));mark(d,x.ok?'ok':'failed');return}
+ if(view==='images'){text(a,x.tags.join(', ')||x.id);a.title=x.id;text(b,size(x.size));text(c,'Created '+date(x.created))}
+ else{text(a,x.name);text(b,x.driver+(x.internal?' · internal':''));text(c,x.stack?'Stack: '+x.stack:'No stack')}
+ mark(d,x.used?'in use':'unused');d.className=x.used?'dot ok':'dot dim';
+}
+function render(){
+ if(!view)return;
+ for(const v of views)text(tabs[v].lastChild,data[v]?.length??'–');
+ text($('listError'),data[view+'Error']||'');
+ const q=filter.value.trim().toLowerCase(),all=data[view],primary=['containers','stacks'].includes(view);
+ const rows=(all||[]).filter(x=>!q||JSON.stringify(Object.values(x)).toLowerCase().includes(q)||(!primary&&(view==='history'?(x.ok?'ok':'failed'):(x.used?'in use':'unused')).includes(q)));
+ text($('summary'),!all?'':q?`${rows.length} of ${all.length}`:primary?`${all.filter(x=>x.state==='running').length} running`:'');
+ text($('empty'),!all?(data[view+'Error']?'':'Loading…'):!rows.length?(q?'No matches.':'No '+view+'.'):'');
+ sync(list,rows,x=>view==='history'?x:x.name??x.id,primary?makeItem:makeRecord,primary?item:record);lock();
+}
+let again=false,inventory=false,refreshInventory=false;
+async function poll(){
+ if(document.hidden||!signed)return;if(loading){again=true;return}
+ loading=true;const key=session,rev=revision;
+ try{
+ const o=await api('/api/overview');if(key!==session)return;
+ Object.assign(data,o);const groups=new Map(o.stacks.map(s=>[s.name,s.children=[]]));
+ for(const c of o.containers)groups.get(c.stack)?.push(c);
+ $('board').hidden=$('logout').hidden=false;$('readonly').hidden=o.actions_allowed;
+ text($('host'),o.host);text($('engine'),'Docker '+o.docker);connection('connected');
+ if(!posting&&rev===revision&&job?.state!=='running')showJob(o.job);
+ if(!o.actions_allowed||busy())ask.close();
+ render();loadInventory(key);
+ }catch(e){if(key===session)connection('not updating',e.message)}finally{loading=false;if(again){again=false;poll()}}
+}
+async function loadInventory(key){
+ if(inventory){refreshInventory=true;return}inventory=true;
+ try{
+ // Serialize inventory reads to avoid queueing several calls on the host.
+ for(const v of new Set([view,...views.slice(2)])){
+ if(document.hidden||key!==session)break;if(views.indexOf(v)<2)continue;
+ try{const items=await api('/api/'+v);if(key!==session)return;
+ if(v!=='history'||JSON.stringify(items)!==JSON.stringify(data[v]))data[v]=items;data[v+'Error']='';
+ }catch(e){if(key!==session)return;data[v+'Error']=e.message}
+ if(v===view)render();else text(tabs[v].lastChild,data[v]?.length??'–');
+ }
+ }finally{inventory=false;if(refreshInventory&&signed&&online){refreshInventory=false;loadInventory(session)}}
+}
+let detail=0,logRequest=0,fetching=false;
+function url(name){return '/api/containers/'+encodeURIComponent(name)}
+async function openDetails(name){
+ const key=++detail;const c=data.containers.find(c=>c.name===name);
+ text($('name'),name);text($('status'),[c.status,c.service,'Created '+date(c.created)].filter(Boolean).join(' · '));
+ $('auto').checked=false;$('facts').open=false;text($('fields'),'Loading…');text($('detailError'),'');text($('logError'),'');
+ logs.replaceChildren();inspect.showModal();inspect.scrollTop=0;loadLogs();
+ try{const f=await api(url(name));if(key!==detail||!inspect.open)return;
+ const fields={'State':f.state,'Container ID':f.id,'Image':f.image,'Image ID':f.image_id,'Started':f.started,'Finished':f.finished,'Exit code':f.exit_code,'Restart policy':f.restart_policy,'Restarts':f.restarts,'Command':f.command.join(' '),'Mounts':f.mounts.map(m=>`${m.source} → ${m.target} (${m.writable?'writable':'read-only'})`).join('\n'),'Networks':f.networks.join(', '),'Environment':f.environment.join(', ')};
+ $('fields').replaceChildren();for(const [label,value] of Object.entries(fields))$('fields').append(el('dt',label),el('dd',value===''?'—':value));
+ }catch(e){if(key===detail){text($('fields'),'');text($('detailError'),e.message)}}
+}
+$('close').onclick=()=>inspect.close();
+async function loadLogs(auto=false){
+ if(!inspect.open||document.hidden||auto&&fetching)return;
+ const id=++logRequest;fetching=true;
+ try{const r=await api(url($('name').textContent)+'/logs?tail='+$('tail').value);if(id!==logRequest||!inspect.open)return;
+ text($('logError'),'');const bottom=logs.scrollHeight-logs.scrollTop-logs.clientHeight<3;
+ const sel=getSelection();if(auto&&!sel.isCollapsed&&logs.contains(sel.anchorNode))return;
+ const lines=r.lines.length?r.lines:[{text:'No log lines.'}];
+ sync(logs,lines.map((l,i)=>({...l,i})),l=>l.i,()=>{const n=el('div');n.append(el('time'),el('b'),el('span'));return n},(n,l)=>{
+ const [time,stream,msg]=n.children;text(time,l.at);time.hidden=!l.at;text(stream,!l.stream?'':l.stream==='err'?'stderr':'stdout');stream.className=l.stream==='err'?'hot':'ok';text(msg,l.text);
+ });if(bottom)logs.scrollTop=logs.scrollHeight;
+ }catch(e){if(id===logRequest)text($('logError'),e.message)}finally{if(id===logRequest)fetching=false}
+}
+$('refresh').onclick=$('tail').onchange=()=>loadLogs();
+setInterval(()=>{if($('auto').checked)loadLogs(true)},3000);
+setInterval(checkJob,1000);setInterval(poll,5000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll();checkJob();if($('auto').checked)loadLogs(true)}});
+change();poll();
+})();
+</script></body></html>"##

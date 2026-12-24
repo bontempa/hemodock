@@ -1,0 +1,154 @@
+namespace hemodock
+
+
+priv fn sample_record() -> Record fails { std.json.Bad } {
+    let rows = parse_records(std.bytes.of_str(r##"[{"Id":"short","Names":["/db"],"Created":42,"Image":"example","ImageID":"sha256:abc","State":"running","Status":"Up (healthy)","Ports":null,"Mounts":null,"Extra":[{}],"Labels":{"com.docker.compose.project":"sample","com.docker.compose.service":"db","com.docker.compose.project.working_dir":"/work","com.docker.compose.project.config_files":"/work/a,/work/b"}}]"##))?
+    rows[0].clone()
+}
+
+test "names permit only exact ASCII alphabets and length" {
+    assert valid_name("Ab.9_1-",false)
+    assert valid_name("abc-123_",true)
+    assert !valid_name("Ab",true) && !valid_name("a.b",true)
+    assert valid_name(std.text.repeat("x",128),true)
+    assert !valid_name(std.text.repeat("x",129),false)
+    for name in ["","/x","../x","-x","_x","x y","x%2F","x\n"] { assert !valid_name(name,false) }
+    assert segment("db%2D1",false)? == "db-1"
+    assert !(try segment("db%252D1",false)).is_ok()
+    assert !(try segment("db%2fstart",false)).is_ok()
+}
+
+test "container parsing, null ports, exact id and duplicate refusal" {
+    let c = sample_record()?
+    assert c.summary.name == "db" && c.summary.service == .Some("db")
+    assert c.summary.health == .Some("healthy") && c.summary.ports.is_empty()
+    assert !(try resolve([c.clone()],"db")).is_ok()
+    c.id = std.text.repeat("ef",32)
+    assert resolve([c.clone()],"db")? == c.id
+    assert !(try resolve([c.clone()],"d")).is_ok()
+    assert !(try resolve([c.clone(),c.clone()],"db")).is_ok()
+}
+
+test "published and exposed ports are sorted and deduplicated" {
+    let obj = std.json.Cursor.new(std.bytes.of_str(r##"{"Ports":[{"PrivatePort":80,"PublicPort":8080,"IP":"127.0.0.1"},{"PrivatePort":22},{"PrivatePort":22},{"PrivatePort":53,"IP":"::","PublicPort":53,"Type":"udp"}]}"##))
+    let values = ports(obj)?
+    assert std.text.join(values,",") == "127.0.0.1:8080->80/tcp,22/tcp,[::]:53->53/udp"
+}
+
+test "stack state excludes one-off containers" {
+    provide { std.sys.MemFs } {
+        let a = sample_record()?
+        let b = a.clone()
+        b.summary.state = "exited"
+        let c = b.clone()
+        c.oneoff = true
+        c.configs = "elsewhere"
+        let group = stacks([a.clone(),b.clone(),c.clone()])?
+        assert group.len() == 1 && group[0].state == "partial"
+        assert group[0].running == 1 && group[0].total == 2 && group[0].files.len() == 2
+        assert stack_info([a.clone(),c.clone()],"sample")?.state == "running"
+        assert stack_info([b.clone()],"sample")?.state == "stopped"
+        assert stacks([c])?.is_empty()
+    }
+}
+
+test "deployment refuses all conflicting labels including absent environment" {
+    provide { std.sys.MemFs } {
+        let a = sample_record()?
+        let b = a.clone()
+        b.directory = "/other"
+        assert stack_info([a.clone(),b.clone()],"sample")?.deploy_blocked == .Some("containers disagree on working directory")
+        b = a.clone()
+        b.configs = "/other"
+        assert stack_info([a.clone(),b.clone()],"sample")?.deploy_blocked == .Some("containers disagree on config files")
+        b = a.clone()
+        b.env = .Some("/file")
+        assert stack_info([a,b],"sample")?.deploy_blocked == .Some("containers disagree on environment file")
+    }
+}
+
+test "deployment refuses missing, relative or wrong-kind paths" {
+    provide { std.sys.MemFs } {
+        assert path_issue("",true) is .Some(_)
+        assert path_issue("relative",true) == .Some("working directory is not absolute: relative")
+        assert path_issue("compose.yaml",false) == .Some("file is not absolute: compose.yaml")
+        assert path_issue("/gone",false) is .Some(_)
+        assert path_issue("/gone",true) is .Some(_)
+        std.sys.Fs.create_dir("/work")?
+        assert path_issue("/work",false) is .Some(_)
+        let c = sample_record()?
+        assert blocked(c,[]) is .Some(_)
+    }
+}
+
+test "resource references use IDs, mount names and network keys" {
+    let c = sample_record()?
+    c.mounts.push("data")
+    c.nets.push("local")
+    let images = resources("images",std.bytes.of_str(r##"[{"Id":"sha256:abc","Size":12,"Created":10,"RepoTags":null}]"##),[c.clone()])?
+    assert images.contains("\"used\":true") && images.contains("\"tags\":[]")
+    assert resources("volumes",std.bytes.of_str(r##"{"Volumes":null}"##),[c.clone()])? == "[]"
+    assert resources("volumes",std.bytes.of_str(r##"{"Volumes":[{"Name":"data","Driver":"local"}]}"##),[c.clone()])?.contains("\"used\":true")
+    assert resources("networks",std.bytes.of_str(r##"[{"Name":"local","Driver":"bridge","Internal":false}]"##),[c])?.contains("\"used\":true")
+}
+
+test "inspect projection omits environment values" {
+    let row = std.json.Cursor.new(std.bytes.of_str(r##"{"Config":{"Env":["KEY=not-for-output=abc","EMPTY="],"Image":"one"},"Image":"id","State":{"Status":"running","StartedAt":"now","FinishedAt":"","ExitCode":0},"Path":"app","Args":null,"HostConfig":{"RestartPolicy":{"Name":"no"}},"RestartCount":2,"Mounts":null,"NetworkSettings":{"Networks":{"lan":{}}}}"##))
+    let info = detail(row,"test","id")?
+    assert std.text.join(info.environment,",") == "KEY,EMPTY"
+    assert !std.json.encode(info).contains("not-for-output")
+    assert info.networks[0] == "lan"
+}
+
+test "all recorded deploy files must pass before compose can run" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/work")?
+        let c = sample_record()?
+        let files: Vec<str> = ["/work/a","/work/b"]
+        assert blocked(c,[]) == .Some("missing config files")
+        assert blocked(c,files) == .Some("missing or unreadable file: /work/a")
+        std.sys.Fs.write("/work/a",[])?
+        assert blocked(c,files) == .Some("missing or unreadable file: /work/b")
+        std.sys.Fs.write("/work/b",[])?
+        assert blocked(c,files) is .None
+        c.env = .Some("relative.env")
+        assert blocked(c,files) == .Some("file is not absolute: relative.env")
+        c.env = .Some("/work/env")
+        assert blocked(c,files) == .Some("missing or unreadable file: /work/env")
+        std.sys.Fs.write("/work/env",[])?
+        assert blocked(c,files) is .None
+        c.directory = "/work/a"
+        assert blocked(c,files) == .Some("missing or unreadable working directory: /work/a")
+    }
+}
+
+priv fn name_from(text: str) -> str fails { std.json.Bad } {
+    own_name(std.json.Cursor.new(std.bytes.of_str(text)), "0123456789abcdef")?
+}
+
+test "a link alias is skipped and a nameless container keeps a short id" {
+    assert name_from("{\"Names\":[\"/web/db\",\"/db\"]}")? == "db"
+    assert name_from("{\"Names\":[]}")? == "0123456789ab"
+    assert name_from("{\"Names\":null}")? == "0123456789ab"
+    assert !(try name_from("{\"Names\":7}")).is_ok()
+}
+
+test "several environment files are checked one by one and the null device is allowed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        for f in ["/work/a", "/work/b", "/work/one.env"] { std.sys.Fs.write(f, std.bytes.of_str("x"))? }
+        let c = sample_record()?
+        c.env = .Some("/dev/null")
+        assert stack_info([c.clone()], "sample")?.deploy_blocked is .None
+        c.env = .Some("/work/one.env,/work/two.env")
+        assert env_files(c).len() == 2
+        assert stack_info([c.clone()], "sample")?.deploy_blocked == .Some("missing or unreadable file: /work/two.env")
+    }
+}
+
+test "table cells are readable" {
+    assert size_text(999) == "999 B" && size_text(1000) == "1.0 KB" && size_text(144055520) == "144.0 MB"
+    assert date_text(0) == "1970-01-01 00:00 UTC" && date_text(std.u64.MAX) == "-"
+    let out = table("images", "[{\"id\":\"sha256:${std.text.repeat("ab", 32)}\",\"tags\":[],\"size\":2500000,\"created\":60,\"used\":true}]")?
+    assert out.contains("abababababab  -     2.5 MB  1970-01-01 00:01 UTC  yes")
+}

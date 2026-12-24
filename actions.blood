@@ -1,0 +1,71 @@
+/// Run one exact, freshly resolved action. Compose never receives a shell string.
+namespace hemodock
+
+priv fn is_action(action: str, stack: bool) -> bool {
+    action == "start" || action == "stop" || action == "restart" || (stack && action == "deploy")
+}
+
+priv fn command(program: str, args: Vec<str>, socket: str, timeout: u64) -> std.sys.Command needs { std.sys.Env } {
+    let env: Vec<str> = ["DOCKER_HOST=unix://$socket", "COMPOSE_ANSI=never"]
+    if program != "docker" { env.push("HEMODOCK_SOURCE=web") }
+    for (k, v) in std.sys.Env.vars() {
+        if k != "DOCKER_HOST" && k != "DOCKER_CONTEXT" && k != "HEMODOCK_SOURCE" && k != "COMPOSE_ANSI" { env.push("$k=$v") }
+    }
+    std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: timeout }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false
+}
+
+priv fn compose(socket: str, args: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail Problem { message: "Compose timed out" } }
+    let result = std.sys.Process.run_status(command("docker", args, socket, until-now)) ?? fail Problem { message: "could not run docker compose" }
+    emit(clean(result.stdout, true))
+    if result.timed_out { fail Problem { message: "Compose timed out" } }
+    if result.status != .Code(0) { fail Problem { message: "docker compose failed" } }
+}
+
+priv fn perform(socket: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let rows = records(socket)?
+    if !stack {
+        let id = resolve(rows, name)?
+        let _ = engine(socket,"/containers/$id/$action", true)?
+        emit("$name: $action succeeded\n")
+        return
+    }
+    let info = stack_info(rows, name)?
+    let args: Vec<str> = ["compose","-p", name.clone()]
+    let until = std.sys.Clock.now() + 1800000000000
+    if action == "deploy" {
+        if info.deploy_blocked is .Some(reason) { fail Problem { message: reason.clone(), code: 409 } }
+        args.push("--project-directory")
+        args.push(info.directory ?? "")
+        for f in info.files { args.push("-f"); args.push(f.clone()) }
+        for c in rows {
+            if belongs(c, name) {
+                for file in env_files(c) { args.push("--env-file"); args.push(file.clone()) }
+                break
+            }
+        }
+        let pull = args.clone()
+        pull.push("pull")
+        pull.push("--ignore-buildable")
+        emit("Pulling images\n")
+        compose(socket, pull, until)?
+        emit("Starting containers\n")
+        args.push("up")
+        args.push("-d")
+        args.push("--no-build")
+    } else { args.push(action.clone()) }
+    compose(socket, args, until)?
+}
+
+priv fn take_action(socket: str, state: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, Journal } fails { Problem } {
+    let at = wall_seconds()
+    let result = try perform(socket, action, stack, name)
+    let event = Event { at, action: action.clone(), kind: if stack { "stack" } else { "container" }, target: name.clone(), ok: result.is_ok(), seconds: elapsed(at), source: if (std.sys.Env.var("HEMODOCK_SOURCE") ?? "") == "web" { "web" } else { "terminal" } }
+    if !(append_history(state, event) ?? false) { std.sys.Stdio.eprintln("hemodock: warning: could not write history") }
+    if result is .Err(e) { fail e.clone() }
+}

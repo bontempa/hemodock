@@ -1,0 +1,45 @@
+namespace hemodock
+
+
+test "strict engine response framing and idempotent actions" {
+    assert split_reply(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n[]"),false)?.len() == 2
+    assert !(try split_reply(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n[]"),false)).is_ok()
+    assert !(try split_reply(std.bytes.of_str("HTTP/1.1 200 OK\r\n"),false)).is_ok()
+    for status in ["204","304"] { assert split_reply(std.bytes.of_str("HTTP/1.1 $status OK\r\n\r\n"),true)?.is_empty() }
+    assert !(try split_reply(std.bytes.of_str("HTTP/1.0 500 Bad\r\n\r\n{}"),true)).is_ok()
+}
+test "log frames split streams and ignore incomplete final frame" {
+    let bytes: Vec<u8> = [1,0,0,0,0,0,0,2,65,10,2,0,0,0,0,0,0,1,66,1,0,0,0,0,0,0,3,67]
+    let out = decode_logs(bytes,false)?
+    assert out.len() == 2 && out[0].stream == "out" && out[0].text == "A"
+    assert out[1].stream == "err" && out[1].text == "B"
+    assert decode_logs(bytes[0..5],false)?.is_empty()
+}
+test "TTY logs are unframed with optional timestamp" {
+    let lines = decode_logs(std.bytes.of_str("2020-01-01T10:11:12Z hi\nbye\n"),true)?
+    assert lines.len() == 2 && lines[0].at == "2020-01-01T10:11:12Z"
+    assert lines[0].text == "hi" && lines[1].at == "" && lines[1].text == "bye"
+}
+test "control bytes are not printed to a terminal" {
+    let text = std.text.from_utf8_lossy([65,27,10,9,127,194,133])
+    assert clean(text,false) == "A?????"
+    assert clean(text,true) == "A?\n\t??"
+}
+test "newest 200 undamaged history events" {
+    let text = ""
+    for i in 0..202 {
+        let event = Event { at: i, action: "stop", kind: "container", target: "db", ok: true, seconds: 2, source: "terminal" }
+        text.push("${std.json.encode(event)}\n")
+    }
+    text.push("{broken\n{}\n")
+    let list = history(text)
+    assert list.len() == 200 && list[0].at == 201 && list[199].at == 2
+}
+test "command scope and global options" {
+    let args = parse_args(["--state","state","stack","deploy","sample","--socket","engine"])?
+    assert args.stack && args.cmd == "deploy" && args.state == "state" && args.socket == "engine"
+    assert !(try parse_args(["start","--json","db"])).is_ok()
+    assert !(try parse_args(["logs","db","--tail","5001"])).is_ok()
+    assert !(try parse_args(["serve"])).is_ok()
+    assert !(try parse_args(["deploy","db"])).is_ok()
+}

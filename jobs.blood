@@ -1,0 +1,124 @@
+/// One detached CLI child at a time. The server owns only its output and exit status.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Job {
+    pub id: u64
+    pub action: str
+    pub kind: str
+    pub target: str
+    pub state: str
+    pub started: u64
+    pub seconds: u64
+    pub output: str
+}
+
+pub struct Server {
+    pub settings: Settings
+    pub host: str
+    pub token: str
+    pub sessions: Vec<Session> = []
+    pub job: Option<Job> = .None
+    pub pipe: i32 = -1
+}
+
+// Blood 0.0.22 keeps IoChild's capture fd private. In this single-threaded
+// process the only new pipe across spawn_io is the merged output pipe.
+// Borrow its number for Poll only; IoChild retains ownership and performs I/O.
+priv fn pipes() -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    let entries = std.sys.Fs.list("/proc/self/fd") ?? return out
+    for entry in entries {
+        let link = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? continue
+        if link.starts_with("pipe:[") { out.push(std.num.parse_i32(entry.name) ?? continue) }
+    }
+    out
+}
+
+priv fn detach(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move slot {
+        .None => ()
+        .Some(c) => {
+            let result = std.sys.IoChild.detach(move c)
+            match move result {
+                .Ok(_) => ()
+                .Err(std.sys.IoDetachError { child, error: _ }) => { let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown }
+            }
+        }
+    }
+}
+
+priv fn launch(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, stack: bool, name: str, action: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if !s.settings.actions { return refuse(403,"actions are disabled") }
+    if slot.is_some() { return refuse(409,"a job is running") }
+    let socket = s.settings.socket.clone()
+    let rows = records(socket)?
+    let args: Vec<str> = ["--socket", socket.clone(),"--state", s.settings.state.clone()]
+    if stack {
+        let info = stack_info(rows, name)?
+        if action == "deploy" && info.deploy_blocked is .Some(reason) { return refuse(409, reason) }
+        args.push("stack")
+    } else { let _ = resolve(rows, name)? }
+    args.push(action.clone())
+    args.push(name.clone())
+    let bad = Problem { message: "could not start job" }
+    let cmd = command(std.sys.Process.self_path() ?? fail bad, args, socket, 0)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: true }
+    let before = pipes()
+    let child = std.sys.spawn_io(cmd, options) ?? fail bad
+    detach(std.mem.replace(mut slot, .Some(move child)))
+    for fd in pipes() {
+        if before.contains(fd) { continue }
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))).is_ok() { s.pipe = fd }
+        break
+    }
+    let id: u64 = 1
+    if s.job is .Some(last) { id = last.id+1 }
+    s.job = .Some(Job { id, action: action.clone(), kind: if stack { "stack" } else { "container" }, target: name.clone(), state: "running", started: wall_seconds(), seconds: 0, output: "" })
+    Reply { status: "202 Accepted", body: std.json.encode(s.job) }
+}
+
+priv fn tail_output(text: str) -> str {
+    if text.len() <= 65536 { return text.clone() }
+    let start = text.len()-65536
+    while start < text.len() && (text.byte(start) & 192) == 128 { start += 1 }
+    text[start..].clone()
+}
+
+priv fn unregister(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    // A closed pipe may have already disappeared from epoll.
+    std.sys.Poll.deregister(mut poll, fd) ?? return
+}
+
+priv fn update(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Clock, std.sys.Poll } {
+    let .Some(current) = s.job else { return }
+    if current.state != "running" { return }
+    let job = current.clone()
+    job.seconds = elapsed(job.started)
+    let next = slot.take()
+    match move next {
+        .None => ()
+        .Some(owned) => {
+            let c = move owned
+            let data = std.bytes.Bytes.new()
+            let eof = false
+            while data.len() < 131072 {
+                let count = c.read_stdout_within(mut data, 0) ?? break
+                if count == 0 { eof = true; break }
+            }
+            if data.len() > 0 {
+                job.output.push(clean(std.text.from_utf8_lossy(data.view_of()), true))
+                job.output = tail_output(job.output)
+            }
+            if eof {
+                if s.pipe >= 0 {
+                    unregister(mut poll, s.pipe)
+                    s.pipe = -1
+                }
+                let exit = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+                job.state = if exit == .Code(0) { "ok" } else { "failed" }
+            } else { detach(std.mem.replace(mut slot, .Some(move c))) }
+        }
+    }
+    s.job = .Some(job)
+}

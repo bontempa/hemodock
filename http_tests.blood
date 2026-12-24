@@ -1,0 +1,55 @@
+namespace hemodock
+
+
+priv fn check_head(head: str) -> u64 {
+    let _ = parse_request(head,"machine",["panel.example"]) catch { Problem { code, .. } => return code }
+    200
+}
+test "Host requires one exact authority" {
+    let get = "GET / HTTP/1.1"
+    assert check_head(get) == 403
+    assert check_head("$get\r\nHost: localhost\r\nHost: localhost") == 403
+    for host in ["localhost:9121","127.0.0.1","machine","PANEL.EXAMPLE:443","[::1]:80"] { assert check_head("$get\r\nHost: $host") == 200 }
+    for host in ["localhost:","[bad]","[::1]x","localhost:65536","foreign.example","localhost@external"] { assert check_head("$get\r\nHost: $host") == 403 }
+}
+test "post requires matching origin, marker and json" {
+    let post = "POST /login HTTP/1.1\r\nHost: localhost:9121"
+    let json = "$post\r\nContent-Type: application/json; charset=utf-8"
+    let ok = "$json\r\nX-Hemodock: 1"
+    assert check_head("$post\r\nX-Hemodock: 1\r\nContent-Type: text/plain") == 415
+    assert check_head(json) == 403
+    assert check_head("$ok\r\nOrigin: https://localhost:9121") == 200
+    assert check_head("$ok\r\nOrigin: https://localhost") == 403
+    assert check_head("$ok\r\nOrigin: https://other:9121") == 403
+    assert check_head("$ok\r\nOrigin: null") == 403
+}
+test "header and body bounds and ambiguous framing" {
+    let get = "GET / HTTP/1.1\r\nHost: localhost"
+    for h in ["Content-Length: +2","Content-Length: -1","Content-Length: 2,2","Content-Length: 1\r\ncontent-length: 1","Transfer-Encoding: identity","Content-Length : 1","bad"] { assert check_head("$get\r\n$h") == 400 }
+    assert check_head("$get\r\nContent-Length: 4097") == 413
+    assert check_head("$get\r\nContent-Length: 4096") == 200
+    assert check_head(std.text.repeat("a",8193)) == 431
+    assert check_head("PUT / HTTP/1.1\r\nHost: localhost") == 405
+}
+test "private regular token file and at least 32 trimmed characters" {
+    let token = std.text.repeat("a",32)
+    assert token_valid(.File,384,"$token\n")
+    assert !token_valid(.File,384," ${token[1..]} ")
+    assert !token_valid(.Dir,448,token)
+    assert !token_valid(.Symlink,384,token)
+    for bit in [1u16,2u16,4u16,8u16,16u16,32u16] { assert !token_valid(.File,384+bit,token) }
+}
+test "session expiry and FIFO capacity" {
+    let sessions: Vec<Session> = []
+    for i in 0..33 { remember(mut sessions,"id-$i",100) }
+    assert sessions.len() == 32 && !known(sessions,"id-0",101)
+    assert known(sessions,"id-1",43299) && !known(sessions,"id-1",43300)
+    assert known(sessions,"id-32",100)
+    assert set_cookie("id",true).cookie.contains("; Secure")
+    assert !set_cookie("id",false).cookie.contains("; Secure")
+}
+test "captured output stays within the byte cap on a character boundary" {
+    let text = std.text.repeat("ü",32768)
+    let tail = tail_output("${text}!")
+    assert tail.len() == 65535 && tail.ends_with("!")
+}

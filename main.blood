@@ -1,0 +1,135 @@
+/// Command-line grammar, service wiring and process exit codes.
+namespace hemodock
+
+const VERSION: str = "0.1.0"
+const HELP: str = """
+    hemodock [--socket PATH] [--state DIR] command
+
+      ps | stacks | images | volumes | networks | history   [--json]
+      logs CONTAINER [--tail 1..5000]
+      start | stop | restart CONTAINER
+      stack start|stop|restart|deploy STACK
+      new-token PATH
+      serve --token-file PATH [--bind IP] [--port PORT] [--allow-host HOST]...
+            [--allow-actions] [--secure-cookie]
+      --version | --help
+
+    Defaults: /var/run/docker.sock, 127.0.0.1:9121, 200 log lines.
+
+    """
+pub struct Settings {
+    pub socket: str = "/var/run/docker.sock"
+    pub state: str = ""
+    pub bind: str = "127.0.0.1"
+    pub port: u64 = 9121
+    pub hosts: Vec<str> = []
+    pub actions: bool = false
+    pub secure: bool = false
+    pub token_file: str = ""
+    pub cmd: str = ""
+    pub name: str = ""
+    pub stack: bool = false
+    pub tail: u64 = 200
+    pub json: bool = false
+}
+
+pub struct Usage { pub message: str }
+
+priv fn is_list(cmd: str) -> bool {
+    cmd == "ps" || cmd == "stacks" || cmd == "images" || cmd == "volumes" || cmd == "networks" || cmd == "history"
+}
+
+priv fn number(text: str) -> u64 {
+    if text.is_empty() { return std.u64.MAX }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return std.u64.MAX } }
+    std.num.parse_u64(text) ?? std.u64.MAX
+}
+
+priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
+    let s = Settings {}
+    let words: Vec<str> = []
+    let server = false
+    let tail = false
+    let i: u64 = 0
+    let bad = Usage { message: "invalid arguments (try --help)" }
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "--version" { s.cmd = a; return s }
+        if !a.starts_with("-") { words.push(a); continue }
+        if a == "--json" { s.json = true; continue }
+        if a == "--secure-cookie" { s.secure = true; server = true; continue }
+        if a == "--allow-actions" { s.actions = true; server = true; continue }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { fail bad }
+        let value = args[i].clone()
+        i += 1
+        if a == "--socket" { s.socket = value; continue }
+        if a == "--state" { s.state = value; continue }
+        if a == "--tail" {
+            tail = true
+            s.tail = number(value)
+            if s.tail < 1 || s.tail > 5000 { fail Usage { message: "--tail needs 1 to 5000" } }
+            continue
+        }
+        server = true
+        if a == "--bind" { s.bind = value }
+        else if a == "--token-file" { s.token_file = value }
+        else if a == "--port" {
+            s.port = number(value)
+            if s.port < 1 || s.port > 65535 { fail Usage { message: "invalid port" } }
+        } else if a == "--allow-host" { s.hosts.push(std.text.lower(value)) }
+        else { fail bad }
+    }
+    if words.is_empty() { fail bad }
+    s.cmd = words[0].clone()
+    if (s.json && !is_list(s.cmd)) || (tail && s.cmd != "logs") || (server && s.cmd != "serve") { fail bad }
+    if s.cmd == "serve" && s.token_file.is_empty() { fail Usage { message: "serve requires --token-file" } }
+    if s.cmd == "serve" || is_list(s.cmd) {
+        if words.len() != 1 { fail bad }
+        return s
+    }
+    if s.cmd == "stack" {
+        if words.len() != 3 || !is_action(words[1], true) { fail bad }
+        s.stack = true
+        s.cmd = words[1].clone()
+    } else if words.len() != 2 || (s.cmd != "new-token" && s.cmd != "logs" && !is_action(s.cmd, false)) { fail bad }
+    s.name = words[words.len()-1].clone()
+    if s.cmd != "new-token" && !valid_name(s.name, s.stack) { fail Usage { message: "invalid name" } }
+    s
+}
+
+priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Journal } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
+    if s.cmd == "--help" { emit(HELP) }
+    else if s.cmd == "--version" { emit("hemodock $VERSION\n") }
+    else if s.cmd == "new-token" { new_token(s.name)? }
+    else if s.cmd == "serve" { run_server(s)? }
+    else if is_list(s.cmd) {
+        let text = listing(s.socket, s.state, s.cmd)?
+        if s.json { emit("$text\n") } else { emit(table(s.cmd, text)?) }
+    } else if s.cmd == "logs" { emit(inspect(s.socket, s.name, true, s.tail, false)?) }
+    else { take_action(s.socket, s.state, s.cmd, s.stack, s.name)? }
+}
+
+priv fn error(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemodock: ${clean(message,false)}")
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } {
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let s = parse_args(std.os.args())?
+        if s.state.is_empty() {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ""
+            let dir = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+            s.state = "$dir/hemodock"
+        }
+        provide { Journal } { execute(s)? }
+        0
+    } catch {
+        Usage { message } => error(message, 2)
+        Problem { message, .. } => error(message, 1)
+        std.json.Bad { .. } => error(BAD_REPLY, 1)
+        std.sys.IoError { kind, .. } => error("server stopped: ${kind.message()}", 1)
+    }
+}

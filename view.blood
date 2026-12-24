@@ -1,0 +1,74 @@
+/// Use the same projections for API responses, JSON commands and table cells.
+namespace hemodock
+
+priv fn listing(socket: str, state: str, kind: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
+    if kind == "history" { return read_history(state)? }
+    let rows = records(socket)?
+    if kind == "ps" { return std.json.encode(summaries(rows)) }
+    if kind == "stacks" { return std.json.encode(stacks(rows)?) }
+    let path = if kind == "images" { "/images/json" } else { "/$kind" }
+    resources(kind, engine(socket, path, false)?, rows)?
+}
+
+priv fn size_text(bytes: u64) -> str {
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let scale: u64 = 1
+    while bytes / scale >= 1000 && unit + 1 < units.len() { scale *= 1000; unit += 1 }
+    if unit == 0 { return "$bytes B" }
+    let tenths = bytes / (scale / 10)
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+priv fn date_text(seconds: u64) -> str {
+    if seconds > 9000000000 { return "-" }
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns: (seconds * 1000000000).to_i64() })
+    "${full[0..10]} ${full[11..16]} UTC"
+}
+
+priv fn cell(key: str, value: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = match value.kind()? {
+        .Str => clean(value.as_str()?, false)
+        .Null => ""
+        .Array => clean(std.text.join(value.decode<Vec<str>>()?, ", "), false)
+        .Bool => if value.as_bool()? { "yes" } else { "no" }
+        _ => if key == "size" { size_text(value.as_u64()?) }
+            else if key == "at" || key == "created" { date_text(value.as_u64()?) }
+            else { std.text.from_utf8_lossy(value.raw()?) }
+    }
+    if key == "id" && text.starts_with("sha256:") && text.len() > 19 { return text[7..19].clone() }
+    if text.is_empty() { "-" } else { text }
+}
+
+priv fn width(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn table(kind: str, json: str) -> str fails { std.json.Bad } {
+    let keys = if kind == "ps" { "name image state status stack ports" } else if kind == "stacks" { "name state running total directory deploy_blocked" } else if kind == "images" { "id tags size created used" } else if kind == "volumes" { "name driver stack used" } else if kind == "networks" { "name driver internal stack used" } else { "at action kind target ok seconds source" }
+    let cols = keys.split(" ")
+    let sizes: Vec<u64> = []
+    for k in cols { sizes.push(k.len()) }
+    let rows: Vec<Vec<str>> = [std.text.upper(keys).split(" ")]
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(row) {
+        let values: Vec<str> = []
+        for i in 0..cols.len() {
+            let text = cell(cols[i], row.field(cols[i])?)?
+            sizes[i] = std.num.max(sizes[i], width(text))
+            values.push(text)
+        }
+        rows.push(values)
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..cols.len() {
+            out.push(row[i])
+            if i+1 < cols.len() { for _ in width(row[i])..sizes[i]+2 { out.push(" ") } }
+        }
+        out.push("\n")
+    }
+    out
+}
