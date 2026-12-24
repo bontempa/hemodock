@@ -1,236 +1,73 @@
-/// The browser page: session, inventory, container logs and one job at a time.
+/// Single-origin browser shell and original harbour illustration.
 namespace hemodock
 
-const PAGE: str = r##"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>hemodock</title><style>
-:root{color-scheme:light dark;--bg:#f6f3ee;--ink:#23201c;--dim:#6d665d;--line:#ddd6cb;--card:#fffdf9;--ok:#2f7d6b;--warn:#995c00;--hot:#b8322a}
-@media(prefers-color-scheme:dark){:root{--bg:#171513;--ink:#efe9df;--dim:#a49b8e;--line:#35302a;--card:#1f1c19;--ok:#62c2aa;--warn:#e5a443;--hot:#f0776c}}
-*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
-body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0;overflow-wrap:anywhere}
-main{max-width:1180px;padding:24px 16px 60px;margin:auto}h1,h2,h3,p,pre{margin:0}h1{font-size:24px;letter-spacing:-.6px}h2{font-size:19px}h3{font-size:16px}
-.dim,dt,small{color:var(--dim)}.ok{color:var(--ok)}.warn{color:var(--warn)}.hot,[role=alert]{color:var(--hot)}
-button,input,select,.panel,dialog,pre{background:var(--card);border:1px solid var(--line);border-radius:6px;color:inherit}
-button,input,select{font:inherit;padding:6px 11px;min-height:34px;max-width:100%}button,select,label,summary{cursor:pointer;touch-action:manipulation}button,select{font-size:14px;font-weight:500}button:disabled{cursor:not-allowed;color:var(--dim);background:var(--bg)}button:hover:enabled{border-color:var(--dim)}button:active:enabled{background:var(--bg);color:var(--ink)}:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
-.primary,nav [aria-current]{background:var(--ink);color:var(--card);border-color:var(--ink)}.primary:hover:enabled,nav [aria-current]:hover{background:var(--dim)}
-.row,header,nav,.actions,.members{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.push,.actions{margin-left:auto}header{gap:8px 18px;margin-bottom:20px}
-nav{gap:4px;border-bottom:1px solid var(--line);padding-bottom:14px}nav button{background:none;border-color:transparent}nav button:hover:enabled{border-color:var(--line)}nav span{margin-left:7px;opacity:.8;font-weight:400}
-#tools{margin:18px 0 12px}#filter{width:280px;margin-left:auto}#summary{font-size:14px;margin-left:6px}
-.panel{padding:16px}.panel+.panel,aside,.notice:not(:empty),#readonly{margin-top:12px}.notice:not(:empty){border-left:3px solid currentColor;padding:5px 12px}
-.item{display:grid;grid-template-columns:minmax(0,1fr) 196px 280px;gap:6px 18px;align-items:center}.path,.meta,.reason,.members{grid-column:1/-1}.path,.meta,.reason{font-size:14px}.path,.meta{color:var(--dim)}.actions{gap:6px}.actions:empty{display:none}.reason:empty{display:none}
-.dot:before{content:"";display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;margin-right:7px;vertical-align:2px}
-.members{border-top:1px solid var(--line);margin-top:6px;padding-top:10px;gap:6px 20px}.link{padding:2px 0;background:none;border:0;border-radius:0;min-height:26px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:4px;text-align:left}.link:hover{color:var(--ok);text-decoration-color:currentColor}h3 .link{font:inherit}.members button{color:var(--ink)}.members small{margin-left:6px;font-size:13px}
-.record{display:grid;grid-template-columns:minmax(0,2fr) 1fr 1.4fr 100px;align-items:center;gap:6px 14px}.record span{font-size:14px;white-space:pre-line}.record+.record{margin-top:-1px;border-radius:0}.record:first-child{border-bottom-left-radius:0;border-bottom-right-radius:0}.record:last-child{border-radius:0 0 6px 6px}
-summary{padding:6px 0;font-weight:500;width:fit-content}summary::marker{color:var(--dim)}pre{padding:10px;background:var(--bg);white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace;overflow:auto;max-height:30vh}#job{border-left:4px solid var(--ok)}#job.failed{border-left-color:var(--hot)}#job details{margin-top:4px}
-dialog{width:min(460px,94vw);padding:20px;overscroll-behavior:contain}dialog::backdrop{background:#17151388}dialog p{margin:10px 0 20px}dialog .row{justify-content:flex-end}#inspect{width:min(900px,96vw);max-height:92dvh}#inspect h2{flex:1}#inspect summary{margin:10px 0}dl{display:grid;grid-template-columns:145px 1fr;gap:6px;margin:8px 0}dd{margin:0;white-space:pre-wrap}#logs{height:40vh;max-height:none;margin-top:10px}#logs div{padding:2px 0;border-bottom:1px solid var(--line)}#logs b{margin-right:8px}#logs time{color:var(--dim);margin-right:8px}.logbar{border-top:1px solid var(--line);padding-top:14px;margin-top:12px}label.row{font-size:14px}input[type=checkbox]{width:16px;height:16px;min-height:0;accent-color:var(--ok)}
-form{max-width:360px;margin:15vh auto}form.panel{padding:24px}form label{display:block;margin-top:20px}form input,form button{display:block;width:100%;margin-top:8px;min-height:42px}form button{margin-top:16px}
-@media(max-width:800px),(pointer:coarse){button,select,input,summary,.link,label.row{min-height:42px}summary{padding:10px 0}.actions button{min-width:48px}}
-@media(max-width:800px){main{padding:14px 12px 36px}.item,.record{grid-template-columns:1fr auto;gap:6px 10px}.actions{grid-column:1/-1;margin:4px 0 0}.item .actions{order:4}.reason{order:5}.members{gap:0 14px;padding-top:4px}.panel,dialog{padding:12px}.record span:nth-child(3){grid-column:1/-1}.record span:last-child{grid-row:1;grid-column:2}.record span:nth-child(2){grid-column:1/-1}nav{display:grid;grid-template-columns:1fr 1.3fr 1fr;gap:3px}nav button{padding:4px 1px;font-size:13px}nav span{margin-left:4px}header{gap:6px 10px;margin-bottom:12px}#machine{order:3;width:100%;font-size:14px}#state{font-size:13px}#tools{margin:12px 0}#filter{width:100%}input,select{font-size:16px}dl{display:block}dt{margin-top:10px}#inspect .push{margin-left:0}#inspect{padding:12px}#logs{font-size:12px}.logbar h3{margin-right:auto}.logbar{gap:6px}#inspect #tail{margin-left:auto}.members{display:grid;grid-template-columns:1fr 1fr}.members small{display:block;margin:0}.members .link{padding:6px 0;text-decoration:none}.members .link span{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}.item>div:nth-child(2){max-width:150px;text-align:right}#summary{margin-left:auto}.actions button{flex:1;padding:5px 7px}}
-</style></head><body><main>
+priv fn page() -> str {
+    let body = SHELL.clone()
+    body.push(STYLE)
+    body.push(SCRIPT)
+    body
+}
+
+const SHELL: str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0c0e12"><title>hemodock</title><link id="favicon" rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHBhdGggZmlsbD0iI2ZmNjU2ZiIgZD0iTTE2IDBRNyAxMSAxNiAxMlEyNSAxMSAxNiAwIi8+PHBhdGggc3Ryb2tlPSIjYzhkYmZmIiBzdHJva2Utd2lkdGg9IjIuNCIgZmlsbD0ibm9uZSIgZD0iTTQgMTVoMjR2OUg0ek0xNiAxNXY5TTEgMjdoMzBNNyAyN3Y0bTE4LTR2NCIvPjwvc3ZnPg==">
+</head><body>
 <noscript>Turn on JavaScript to use hemodock.</noscript>
-<form id="login" class="panel" hidden><h1>hemodock</h1><label for="token">Access token</label><input id="token" type="password" autocomplete="current-password" required><p class="notice" role="alert" id="denied"></p><button class="primary">Sign in</button></form>
-<div id="app"><header><h1>hemodock</h1><div id="machine" class="row"><strong id="host"></strong><span class="dim" id="engine"></span></div><span class="push dim" id="state" role="status">connecting</span><button id="logout" hidden>Sign out</button></header>
-<p class="notice" role="alert" id="offline"></p>
-<div id="board" hidden><nav aria-label="Views" id="views"></nav>
-<p class="dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
-<aside class="panel" id="job" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button class="push" id="dismiss">Dismiss</button></div><details id="output"><summary>Output</summary><pre tabindex="0" id="transcript"></pre></details><p class="notice" role="alert" id="joberror"></p></aside>
-<p class="notice" role="alert" id="error"></p><div id="tools" class="row"><h2 id="title"></h2><span id="summary" class="dim"></span><input id="filter" type="search" aria-label="Filter" autocomplete="off" spellcheck="false"></div>
-<p class="notice" role="alert" id="listError"></p><div id="list"></div><p id="empty" class="dim" role="status"></p></div></div>
-<dialog id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>
-<dialog id="inspect" aria-labelledby="name"><div class="row"><h2 id="name"></h2><button id="close" autofocus>Close</button></div><p id="status" class="dim"></p><p role="alert" id="detailError"></p>
-<details id="facts"><summary>Container details</summary><dl id="fields"></dl></details><small>Environment values are hidden.</small>
-<div class="row logbar"><h3>Logs</h3><select id="tail" aria-label="Log lines" class="push"><option value="100">100 lines</option><option value="200" selected>200 lines</option><option value="1000">1000 lines</option></select><button id="refresh">Refresh</button><label class="row"><input type="checkbox" id="auto">Refresh every 3 s</label></div>
-<p id="logError" role="alert"></p><pre id="logs" tabindex="0" aria-label="Container logs"></pre></dialog>
-<script>
-(()=>{
-'use strict';
-const $=id=>document.getElementById(id), cap=s=>s.charAt(0).toUpperCase()+s.slice(1), date=t=>new Date(t*1000).toLocaleString();
-function text(node,value){const s=String(value??'');if(node.textContent!==s)node.textContent=s}
-function el(tag,value,cls){const e=document.createElement(tag);text(e,value);if(cls)e.className=cls;return e}
-function button(label,fn,cls){const b=el('button',label,cls);b.onclick=fn;return b}
-const views=['stacks','containers','images','volumes','networks','history'],tabs={},filter=$('filter'),list=$('list'),inspect=$('inspect'),logs=$('logs'),ask=$('ask');
-let data={},view='',session=0,signed=true,online=false,loading=false,posting=false,job=null,dismissed=null,revision=0,checking=false;
-const busy=()=>posting||job?.state==='running';
-function signIn(message){
- for(const id of ['host','engine','name','status','result'])text($(id),'');
- session++; signed=false; online=false; data={};job=dismissed=null;revision++;ask.close();inspect.close();
- $('app').hidden=$('board').hidden=$('job').hidden=$('logout').hidden=true;
- list.replaceChildren();logs.replaceChildren();$('fields').replaceChildren();filter.value='';
- for(const id of ['error','offline','listError','transcript','joberror'])text($(id),'');
- $('login').hidden=false;text($('denied'),message);$('token').value='';$('token').focus();
-}
-async function api(path,body){
- const key=session,options={redirect:'error',signal:AbortSignal.timeout(12000)};
- if(body)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json','X-Hemodock':'1'},body:JSON.stringify(body)});
- let r,v;
- try{r=await fetch(path,options);v=r.status===204?null:await r.json()}catch{if(r?.status!==401)throw Error('Cannot reach hemodock. Try again.')}
- if(key!==session)throw Error('');
- if(r.status===401){signIn(path==='/login'?'That token was not accepted.':$('board').hidden?'':'Sign in again.');throw Error('')}
- if(!r.ok)throw Error(v?.error||'Request failed.');return v;
-}
-$('login').onsubmit=async e=>{
- e.preventDefault();const b=e.currentTarget.querySelector('button');b.disabled=true;
- try{const request=api('/login',{token:$('token').value});$('token').value='';await request;
- signed=true;$('login').hidden=true;$('app').hidden=false;connection('connecting');poll();
- }catch(err){if(err.message)text($('denied'),err.message)}finally{b.disabled=false}
-};
-$('logout').onclick=async()=>{try{await api('/logout',{});signIn('')}catch(e){if(signed)text($('error'),e.message)}};
-for(const v of views){const b=button(cap(v),()=>{location.hash=v});b.append(el('span','–'));tabs[v]=b;$('views').append(b)}
-function change(){
- ask.close();inspect.close();
- const hash=location.hash.slice(1);view=views.includes(hash)?hash:'stacks';if(view!==hash)history.replaceState(null,'','#'+view);
- for(const v of views){tabs[v].removeAttribute('aria-current');if(v===view)tabs[v].setAttribute('aria-current','page')}
- text($('title'),cap(view));text($('error'),'');filter.value='';filter.placeholder='Filter '+view+'…';list.replaceChildren();render();
-}
-onhashchange=change;filter.oninput=render;
-function connection(state,msg=''){
- online=state==='connected';text($('state'),state);$('state').className='push dot '+(online?'ok':'warn');text($('offline'),msg);lock();
-}
-function lock(){for(const b of document.querySelectorAll('.actions button,#accept'))b.disabled=!online||busy()||!!b.blocked}
-function actions(box,x,kind){
- const options=[];
- if(['stopped','partial','exited','created'].includes(x.state))options.push('start');
- if(['partial','running','restarting'].includes(x.state))options.push('stop','restart');
- if(kind==='stack')options.push('deploy');
- if(!data.actions_allowed)return;
- for(const a of options){const b=button(cap(a),()=>confirmAction(a,kind,x.name));b.blocked=a==='deploy'&&x.deploy_blocked;b.setAttribute('aria-label',cap(a)+' '+x.name);box.append(b)}
-}
-function confirmAction(a,kind,name){
- if(busy()||!online)return;
- if(a==='start')return run(a,kind,name);
- text($('question'),`${cap(a)} ${kind} “${name}”?`);
- text($('effect'),a==='deploy'?'Deploy pulls the newest images, then runs docker compose up with the files on disk, which can replace containers and start services that were off.':kind==='stack'?`This will ${a} the services in this stack.`:`This will ${a} the container.`);
- text($('accept'),cap(a));$('accept').onclick=()=>{ask.close();run(a,kind,name)};ask.showModal();
-}
-$('cancel').onclick=()=>ask.close();
-async function run(a,kind,name){
- if(!online||busy()||!data.actions_allowed)return;
- posting=true;revision++;lock();text($('error'),'');const key=session;
- try{const j=await api(`/api/${kind}s/${encodeURIComponent(name)}/${a}`,{});dismissed=null;showJob(j)}
- catch(e){if(key===session)text($('error'),e.message)}finally{posting=false;revision++;lock();if(signed){scrollTo(0,0);poll()}}
-}
-function showJob(j){
- if(!j||dismissed===j.id&&j.state!=='running')return;
- if(j.state==='running')dismissed=null;
- if(job?.id!==j.id)$('output').open=false;
- job=j;$('job').hidden=false;const running=j.state==='running';$('dismiss').hidden=running;
- $('job').classList.toggle('failed',j.state==='failed');
- text($('result'),`${cap(j.action)} ${j.kind} “${j.target}” · ${j.state==='ok'?'done':j.state}`);
- text($('elapsed'),j.seconds+' s');text($('transcript'),j.output||'No output yet.');text($('joberror'),'');lock();
-}
-$('dismiss').onclick=()=>{dismissed=job.id;job=null;$('job').hidden=true;filter.focus()};
-async function checkJob(){
- if(document.hidden||!signed||checking||job?.state!=='running')return;
- checking=true;const key=session,rev=revision;
- try{const j=await api('/api/job');if(key!==session||rev!==revision)return;
- if(!j){text($('result'),`${cap(job.action)} ${job.kind} “${job.target}” · unknown`);text($('joberror'),'Job no longer available. Check history.');job.state='unknown';$('dismiss').hidden=false;lock()}
- else{showJob(j);if(j.state!=='running'){revision++;poll()}}
- }catch(e){if(key===session)text($('joberror'),e.message)}finally{checking=false}
-}
-const tone=s=>['healthy','running','ok'].includes(s)?'ok':['unhealthy','failed','dead'].includes(s)?'hot':['partial','starting','restarting'].includes(s)?'warn':'dim';
-function mark(node,state,label=state){node.className='dot '+tone(state);text(node,label)}
-// Reconcile by identity, leaving unchanged nodes and their selections in place.
-function sync(parent,items,key,make,update){
- const old=new Map(Array.from(parent.children,n=>[n.key,n]));let next=parent.firstChild;
- for(const item of items){const k=key(item),node=old.get(k)||make(item);old.delete(k);node.key=k;update(node,item);
- if(node!==next)parent.insertBefore(node,next);next=node.nextSibling}
- for(const n of old.values())n.remove();
-}
-function member(c){return button('',()=>openDetails(c.name),'link')}
-function makeItem(x){
- const n=el('section','','panel item'),h=el('h3');if(view==='containers')h.append(member(x));
- n.append(h,el('div'),el('div','','actions'),el('div','','path'),el('div','','meta'),el('div','','warn reason'),el('div','','members'));return n;
-}
-function item(n,x){
- const [h,state,box,path,meta,reason,members]=n.children,stack=view==='stacks';
- text(stack?h:h.firstChild,x.name);
- if(stack){mark(state,x.state,`${x.state} · ${x.running}/${x.total}`);text(path,x.directory||'No directory recorded');
- text(reason,x.deploy_blocked?'Deploy unavailable: '+x.deploy_blocked:'');
- sync(members,x.children,c=>c.name,member,(b,c)=>{
- if(!b.firstChild)b.append(el('span',c.name),el('small'));
- const s=c.health||c.state;text(b.lastChild,s);b.lastChild.className=tone(s);
- });members.hidden=!x.children.length;meta.hidden=true;
- }else{members.hidden=true;mark(state,x.health==='unhealthy'?'unhealthy':x.state,x.state+(x.health?' · '+x.health:''));
- text(path,x.image);text(meta,`Stack: ${x.stack||'none'}   ·   Ports: ${x.ports.join(', ')||'none'}`)}
- const stamp=JSON.stringify([data.actions_allowed,x.state,x.deploy_blocked]);
- if(box.stamp!==stamp){box.stamp=stamp;box.replaceChildren();actions(box,x,stack?'stack':'container')}
-}
-function size(b){let i=0;while(b>=1000&&i<5){b/=1000;i++}return b.toFixed(i?1:0)+' '+['B','KB','MB','GB','TB','PB'][i]}
-function makeRecord(){const n=el('section','','panel record');n.append(el('strong'),el('span','','dim'),el('span','','dim'),el('span'));return n}
-function record(n,x){
- const [a,b,c,d]=n.children;
- if(view==='history'){text(a,`${cap(x.action)} ${x.kind} “${x.target}”`);text(b,x.source+' · '+x.seconds+' s');text(c,date(x.at));mark(d,x.ok?'ok':'failed');return}
- if(view==='images'){text(a,x.tags.join(', ')||x.id);a.title=x.id;text(b,size(x.size));text(c,'Created '+date(x.created))}
- else{text(a,x.name);text(b,x.driver+(x.internal?' · internal':''));text(c,x.stack?'Stack: '+x.stack:'No stack')}
- mark(d,x.used?'in use':'unused');d.className=x.used?'dot ok':'dot dim';
-}
-function render(){
- if(!view)return;
- for(const v of views)text(tabs[v].lastChild,data[v]?.length??'–');
- text($('listError'),data[view+'Error']||'');
- const q=filter.value.trim().toLowerCase(),all=data[view],primary=['containers','stacks'].includes(view);
- const rows=(all||[]).filter(x=>!q||JSON.stringify(Object.values(x)).toLowerCase().includes(q)||(!primary&&(view==='history'?(x.ok?'ok':'failed'):(x.used?'in use':'unused')).includes(q)));
- text($('summary'),!all?'':q?`${rows.length} of ${all.length}`:primary?`${all.filter(x=>x.state==='running').length} running`:'');
- text($('empty'),!all?(data[view+'Error']?'':'Loading…'):!rows.length?(q?'No matches.':'No '+view+'.'):'');
- sync(list,rows,x=>view==='history'?x:x.name??x.id,primary?makeItem:makeRecord,primary?item:record);lock();
-}
-let again=false,inventory=false,refreshInventory=false;
-async function poll(){
- if(document.hidden||!signed)return;if(loading){again=true;return}
- loading=true;const key=session,rev=revision;
- try{
- const o=await api('/api/overview');if(key!==session)return;
- Object.assign(data,o);const groups=new Map(o.stacks.map(s=>[s.name,s.children=[]]));
- for(const c of o.containers)groups.get(c.stack)?.push(c);
- $('board').hidden=$('logout').hidden=false;$('readonly').hidden=o.actions_allowed;
- text($('host'),o.host);text($('engine'),'Docker '+o.docker);connection('connected');
- if(!posting&&rev===revision&&job?.state!=='running')showJob(o.job);
- if(!o.actions_allowed||busy())ask.close();
- render();loadInventory(key);
- }catch(e){if(key===session)connection('not updating',e.message)}finally{loading=false;if(again){again=false;poll()}}
-}
-async function loadInventory(key){
- if(inventory){refreshInventory=true;return}inventory=true;
- try{
- // Serialize inventory reads to avoid queueing several calls on the host.
- for(const v of new Set([view,...views.slice(2)])){
- if(document.hidden||key!==session)break;if(views.indexOf(v)<2)continue;
- try{const items=await api('/api/'+v);if(key!==session)return;
- if(v!=='history'||JSON.stringify(items)!==JSON.stringify(data[v]))data[v]=items;data[v+'Error']='';
- }catch(e){if(key!==session)return;data[v+'Error']=e.message}
- if(v===view)render();else text(tabs[v].lastChild,data[v]?.length??'–');
- }
- }finally{inventory=false;if(refreshInventory&&signed&&online){refreshInventory=false;loadInventory(session)}}
-}
-let detail=0,logRequest=0,fetching=false;
-function url(name){return '/api/containers/'+encodeURIComponent(name)}
-async function openDetails(name){
- const key=++detail;const c=data.containers.find(c=>c.name===name);
- text($('name'),name);text($('status'),[c.status,c.service,'Created '+date(c.created)].filter(Boolean).join(' · '));
- $('auto').checked=false;$('facts').open=false;text($('fields'),'Loading…');text($('detailError'),'');text($('logError'),'');
- logs.replaceChildren();inspect.showModal();inspect.scrollTop=0;loadLogs();
- try{const f=await api(url(name));if(key!==detail||!inspect.open)return;
- const fields={'State':f.state,'Container ID':f.id,'Image':f.image,'Image ID':f.image_id,'Started':f.started,'Finished':f.finished,'Exit code':f.exit_code,'Restart policy':f.restart_policy,'Restarts':f.restarts,'Command':f.command.join(' '),'Mounts':f.mounts.map(m=>`${m.source} → ${m.target} (${m.writable?'writable':'read-only'})`).join('\n'),'Networks':f.networks.join(', '),'Environment':f.environment.join(', ')};
- $('fields').replaceChildren();for(const [label,value] of Object.entries(fields))$('fields').append(el('dt',label),el('dd',value===''?'—':value));
- }catch(e){if(key===detail){text($('fields'),'');text($('detailError'),e.message)}}
-}
-$('close').onclick=()=>inspect.close();
-async function loadLogs(auto=false){
- if(!inspect.open||document.hidden||auto&&fetching)return;
- const id=++logRequest;fetching=true;
- try{const r=await api(url($('name').textContent)+'/logs?tail='+$('tail').value);if(id!==logRequest||!inspect.open)return;
- text($('logError'),'');const bottom=logs.scrollHeight-logs.scrollTop-logs.clientHeight<3;
- const sel=getSelection();if(auto&&!sel.isCollapsed&&logs.contains(sel.anchorNode))return;
- const lines=r.lines.length?r.lines:[{text:'No log lines.'}];
- sync(logs,lines.map((l,i)=>({...l,i})),l=>l.i,()=>{const n=el('div');n.append(el('time'),el('b'),el('span'));return n},(n,l)=>{
- const [time,stream,msg]=n.children;text(time,l.at);time.hidden=!l.at;text(stream,!l.stream?'':l.stream==='err'?'stderr':'stdout');stream.className=l.stream==='err'?'hot':'ok';text(msg,l.text);
- });if(bottom)logs.scrollTop=logs.scrollHeight;
- }catch(e){if(id===logRequest)text($('logError'),e.message)}finally{if(id===logRequest)fetching=false}
-}
-$('refresh').onclick=$('tail').onchange=()=>loadLogs();
-setInterval(()=>{if($('auto').checked)loadLogs(true)},3000);
-setInterval(checkJob,1000);setInterval(poll,5000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll();checkJob();if($('auto').checked)loadLogs(true)}});
-change();poll();
-})();
-</script></body></html>"##
+<div id="harbour"><svg class="scene" aria-hidden="true" viewBox="0 0 480 210" preserveAspectRatio="none">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0d1530"/><stop offset=".45" stop-color="#303c79"/><stop offset=".77" stop-color="#8879a4"/><stop offset="1" stop-color="#ffc598"/></linearGradient>
+ <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#545692"/><stop offset="1" stop-color="#111b3c"/></linearGradient>
+ <radialGradient id="halo"><stop stop-color="#ffebc1" stop-opacity=".33"/><stop offset="1" stop-color="#ffebc1" stop-opacity="0"/></radialGradient>
+ <pattern id="light" width="9" height="8" patternUnits="userSpaceOnUse"><path stroke="#ffc994" d="M0 3h2m3 0h1"/><path stroke="#8799d1" d="M3 7h3"/></pattern>
+ <g id="box"><rect width="23" height="10" fill="currentColor" stroke="#111a35"/><path stroke="#131b36" opacity=".5" d="M3 2v7m3-7v7m3-7v7m3-7v7m3-7v7m3-7v7m3-7v7"/><path stroke="#ffd9bc" opacity=".45" d="M0 0h23"/></g>
+ <g id="crane" stroke="#111831" fill="none"><path stroke-width="6" d="M-26 0l12-65h32L31 0M-40-66h133"/><path stroke-width="3" d="M-14-66l11-46 20 46M-24-12l42-46M28-12l-42-46M-30-13h64"/><path d="M-40-71H94L-3-112l-36 41m96 0L-3-112m68 46v27h7v-27m-4 27v5"/><path stroke="#da8991" d="M-40-70H93M-3-112l-11 43"/><path fill="#151e3c" d="M-37-63h18v12h-18zm94 0h12v8H57z"/><path stroke="#ffcd99" stroke-width="2" d="M58-60h7M-31-48h2M91-62h2"/><circle cy="-113" r="2.2" fill="#ff5661" stroke="none"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0h480v172H0z"/><path fill="url(#sea)" d="M0 169h480v41H0z"/>
+<path stroke="#e3eaff" opacity="0.55" d="M237 78h1M136 17h1M443 86h1M173 64h1M459 77h1M171 70h2M358 5h2M194 21h2M231 92h1M80 21h1M26 14h1M259 75h1M396 88h1M404 95h1M470 37h1M345 28h2M406 53h1M395 34h1M203 35h1M414 5h1M362 0h1M28 48h1M71 3h1M217 94h1M305 0h1M391 74h1M458 25h1M4 10h1M276 2h2M43 73h1M275 25h1M35 50h1M327 11h2M296 18h1M311 92h1M27 34h2M349 77h1M381 34h2M294 4h1M444 90h1M463 30h1M312 64h1M376 46h2M267 75h2M396 88h1M444 44h1M442 74h1M231 26h1M101 73h2M9 48h2M168 0h1"/>
+<circle cx="420" cy="39" r="39" fill="url(#halo)"/><path fill="#ffe9cb" d="M422 27a11 11 0 1 0 9 15 12 12 0 0 1-9-15"/>
+<path fill="#ccc1e8" opacity=".15" d="M0 117l165-14-75 12 106-4-196 15zm315-18 165-20v10zm-94 11 259-16v3z"/>
+<path fill="#565582" d="M-3 159v-15h11v15zM9 159v-26h12v26zM23 159v-38h9v38zM34 159v-32h12v32zM47 159v-28h20v28zM68 159v-12h14v12zM85 159v-37h14v37zM101 159v-23h19v23zM121 159v-30h19v30zM141 159v-25h18v25zM160 159v-15h20v15zM182 159v-28h13v28zM198 159v-23h10v23zM211 159v-21h10v21zM224 159v-38h22v38zM248 159v-12h8v12zM257 159v-20h10v20zM268 159v-31h10v31zM279 159v-13h8v13zM289 159v-18h20v18zM311 159v-21h17v21zM329 159v-42h20v42zM351 159v-21h10v21zM363 159v-29h12v29zM376 159v-42h9v42zM388 159v-29h12v29zM403 159v-15h9v15zM414 159v-26h10v26zM427 159v-29h20v29zM449 159v-30h22v30zM472 159v-33h19v33z"/><path fill="url(#light)" opacity=".46" d="M-3 159v-15h11v15zM9 159v-26h12v26zM23 159v-38h9v38zM34 159v-32h12v32zM47 159v-28h20v28zM68 159v-12h14v12zM85 159v-37h14v37zM101 159v-23h19v23zM121 159v-30h19v30zM141 159v-25h18v25zM160 159v-15h20v15zM182 159v-28h13v28zM198 159v-23h10v23zM211 159v-21h10v21zM224 159v-38h22v38zM248 159v-12h8v12zM257 159v-20h10v20zM268 159v-31h10v31zM279 159v-13h8v13zM289 159v-18h20v18zM311 159v-21h17v21zM329 159v-42h20v42zM351 159v-21h10v21zM363 159v-29h12v29zM376 159v-42h9v42zM388 159v-29h12v29zM403 159v-15h9v15zM414 159v-26h10v26zM427 159v-29h20v29zM449 159v-30h22v30zM472 159v-33h19v33z"/>
+<path fill="#2b335d" d="M-3 168v-36h17v36zM17 168v-27h13v27zM31 168v-41h8v41zM41 168v-28h10v28zM52 168v-37h18v37zM71 168v-17h20v17zM92 168v-39h8v39zM101 168v-17h15v17zM118 168v-30h16v30zM137 168v-24h9v24zM147 168v-29h15v29zM165 168v-42h12v42zM180 168v-14h18v14zM199 168v-30h17v30zM218 168v-29h12v29zM233 168v-28h16v28zM252 168v-41h20v41zM273 168v-40h18v40zM294 168v-29h12v29zM307 168v-35h11v35zM321 168v-16h9v16zM331 168v-34h15v34zM348 168v-13h15v13zM366 168v-35h8v35zM377 168v-31h8v31zM387 168v-19h22v19zM411 168v-19h13v19zM427 168v-30h17v30zM446 168v-40h11v40zM458 168v-31h17v31zM476 168v-31h8v31z"/><path fill="url(#light)" opacity=".46" d="M-3 168v-36h17v36zM17 168v-27h13v27zM31 168v-41h8v41zM41 168v-28h10v28zM52 168v-37h18v37zM71 168v-17h20v17zM92 168v-39h8v39zM101 168v-17h15v17zM118 168v-30h16v30zM137 168v-24h9v24zM147 168v-29h15v29zM165 168v-42h12v42zM180 168v-14h18v14zM199 168v-30h17v30zM218 168v-29h12v29zM233 168v-28h16v28zM252 168v-41h20v41zM273 168v-40h18v40zM294 168v-29h12v29zM307 168v-35h11v35zM321 168v-16h9v16zM331 168v-34h15v34zM348 168v-13h15v13zM366 168v-35h8v35zM377 168v-31h8v31zM387 168v-19h22v19zM411 168v-19h13v19zM427 168v-30h17v30zM446 168v-40h11v40zM458 168v-31h17v31zM476 168v-31h8v31z"/>
+<use href="#crane" transform="translate(243 163) scale(.63)" opacity=".8"/><use href="#crane" transform="translate(303 164) scale(1.14)"/>
+<path fill="#10182e" d="M0 159h74v6h140v-7h266v14H0z"/>
+<path fill="#0c1329" d="M46 151h141l27-5-15 24H60zM61 151v-28h23v28zm-3-31h30v9H58zM70 120v-17h2v17z"/>
+<path stroke="#ffdaa4" stroke-width="3" stroke-dasharray="4 3" d="M61 124h25m-22 11h15m-10-31h3M41 158h4m143-4h9"/>
+<path fill="#b74c60" d="M56 165h147l-4 6H60z"/>
+<use href="#box" x="91" y="141" color="#266079"/><use href="#box" x="91" y="130" color="#266079"/><use href="#box" x="115" y="141" color="#273659"/><use href="#box" x="115" y="130" color="#384c85"/><use href="#box" x="115" y="119" color="#384c85"/><use href="#box" x="139" y="141" color="#695887"/><use href="#box" x="139" y="130" color="#384c85"/><use href="#box" x="139" y="119" color="#273659"/><use href="#box" x="163" y="141" color="#695887"/><use href="#box" x="163" y="130" color="#384c85"/><use href="#box" x="0" y="149" color="#384c85"/><use href="#box" x="0" y="138" color="#384c85"/><use href="#box" x="0" y="127" color="#bd5862"/><use href="#box" x="24" y="149" color="#273659"/><use href="#box" x="24" y="138" color="#266079"/><use href="#box" x="220" y="148" color="#273659"/><use href="#box" x="244" y="148" color="#273659"/><use href="#box" x="244" y="137" color="#266079"/><use href="#box" x="331" y="148" color="#384c85"/><use href="#box" x="331" y="137" color="#384c85"/><use href="#box" x="355" y="148" color="#bd5862"/><use href="#box" x="355" y="137" color="#384c85"/><use href="#box" x="355" y="126" color="#bd5862"/><use href="#box" x="379" y="148" color="#384c85"/><use href="#box" x="379" y="137" color="#266079"/><use href="#box" x="403" y="148" color="#266079"/><use href="#box" x="403" y="137" color="#273659"/><use href="#box" x="403" y="126" color="#695887"/><use href="#box" x="403" y="115" color="#266079"/><use href="#box" x="427" y="148" color="#266079"/><use href="#box" x="427" y="137" color="#695887"/><use href="#box" x="427" y="126" color="#384c85"/><use href="#box" x="451" y="148" color="#bd5862"/><use href="#box" x="451" y="137" color="#695887"/><use href="#box" x="451" y="126" color="#266079"/><use href="#box" x="451" y="115" color="#695887"/><use href="#box" x="475" y="148" color="#695887"/><use href="#box" x="475" y="137" color="#695887"/>
+<path stroke-dasharray="3 4 1 11" stroke="#ffcb88" opacity="0.25" d="M0 166h480"/>
+<path stroke="#b5c9ff" opacity="0.34" d="M55 180h3M61 177h4M190 179h2M239 185h13M447 178h9M2 189h18M349 185h2M224 189h2M52 199h3M460 189h17M436 193h9M327 176h10M67 192h3M409 184h13M402 198h2M448 192h5M15 193h16M126 199h12M251 195h14M220 186h4M141 192h16M238 202h16M197 184h12M205 176h12M47 183h12M278 174h8M108 196h6M320 178h12M228 197h8M356 194h4M9 199h17M116 193h18M257 179h16M367 173h11M469 186h4M114 173h12M21 178h6M168 183h5M260 198h14M199 181h18M353 195h13M138 185h12M468 197h20M93 184h20M87 173h11M350 174h10M245 200h4M139 191h6M264 201h17M348 187h7M169 182h13M380 176h19M142 195h2M296 184h19M398 179h16M68 194h8M382 181h15M110 185h20M216 173h19M25 195h17M190 176h13M413 198h16"/>
+<path stroke="#0b1636" opacity="0.34" d="M223 185h19M50 183h20M43 195h10M454 188h17M269 184h18M6 194h9M88 174h3M366 185h12M145 181h12M152 198h3M39 198h9M232 202h3M160 184h6M452 185h18M473 197h18M77 197h3M203 181h11M213 203h7M428 179h18M255 189h10M191 195h19M7 185h3M331 202h11M476 179h8M440 173h8M237 180h10M158 191h9M5 184h15M479 190h13M326 195h12M286 183h19M348 174h6M379 186h4M24 186h2M132 201h13M180 177h5M361 199h15M90 176h9M293 182h18M293 199h13M359 185h13M370 199h3M82 193h10M234 191h11M223 200h5M29 195h9M211 189h13M231 196h4M413 199h18M373 184h4M331 180h12M216 204h2M158 200h4M199 189h8M299 203h7M311 174h9M149 173h18M60 173h8M225 179h14M259 190h7M451 177h18M268 192h6"/>
+<path stroke="#fdb58a" opacity="0.49" d="M430 184h3M192 191h7M431 193h7M376 202h2M372 203h2M17 194h2M297 182h7M306 199h6M296 173h7M192 178h6M428 183h4M24 194h6M431 196h4M64 193h7M429 194h5M23 193h7M186 189h4M20 198h5M15 199h3M299 197h5M364 186h3M425 177h2M23 191h2M299 176h5M426 183h2M186 180h3M195 196h4M65 185h5M372 185h5M434 190h5M68 178h4M187 184h2M373 197h3M302 180h6M23 197h5M377 194h3M67 188h4M374 178h2M11 196h6M300 187h7M303 173h7M299 194h3M186 191h3M194 183h5M11 188h6M74 174h7M426 177h7M297 199h7M435 190h6M431 177h5M66 179h7M366 182h5M368 173h4M20 191h7M11 187h5M375 183h6M437 195h4M64 194h7M22 188h2M62 198h7M22 203h2M434 176h7"/>
+</svg></div>
+<section id="gate" hidden><form id="login" class="card">
+<h1 class="brand" translate="no">hemodock</h1><label for="token">Access token</label>
+<div class="entry"><input id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" required><button type="button" id="reveal">Show</button></div>
+<p role="alert" id="denied"></p><button id="submit" class="primary">Sign in</button></form></section>
+<div id="app"><a id="skip" href="#main">Skip to content</a>
+<header><div class="wrap row"><h1 class="brand" translate="no">hemodock</h1><nav aria-label="Views" id="views"></nav>
+<span id="state" role="status" class="push dim">Connecting…</span><button id="reload"></button><button id="logout" hidden></button></div></header>
+<main class="wrap" tabindex="-1" id="main">
+<p class="notice" role="alert" id="offline"></p><p class="notice dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
+<p class="notice" role="alert" id="error"></p>
+<div id="overview"><section id="machine"><h2 id="host" translate="no"></h2><p id="health"></p><p id="engine"></p></section>
+<section class="card metric" id="cpu"></section><section class="card metric" id="memory"></section>
+<section class="card" id="attention"><h2 class="row">Needs attention</h2><div id="signals"></div></section></div>
+<div id="tools" class="row"><div><h2 id="title"></h2><span id="summary" class="dim"></span></div>
+<label class="entry push"><input id="filter" name="search" type="search" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>/</kbd></label></div>
+<div id="chips" class="row"></div><p class="notice" role="alert" id="listError"></p><div id="list"></div><p id="empty" role="status"></p>
+</main></div>
+<dialog id="inspect" aria-labelledby="name"><div class="dock">
+<div class="row"><span id="avatar"></span><h2 id="name" translate="no"></h2><button class="push" id="close" autofocus></button></div>
+<div class="row"><span id="condition"></span><span id="status" class="dim"></span></div>
+<div class="row"><div class="row" id="ports"></div><div class="actions" id="controls"></div></div>
+<p role="alert" id="actionError"></p><div class="metrics"><section class="metric" id="panelcpu"></section><section class="metric" id="panelmemory"></section></div>
+<div class="row tabs"><button id="logTab">Logs</button><button id="detailTab">Details</button></div></div>
+<section id="facts" hidden><p role="alert" id="detailError"></p><div id="fields"></div></section>
+<section id="reader"><div class="row logbar"><label class="entry"><input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
+<select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select>
+<label class="row"><input type="checkbox" id="auto" checked>Follow</label><button id="wrap" aria-pressed="true"></button><button id="refresh"></button><button id="copy"></button><button id="download"></button></div>
+<p id="logError" role="alert"></p><pre id="logs" tabindex="0" aria-label="Container logs"></pre><button id="jump" class="primary" hidden>Jump to latest</button></section>
+</dialog>
+<aside id="job" class="card" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button id="dismiss" class="push">Dismiss</button></div><pre tabindex="0" id="transcript"></pre><p role="alert" id="joberror"></p></aside>
+<dialog class="card" id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><ul id="affected"></ul><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>
+"##

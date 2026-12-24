@@ -1,0 +1,1468 @@
+/// Dashboard client. Poll one inventory at a time and invalidate stale sessions.
+namespace hemodock
+
+const SCRIPT: str = r##"<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id),
+    cap = (s) => s.charAt(0).toUpperCase() + s.slice(1),
+    date = (t) => new Date(t * 1000).toLocaleString();
+  function text(node, value) {
+    const s = String(value ?? '');
+    if (node.textContent !== s) node.textContent = s;
+  }
+  function el(tag, value, cls) {
+    const e = document.createElement(tag);
+    text(e, value);
+    if (cls) e.className = cls;
+    return e;
+  }
+  function button(label, fn, cls) {
+    const b = el('button', label, cls);
+    b.onclick = fn;
+    return b;
+  }
+  const views = ['stacks', 'containers', 'images', 'volumes', 'networks', 'history'],
+    tabs = {},
+    filter = $('filter'),
+    list = $('list'),
+    inspect = $('inspect'),
+    logs = $('logs'),
+    ask = $('ask');
+  let data = {},
+    view = '',
+    session = 0,
+    signed = true,
+    online = false,
+    loading = false,
+    posting = false,
+    job = null,
+    dismissed = null,
+    revision = 0,
+    checking = false;
+  const busy = () => posting || job?.state === 'running';
+  const dash = '—',
+    lower = (s) => String(s ?? '').toLowerCase(),
+    byName = (x) => x.name;
+  const paths = {
+    stacks: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+    containers: 'M2 6h20v12H2zM7 9v6m5-6v6m5-6v6',
+    images: 'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 4l9 5',
+    volumes: 'M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0',
+    networks: 'M9 2h6v6H9zM12 8v4M5 16v-4h14v4M2 16h6v6H2zm14 0h6v6h-6z',
+    history: 'M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l4 2',
+    cpu: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 19v3m6-3v3',
+    memory: 'M2 5h20v12H2zM6 9v4m4-4v4m4-4v4m4-4v4M5 17v3m5-3v3m4-3v3m5-3v3',
+    attention: 'M2 12h5l4-9 4 18 3-9h4',
+    logout: 'M10 3H4v18h6M9 12h13m-5-5 5 5-5 5',
+    refresh: 'M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8',
+    close: 'M5 5l14 14M19 5 5 19',
+    search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+    open: 'M14 3h7v7m0-7L10 14M9 5H4v15h15v-5',
+    wrap: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4',
+    copy: 'M9 9h12v12H9zM5 15H3V3h12v2',
+    download: 'M12 2v13m-5-5 5 5 5-5M3 16v5h18v-5',
+    start: 'M6 4l14 8-14 8z',
+    restart: 'M4 4v6h6M4 10a8.5 8.5 0 1 1 2 8',
+    stop: 'M5 5h14v14H5z',
+    deploy: 'M12 15V2m-5 5 5-5 5 5M3 14v6h18v-6',
+    folder: 'M2 5h8l2 3h10v12H2z'
+  };
+  function svg(tag, attrs) {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  function icon(key) {
+    const s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': true, class: 'glyph' });
+    s.append(svg('path', { d: paths[key] }));
+    return s;
+  }
+  function label(n, title) {
+    n.setAttribute('aria-label', title);
+    n.title = title;
+  }
+  function tool(n, key, title) {
+    label(n, title);
+    n.classList.add('tool');
+    n.replaceChildren(icon(key));
+    return n;
+  }
+  for (const [id, key, title] of [
+    ['reload', 'refresh', 'Refresh'],
+    ['logout', 'logout', 'Sign out'],
+    ['close', 'close', 'Close panel'],
+    ['wrap', 'wrap', 'Wrap lines'],
+    ['refresh', 'refresh', 'Refresh logs'],
+    ['copy', 'copy', 'Copy logs'],
+    ['download', 'download', 'Download logs']
+  ])
+    tool($(id), key, title);
+  for (const n of document.querySelectorAll('.brand')) {
+    const img = el('img');
+    img.width = img.height = 28;
+    img.alt = '';
+    img.src = $('favicon').href;
+    n.prepend(img);
+  }
+  for (const n of document.querySelectorAll('.entry:has([type=search])')) n.prepend(icon('search'));
+  $('machine').prepend($('harbour'));
+  $('attention').firstChild.prepend(icon('attention'));
+  $('skip').onclick = (e) => {
+    e.preventDefault();
+    $('main').focus();
+  };
+  let icons = {},
+    iconSession = -1,
+    lastSeen = 0,
+    usage = new Map(),
+    selected = '',
+    chip = 0,
+    sort = 0,
+    direction = 1,
+    paused = false,
+    entries = [],
+    visible = [],
+    trigger = null;
+  const chartKeys = ['cpu', 'memory'],
+    phone = matchMedia('(max-width: 999px)');
+  function signIn(message) {
+    session++;
+    signed = online = false;
+    data = {};
+    usage.clear();
+    icons = {};
+    lastSeen = 0;
+    job = dismissed = null;
+    revision++;
+    ask.close();
+    closePanel();
+    $('app').hidden = $('job').hidden = $('logout').hidden = true;
+    traySpace();
+    for (const id of [
+      'host',
+      'engine',
+      'health',
+      'signals',
+      'name',
+      'status',
+      'result',
+      'fields',
+      'logs',
+      'ports',
+      'controls',
+      'list',
+      'error',
+      'actionError',
+      'offline',
+      'listError',
+      'transcript',
+      'joberror',
+      'affected',
+      'question',
+      'effect',
+      'avatar',
+      'summary',
+      'condition',
+      'logError',
+      'detailError',
+      'chips',
+      'empty'
+    ])
+      $(id).replaceChildren();
+    for (const k of chartKeys) for (const prefix of ['', 'panel']) $(prefix + k).replaceChildren();
+    for (const v of views) text(tabs[v].lastChild, dash);
+    $('gate').prepend($('harbour'));
+    $('gate').hidden = false;
+    text($('denied'), message);
+    filter.value = $('token').value = $('query').value = '';
+    chip = 0;
+    $('token').type = 'password';
+    text($('reveal'), 'Show');
+    if (!phone.matches || message) $('token').focus();
+  }
+  $('reveal').onclick = () => {
+    const show = $('token').type === 'password';
+    $('token').type = show ? 'text' : 'password';
+    text($('reveal'), show ? 'Hide' : 'Show');
+  };
+  async function api(path, body) {
+    const key = session,
+      options = { redirect: 'error', signal: AbortSignal.timeout(12000) };
+    if (body)
+      Object.assign(options, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Hemodock': '1' },
+        body: JSON.stringify(body)
+      });
+    let r, v;
+    try {
+      r = await fetch(path, options);
+      v = r.status === 204 ? null : await r.json();
+    } catch {
+      if (r?.status !== 401) throw Error('Cannot reach hemodock. Try again.');
+    }
+    if (key !== session) throw Error('');
+    if (r.status === 401) {
+      signIn(
+        path === '/login'
+          ? 'That token was not accepted.'
+          : !lastSeen
+            ? ''
+            : 'Signed out or session expired. Sign in again.'
+      );
+      throw Error('');
+    }
+    if (!r.ok) throw Error(v?.error || 'Request failed.');
+    return v;
+  }
+  $('login').onsubmit = async (e) => {
+    e.preventDefault();
+    const b = $('submit');
+    b.disabled = true;
+    text(b, 'Signing in…');
+    try {
+      const request = api('/login', { token: $('token').value });
+      $('token').value = '';
+      await request;
+      signed = true;
+      $('gate').hidden = true;
+      $('machine').prepend($('harbour'));
+      change();
+      $('app').hidden = false;
+      connection('connecting');
+      poll();
+    } catch (err) {
+      if (err.message) text($('denied'), err.message);
+    } finally {
+      b.disabled = false;
+      text(b, 'Sign in');
+    }
+  };
+  $('logout').onclick = async () => {
+    try {
+      await api('/logout', {});
+      signIn('');
+    } catch (e) {
+      if (signed) text($('error'), e.message);
+    }
+  };
+  for (const v of views) {
+    const a = el('a');
+    a.href = '#' + v;
+    a.append(icon(v), el('span', cap(v)), el('small', dash));
+    tabs[v] = a;
+    $('views').append(a);
+  }
+  function change() {
+    const [hash, part] = location.hash.slice(1).split('/'),
+      next = views.includes(hash) ? hash : 'stacks';
+    let name = '';
+    if (part && ['stacks', 'containers'].includes(next))
+      try {
+        name = decodeURIComponent(part);
+      } catch {}
+    if (next !== hash) history.replaceState(null, '', '#' + next);
+    ask.close();
+    if (selected !== name) {
+      closePanel();
+      selected = name;
+    }
+    if (view !== next) {
+      view = next;
+      chip = 0;
+      filter.value = '';
+      text($('error'), '');
+      list.replaceChildren();
+      scrollTo(0, 0);
+    }
+    for (const v of views) {
+      tabs[v].removeAttribute('aria-current');
+      if (v === view) tabs[v].setAttribute('aria-current', 'page');
+    }
+    text($('title'), cap(view));
+    filter.placeholder =
+      'Find ' + (view === 'history' ? 'an action' : view === 'images' ? 'an image' : 'a ' + view.slice(0, -1)) + '…';
+    $('overview').hidden = view !== 'stacks';
+    render();
+  }
+  function requestClose() {
+    if (history.state?.drawer) history.back();
+    else {
+      history.replaceState(null, '', '#' + view);
+      change();
+    }
+  }
+  function link(n, c) {
+    n.href = '#' + view + '/' + encodeURIComponent(c.name);
+    n.onclick = (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
+      e.preventDefault();
+      trigger = n;
+      history.pushState({ drawer: true }, '', n.href);
+      change();
+    };
+  }
+  onhashchange = change;
+  filter.oninput = render;
+  $('reload').onclick = () => poll();
+  document.addEventListener('keydown', (e) => {
+    if (!signed || ask.open || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === 'Escape' && !$('job').hidden && !$('dismiss').hidden && !e.target.matches?.('input')) {
+      e.preventDefault();
+      $('dismiss').click();
+      return;
+    }
+    if (e.key === '/' && !e.target.matches?.('input,select')) {
+      e.preventDefault();
+      if (inspect.open) switchTab(false);
+      (inspect.open ? $('query') : filter).focus();
+    }
+  });
+  function age(t) {
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - t));
+    for (const [n, u] of [
+      [86400, 'd'],
+      [3600, 'h'],
+      [60, 'm'],
+      [1, 's']
+    ])
+      if (s >= n) return Math.floor(s / n) + u + ' ago';
+    return 'just now';
+  }
+  function connection(state, msg = '') {
+    online = state === 'connected';
+    text($('state'), online ? 'Live' : msg ? 'Offline' : 'Connecting…');
+    $('state').className = 'push dot ' + (online ? 'ok' : 'warn');
+    text($('offline'), msg + (msg && lastSeen ? ' Last update: ' + age(lastSeen) + '.' : ''));
+    lock();
+  }
+  function lock() {
+    for (const b of document.querySelectorAll('.actions button,#accept')) {
+      b.disabled = !online || busy() || !!b.blocked || !data.actions_allowed;
+      b.classList.toggle(
+        'working',
+        job?.state === 'running' && job.target === b.targetName && job.kind === b.kind && job.action === b.action
+      );
+    }
+  }
+  function actions(box, x, kind) {
+    const stamp = JSON.stringify([x.name, x.state, x.deploy_blocked, data.actions_allowed]);
+    if (stamp === box.stamp && box.childElementCount) return;
+    box.stamp = stamp;
+    box.replaceChildren();
+    const options = [];
+    if (['stopped', 'partial', 'exited', 'created'].includes(x.state)) options.push('start');
+    if (['partial', 'running', 'restarting'].includes(x.state)) options.push('stop', 'restart');
+    if (kind === 'stack') options.push('deploy');
+    if (!data.actions_allowed) return;
+    for (const a of options) {
+      const b = tool(
+        button('', () => confirmAction(a, kind, x.name)),
+        a,
+        cap(a) + ' ' + x.name
+      );
+      b.action = b.dataset.action = a;
+      b.targetName = x.name;
+      b.kind = kind;
+      b.blocked = a === 'deploy' && x.deploy_blocked;
+      if (b.blocked) b.title = x.deploy_blocked;
+      if (a === 'deploy' || box.id === 'controls') b.append(el('span', cap(a)));
+      box.append(b);
+    }
+  }
+  function targets(kind, name) {
+    return kind === 'stack' ? data.containers.filter((c) => c.stack === name).map(byName) : [name];
+  }
+  function confirmAction(a, kind, name) {
+    if (busy() || !online) return;
+    if (a === 'start') return run(a, kind, name);
+    text($('question'), `${cap(a)} ${kind} “${name}”?`);
+    text(
+      $('effect'),
+      a === 'deploy'
+        ? 'Deploy downloads newer images first, then starts the stack; containers with a new version restart.'
+        : a === 'stop'
+          ? 'These containers will stop and stay offline until started again.'
+          : 'These containers will restart. Services may be briefly unavailable.'
+    );
+    const names = targets(kind, name);
+    $('affected').replaceChildren(...names.map((n) => el('li', n)));
+    text($('accept'), cap(a));
+    $('accept').onclick = () => {
+      ask.close();
+      run(a, kind, name);
+    };
+    ask.valid = () =>
+      JSON.stringify(names) === JSON.stringify(targets(kind, name)) &&
+      !(a === 'deploy' && data.stacks.find((s) => s.name === name)?.deploy_blocked);
+    ask.showModal();
+  }
+  function traySpace() {
+    const box = $('job');
+    document.documentElement.style.setProperty('--tray', box.hidden ? '0px' : box.offsetHeight + 24 + 'px');
+  }
+  new ResizeObserver(traySpace).observe($('job'));
+  $('cancel').onclick = () => ask.close();
+  async function run(a, kind, name) {
+    if (!online || busy() || !data.actions_allowed) return;
+    posting = true;
+    revision++;
+    lock();
+    const error = inspect.open ? $('actionError') : $('error');
+    text(error, '');
+    const key = session;
+    try {
+      const j = await api(`/api/${kind}s/${encodeURIComponent(name)}/${a}`, {});
+      dismissed = null;
+      showJob(j);
+    } catch (e) {
+      if (key === session) {
+        text(error, e.message);
+        error.scrollIntoView({ block: 'nearest' });
+      }
+    } finally {
+      posting = false;
+      revision++;
+      lock();
+      if (signed) {
+        poll();
+      }
+    }
+  }
+  function showJob(j) {
+    if (!j || (dismissed === j.id && j.state !== 'running')) return;
+    if (j.state === 'running') dismissed = null;
+    if (job?.id !== j.id) $('transcript').scrollTop = 0;
+    job = j;
+    $('job').hidden = false;
+    const running = j.state === 'running';
+    $('dismiss').hidden = running;
+    $('job').classList.toggle('running', running);
+    $('job').classList.toggle('failed', j.state === 'failed');
+    text($('result'), `${cap(j.action)} ${j.kind} “${j.target}” · ${j.state === 'ok' ? 'done' : j.state}`);
+    text($('elapsed'), j.seconds + ' s');
+    text($('transcript'), j.output || 'No output yet.');
+    text($('joberror'), '');
+    lock();
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+  }
+  $('dismiss').onclick = () => {
+    dismissed = job.id;
+    job = null;
+    $('job').hidden = true;
+    traySpace();
+    (inspect.open ? $('close') : filter).focus();
+  };
+  async function checkJob() {
+    if (document.hidden || !signed || checking || job?.state !== 'running') return;
+    checking = true;
+    const key = session,
+      rev = revision;
+    try {
+      const j = await api('/api/job');
+      if (key !== session || rev !== revision) return;
+      if (!j) {
+        text($('result'), `${cap(job.action)} ${job.kind} “${job.target}” · unknown`);
+        text($('joberror'), 'Job no longer available. Check history.');
+        job.state = 'unknown';
+        $('job').classList.remove('running');
+        $('dismiss').hidden = false;
+        lock();
+      } else {
+        showJob(j);
+        if (j.state !== 'running') {
+          revision++;
+          poll();
+        }
+      }
+    } catch (e) {
+      if (key === session) text($('joberror'), e.message);
+    } finally {
+      checking = false;
+    }
+  }
+  const tone = (s) =>
+    ['healthy', 'running', 'ok'].includes(s)
+      ? 'ok'
+      : ['unhealthy', 'failed', 'dead'].includes(s)
+        ? 'hot'
+        : ['partial', 'starting', 'restarting'].includes(s)
+          ? 'warn'
+          : 'dim';
+  function mark(node, state, label = state) {
+    node.className = 'dot ' + tone(state);
+    text(node, label);
+  }
+  // Reconcile by identity, leaving unchanged nodes and their selections in place.
+  function sync(parent, items, key, make, update) {
+    const old = new Map(Array.from(parent.children, (n) => [n.key, n]));
+    let next = parent.firstChild;
+    for (const item of items) {
+      const k = key(item),
+        node = old.get(k) || make(item);
+      old.delete(k);
+      node.key = k;
+      update(node, item);
+      if (node !== next) parent.insertBefore(node, next);
+      next = node.nextSibling;
+    }
+    for (const n of old.values()) n.remove();
+  }
+  // Container samples are right-aligned. CPU is per core except in the host summary.
+  const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }),
+    fmt = (n) => number.format(n);
+  function size(b) {
+    if (b == null) return dash;
+    let i = 0;
+    while (b >= 1000 && i < 5) {
+      b /= 1000;
+      i++;
+    }
+    return fmt(b) + '\u00a0' + ['B', 'KB', 'MB', 'GB', 'TB', 'PB'][i];
+  }
+  function value(k, n) {
+    return n == null ? dash : k === 'cpu' ? fmt(n / 10) + '%' : size(n * 1000);
+  }
+  const sample = (x, k) => usage.get(x.name)?.[k]?.at(-1),
+    state = (c) => (c.state === 'running' && c.health ? c.health : c.state);
+  function sum(k) {
+    const a = [];
+    for (const u of usage.values())
+      u[k].forEach((n, i) => {
+        const t = u[k].length - i - 1;
+        a[t] = (a[t] || 0) + n;
+      });
+    return a.reverse().map((n) => (k === 'cpu' ? n / data.cores : n));
+  }
+  function spark(node, a, large = false) {
+    if (!node.firstChild) {
+      const s = svg('svg', { viewBox: '0 0 240 60', preserveAspectRatio: 'none', 'aria-hidden': true });
+      s.append(
+        svg('path', { fill: 'currentColor', opacity: '.16' }),
+        svg('path', {
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': large ? 1.6 : 1.2,
+          'vector-effect': 'non-scaling-stroke'
+        })
+      );
+      node.append(s);
+    }
+    // Downsample tiny graphs in four-sample buckets, preserving newest alignment.
+    let step = 1;
+    if (!large && a.length > 32) {
+      step = 4;
+      const buckets = [];
+      for (let i = a.length; i > 0; i -= step) {
+        const part = a.slice(Math.max(0, i - step), i);
+        buckets.unshift(part.reduce((x, y) => x + y, 0) / part.length);
+      }
+      a = buckets;
+    }
+    const s = node.firstChild,
+      max = Math.max(1, ...a),
+      points = a.map(
+        (v, i) => `${(240 - ((a.length - 1 - i) * step * 240) / 119).toFixed(1)} ${(57 - (v * 53) / max).toFixed(1)}`
+      );
+    if (points.length === 1) points.unshift('237 ' + points[0].split(' ')[1]);
+    const d = points.length ? 'M' + points.join('L') : '';
+    s.lastChild.setAttribute('d', d);
+    s.firstChild.setAttribute('d', d ? `${d}V60H${points[0].split(' ')[0]}Z` : '');
+  }
+  function metric(k, a, panel = false, limit = null) {
+    const box = $((panel ? 'panel' : '') + k),
+      cpu = k === 'cpu',
+      total = cpu
+        ? panel
+          ? 'per core'
+          : data.cores
+            ? data.cores + ' cores'
+            : dash
+        : panel
+          ? limit
+            ? 'limit ' + size(limit)
+            : ''
+          : size(data.memory || null);
+    if (!box.firstChild) {
+      const title = el(panel ? 'h3' : 'h2', '', 'row');
+      title.append(icon(k), el('span', cpu ? 'CPU' : 'Memory'), el('small', '10 min', 'push'));
+      const row = el('div', '', 'row');
+      row.append(el('strong'), el('span', '', 'dim'));
+      const graph = el('div', '', 'plot');
+      box.append(title, row, graph);
+      if (panel) {
+        graph.tabIndex = 0;
+        graph.setAttribute('role', 'slider');
+        label(graph, (cpu ? 'CPU' : 'Memory') + ' history');
+        graph.onpointermove = graph.onpointerdown = (e) => {
+          const rect = graph.getBoundingClientRect();
+          graph.read(Math.round(((rect.right - e.clientX) * 119) / rect.width));
+        };
+        graph.onblur = graph.onpointerleave = () => graph.read(null);
+        graph.onkeydown = (e) => {
+          if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+            e.preventDefault();
+            graph.read((graph.index || 0) + (e.key === 'ArrowLeft' ? 1 : -1));
+          }
+        };
+      }
+    }
+    const [, row, g] = box.children;
+    spark(g, a, true);
+    if (!panel) row.title = cpu ? 'Combined CPU as a share of all cores' : 'Combined memory against total RAM';
+    g.read = (index) => {
+      g.index = index == null || !a.length ? null : Math.min(a.length - 1, Math.max(0, index));
+      const n = g.index ?? 0,
+        v = value(k, a.at(-1 - n));
+      text(row.firstChild, v);
+      const caption = g.index == null ? total : new Date((data.now - n * data.step) * 1000).toLocaleTimeString();
+      text(row.lastChild, caption);
+      g.classList.toggle('point', g.index != null);
+      g.style.setProperty('--at', 100 - (100 * n) / 119 + '%');
+      if (panel) {
+        g.setAttribute('aria-valuemax', Math.max(0, a.length - 1));
+        g.setAttribute('aria-valuenow', Math.max(0, a.length - 1 - n));
+        g.setAttribute('aria-valuetext', caption + ' ' + v);
+      }
+    };
+    g.read(g.index);
+  }
+  const stopped = (c) => !['running', 'restarting'].includes(c.state),
+    problem = (c) => stopped(c) || c.health === 'unhealthy' || c.state === 'restarting';
+  function overview() {
+    const cs = data.containers,
+      issues = cs.filter(problem).length,
+      blocked = data.stacks.filter((s) => s.deploy_blocked).length;
+    text($('host'), data.host);
+    $('host').title = data.host;
+    text($('engine'), 'Docker ' + data.docker);
+    text(
+      $('health'),
+      !cs.length
+        ? 'No containers'
+        : issues
+          ? issues + ' need' + (issues === 1 ? 's' : '') + ' attention'
+          : `All ${cs.length} container${cs.length === 1 ? '' : 's'} running`
+    );
+    for (const k of chartKeys) metric(k, sum(k));
+    const signals = [
+      ['Stopped', cs.filter(stopped).length, 'dim'],
+      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy').length, 'hot'],
+      ['Restarting', cs.filter((c) => c.state === 'restarting').length, 'warn'],
+      ['Deploy blocked', blocked, 'warn']
+    ];
+    sync(
+      $('signals'),
+      signals,
+      (x) => x[0],
+      () => {
+        const p = el('p', '', 'row');
+        p.append(el('span'), el('strong'));
+        return p;
+      },
+      (p, [s, n, t]) => {
+        text(p.firstChild, s);
+        text(p.lastChild, n);
+        p.className = 'row ' + (n ? t : 'dim');
+      }
+    );
+    $('attention').classList.toggle('clear', !blocked && !issues && !!cs.length);
+  }
+  function iconFor(x) {
+    const keys = [x.name, x.service, x.image?.split('/').pop().split(/[:@]/)[0], x.stack];
+    for (const k of keys.filter(Boolean)) {
+      const name = lower(k),
+        src = icons[name] || icons[name.replace(/-1$/, '')];
+      if (typeof src === 'string' && /^data:image\//i.test(src)) return src;
+    }
+    return x.children?.length === 1 ? iconFor(x.children[0]) : '';
+  }
+  function tile(n, x) {
+    const src = iconFor(x),
+      stamp = x.name + ':' + src;
+    if (stamp === n.stamp) return;
+    n.stamp = stamp;
+    n.className = 'tile';
+    n.setAttribute('aria-hidden', 'true');
+    const mono = () => {
+      const palette = ['blue', 'purple', 'cyan', 'green', 'red', 'orange'];
+      n.style.color = `var(--${palette[Array.from(x.name).reduce((h, c) => (31 * h + c.codePointAt(0)) >>> 0, 0) % 6]})`;
+      text(n, x.name[0]?.toUpperCase());
+    };
+    if (!src) {
+      mono();
+      return;
+    }
+    const img = el('img');
+    img.alt = '';
+    img.width = img.height = 30;
+    img.loading = 'lazy';
+    img.onerror = () => {
+      if (n.stamp === stamp) {
+        img.remove();
+        mono();
+      }
+    };
+    img.src = src;
+    n.replaceChildren(img);
+  }
+  function ports(c) {
+    const result = new Map(),
+      loop = (h) => /^(127\.|localhost$|\[::1\]$)/i.test(h);
+    for (const p of c.ports) {
+      const m = /^(\[[a-f\d:.]+\]|[\d.]+):(\d+)->(\d+)\/tcp$/i.exec(p);
+      if (!m) continue;
+      const [, ip, outer, inner] = m,
+        h = ['0.0.0.0', '[::]'].includes(ip) ? location.hostname : ip,
+        scheme = [outer, inner].some((v) => v.endsWith('443')) ? 'https' : 'http';
+      const href = loop(h) && !loop(location.hostname) ? '' : `${scheme}://${h}:${outer}`;
+      result.set(h + ':' + outer, { href, outer, p });
+    }
+    return [...result.values()];
+  }
+  function links(n, c, mode) {
+    const stamp = JSON.stringify(c.ports);
+    if (n.stamp === stamp) return;
+    n.stamp = stamp;
+    n.replaceChildren();
+    const all = ports(c);
+    if (!all.length && mode === 'table') text(n, c.ports[0] || dash);
+    for (const { href, outer, p } of mode === 'panel' ? all : all.slice(0, 1)) {
+      const a = el(href ? 'a' : 'span', mode === 'row' && href ? '' : outer, 'port');
+      a.title = p;
+      if (href) {
+        a.href = href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        label(a, 'Open ' + c.name + ' on port ' + outer);
+        a.append(icon('open'));
+      }
+      n.append(a);
+    }
+    if (mode === 'table' && all.length > 1) n.append(el('small', ' +' + (all.length - 1)));
+  }
+  function makeName() {
+    const a = el('a', '', 'member');
+    a.append(el('span'), el('span'));
+    return a;
+  }
+  // Keep the replica suffix visible even when a long project prefix is clipped.
+  function identifier(node, name) {
+    if (node.textContent === name) return;
+    node.translate = false;
+    node.title = name;
+    if (name.length > 24) {
+      node.classList.add('identifier');
+      node.replaceChildren(el('span', name.slice(0, -7)), el('span', name.slice(-7)));
+    } else {
+      node.classList.remove('identifier');
+      text(node, name);
+    }
+  }
+  function updateName(n, c) {
+    tile(n.firstChild, c);
+    identifier(n.lastChild, c.name);
+    link(n, c);
+    n.title = c.name + ' · ' + c.image;
+  }
+  function heat(n, c) {
+    const cpu = sample(c, 'cpu');
+    text(n, value('cpu', cpu));
+    n.className = 'heat';
+    n.style.setProperty('--heat', Math.min(100, (cpu || 0) / 10) + '%');
+  }
+  function makeStack() {
+    const box = el('section', '', 'card stack'),
+      head = el('div', '', 'row'),
+      meta = el('div', '', 'meta'),
+      row = el('div', '', 'row'),
+      path = el('div', '', 'row path');
+    path.append(icon('folder'), el('span'));
+    row.append(el('h3'), el('span'));
+    meta.append(row, path);
+    head.append(el('span'), meta, el('div', '', 'actions'));
+    box.append(head, el('p', '', 'warn'), el('div', '', 'members'));
+    return box;
+  }
+  function stack(box, x) {
+    const [head, reason, members] = box.children,
+      [pic, meta, buttons] = head.children;
+    tile(pic, x);
+    identifier(meta.firstChild.firstChild, x.name);
+    mark(meta.firstChild.lastChild, x.state, `${x.running}/${x.total}`);
+    meta.firstChild.lastChild.title = x.state;
+    meta.lastChild.hidden = x.loose;
+    text(meta.lastChild.lastChild, x.directory || 'No directory recorded');
+    meta.lastChild.title = x.directory || '';
+    if (!x.loose) actions(buttons, x, 'stack');
+    text(reason, x.deploy_blocked ? 'Deploy unavailable: ' + x.deploy_blocked : '');
+    sync(
+      members,
+      x.children,
+      byName,
+      () => {
+        const row = el('div', '', 'line');
+        row.append(
+          makeName(),
+          el('span'),
+          el('span'),
+          el('span', '', 'ram'),
+          el('span', '', 'mini'),
+          el('span', '', 'external')
+        );
+        return row;
+      },
+      (row, c) => {
+        const [name, status, cpu, ram, graph, open] = row.children;
+        updateName(name, c);
+        mark(status, state(c), cap(state(c)));
+        heat(cpu, c);
+        text(ram, value('memory', sample(c, 'memory')));
+        spark(graph, usage.get(c.name)?.cpu || []);
+        links(open, c, 'row');
+      }
+    );
+  }
+  function stacks(rows) {
+    if (!list.firstChild) {
+      list.className = 'columns';
+      list.append(el('div'), el('div'));
+    }
+    const columns = [[], []],
+      weights = [0, 0];
+    for (const x of rows) {
+      const i = phone.matches || weights[0] <= weights[1] ? 0 : 1;
+      columns[i].push(x);
+      weights[i] += 2 + x.children.length;
+    }
+    columns.forEach((items, i) => sync(list.children[i], items, byName, makeStack, stack));
+  }
+  phone.onchange = () => {
+    if (view === 'stacks') render();
+  };
+  const headings = {
+    containers: ['Name', 'Stack', 'State', 'CPU', 'Memory', 'Ports', 'Uptime', 'Actions'],
+    images: ['Image', 'Size', 'Created', 'Status'],
+    volumes: ['Volume', 'Driver', 'Stack', 'Status'],
+    networks: ['Network', 'Driver', 'Stack', 'Status'],
+    history: ['Action', 'When', 'Source', 'Duration', 'Result']
+  };
+  function makeTable() {
+    const table = el('table', '', view),
+      tr = el('tr');
+    table.setAttribute('aria-label', cap(view));
+    table.createTHead().append(tr);
+    headings[view].forEach((s, i) => {
+      const th = el('th', s);
+      th.scope = 'col';
+      if (view === 'containers' && i < 7)
+        th.replaceChildren(
+          button(s, () => {
+            direction = sort === i ? -direction : 1;
+            sort = i;
+            render();
+          })
+        );
+      tr.append(th);
+    });
+    table.createTBody();
+    return table;
+  }
+  function makeRecord() {
+    const tr = el('tr');
+    for (const h of headings[view]) {
+      const cell = el('td');
+      cell.dataset.label = h;
+      tr.append(cell);
+    }
+    if (view === 'containers') {
+      tr.cells[0].append(makeName());
+      tr.cells[7].append(el('div', '', 'actions'));
+    }
+    if (view === 'images') tr.cells[1].append(el('span'), el('div', '', 'meter'));
+    return tr;
+  }
+  function record(tr, x) {
+    const [a, b, c, d, e, f, g, h] = tr.cells;
+    if (view === 'containers') {
+      updateName(a.firstChild, x);
+      text(b, x.stack || dash);
+      mark(c, state(x), cap(state(x)));
+      c.title = x.status;
+      heat(d, x);
+      text(e, value('memory', sample(x, 'memory')));
+      links(f, x, 'table');
+      text(g, x.state === 'running' ? x.status.replace(/^Up /, '').replace(/ \(.*\)$/, '') : dash);
+      g.title = x.status;
+      actions(h.firstChild, x, 'container');
+      return;
+    }
+    if (view === 'history') {
+      text(a, `${cap(x.action)} ${x.kind} “${x.target}”`);
+      text(b, age(x.at));
+      b.title = date(x.at);
+      text(c, cap(x.source));
+      text(d, x.seconds + ' s');
+      mark(e, x.ok ? 'ok' : 'failed', x.ok ? 'Done' : 'Failed');
+      return;
+    }
+    if (view === 'images') {
+      text(a, x.tags.join(', ') || x.id);
+      a.title = x.id;
+      text(b.firstChild, size(x.size));
+      b.lastChild.style.setProperty('--heat', (100 * x.size) / Math.max(1, data.images[0].size) + '%');
+      text(c, age(x.created));
+      c.title = date(x.created);
+    } else {
+      text(a, x.name);
+      text(b, x.driver + (x.internal ? ' · internal' : ''));
+      text(c, x.stack || dash);
+    }
+    mark(d, x.used ? 'ok' : 'unused', x.used ? 'In use' : 'Unused');
+  }
+  function uptime(status) {
+    const m = /^Up (?:About )?(\d+|an?|Less than a) (second|minute|hour|day|week|month|year)/i.exec(status);
+    if (!m) return null;
+    return (
+      (+m[1] || 1) *
+      { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800, month: 2592000, year: 31536000 }[lower(m[2])]
+    );
+  }
+  function order(x) {
+    if (sort === 6) return uptime(x.status);
+    if (sort === 5) return ports(x)[0]?.outer || x.ports[0];
+    return [x.name, x.stack || '', state(x), sample(x, 'cpu'), sample(x, 'memory')][sort];
+  }
+  const compare = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+  function records(rows) {
+    list.className = 'card records';
+    if (!list.firstChild) list.append(makeTable());
+    const table = list.firstChild;
+    if (view === 'containers') {
+      for (const [i, n] of Array.from(table.tHead.rows[0].cells).entries()) {
+        if (sort === i) n.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
+        else n.removeAttribute('aria-sort');
+      }
+      rows.sort((a, b) => {
+        const x = order(a),
+          y = order(b);
+        return x == null || y == null
+          ? (x == null) - (y == null)
+          : direction * (typeof x === 'number' ? x - y : compare(x, y));
+      });
+    }
+    if (view === 'history') {
+      let day = '',
+        i = 0;
+      const groups = [];
+      for (const x of rows) {
+        const key = new Date(x.at * 1000).toLocaleDateString(undefined, { dateStyle: 'full' });
+        if (key !== day) {
+          day = key;
+          groups.push({ day });
+        }
+        groups.push({ ...x, index: i++ });
+      }
+      sync(
+        table.tBodies[0],
+        groups,
+        (x) => x.day || x.index,
+        (x) => {
+          if (!x.day) return makeRecord();
+          const row = el('tr', '', 'day'),
+            th = el('th', x.day);
+          th.colSpan = 5;
+          th.scope = 'rowgroup';
+          row.append(th);
+          return row;
+        },
+        (tr, x) => {
+          if (!x.day) record(tr, x);
+        }
+      );
+    } else sync(table.tBodies[0], rows, (x) => x.name ?? x.id, makeRecord, record);
+  }
+  function render() {
+    if (!view || !signed) return;
+    for (const v of views) text(tabs[v].lastChild, data[v]?.length ?? dash);
+    const all = data[view],
+      q = lower(filter.value.trim()),
+      cs = data.containers || [];
+    text($('listError'), data[view + 'Error'] || '');
+    $('chips').hidden = view !== 'containers';
+    $('overview').classList.toggle('loading', !data.containers);
+    list.hidden = !all;
+    list.classList.remove('skeleton');
+    if (!all) {
+      if (!data[view + 'Error']) {
+        list.hidden = false;
+        list.className = 'skeleton';
+      }
+      text($('empty'), data[view + 'Error'] ? '' : 'Loading…');
+      text($('summary'), '');
+      return;
+    }
+    if (selected) panel();
+    let items = all,
+      summary = '';
+    if (view === 'stacks') {
+      overview();
+      const children = cs.filter((c) => !c.stack);
+      if (children.length) {
+        const running = children.filter((c) => c.state === 'running').length;
+        items = [
+          ...all,
+          {
+            name: 'Not in a stack',
+            loose: true,
+            running,
+            total: children.length,
+            state: running === children.length ? 'running' : 'partial',
+            children
+          }
+        ];
+      }
+      summary = all.length + ' stacks · ' + cs.length + ' containers';
+    } else if (view === 'containers') {
+      const tests = [() => true, (c) => c.state === 'running', stopped, problem],
+        names = ['All', 'Running', 'Stopped', 'Needs attention'];
+      sync(
+        $('chips'),
+        names,
+        (x) => x,
+        (s) =>
+          button('', () => {
+            chip = names.indexOf(s);
+            render();
+          }),
+        (n, s) => {
+          const i = names.indexOf(s);
+          text(n, s + ' ' + cs.filter(tests[i]).length);
+          n.setAttribute('aria-pressed', i === chip);
+        }
+      );
+      items = cs.filter(tests[chip]);
+    } else if (view === 'images') {
+      const bytes = (xs) => size(xs.reduce((sum, x) => sum + x.size, 0));
+      summary = bytes(all) + ' total · ' + bytes(all.filter((x) => !x.used)) + ' unused';
+    }
+    const rows = items.filter(
+      (x) =>
+        !q ||
+        lower(JSON.stringify(Object.values(x))).includes(q) ||
+        (view === 'history'
+          ? x.ok
+            ? 'ok done'
+            : 'failed'
+          : x.used == null
+            ? ''
+            : x.used
+              ? 'in use'
+              : 'unused'
+        ).includes(q)
+    );
+    text($('summary'), q ? `${rows.length} of ${items.length}` : summary);
+    text($('empty'), rows.length ? '' : q || chip ? 'No matches.' : 'No ' + view + '.');
+    list.hidden = !rows.length;
+    if (view === 'stacks') stacks(rows);
+    else records(rows);
+    lock();
+  }
+  async function loadIcons(key) {
+    if (iconSession === key) return;
+    iconSession = key;
+    try {
+      const result = await api('/api/icons');
+      if (session === key) {
+        icons = result;
+        render();
+      }
+    } catch {
+      /* Older servers have no icon route. */
+    }
+  }
+  let again = false,
+    inventory = false,
+    refreshInventory = false;
+  async function poll() {
+    if (document.hidden || !signed) return;
+    if (loading) {
+      again = true;
+      return;
+    }
+    loading = true;
+    const key = session,
+      rev = revision;
+    try {
+      const o = await api('/api/overview');
+      if (key !== session) return;
+      Object.assign(data, o);
+      const groups = new Map(o.stacks.map((s) => [s.name, (s.children = [])]));
+      for (const c of o.containers) groups.get(c.stack)?.push(c);
+      $('logout').hidden = false;
+      $('readonly').hidden = o.actions_allowed;
+      lastSeen = Date.now() / 1000;
+      usage = new Map((o.usage || []).map((u) => [u.name, u]));
+      connection('connected');
+      if (!posting && rev === revision && job?.state !== 'running') showJob(o.job);
+      if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
+      render();
+      loadIcons(key);
+      loadInventory(key);
+    } catch (e) {
+      if (key === session) {
+        connection('not updating', e.message);
+        if (!lastSeen) {
+          list.hidden = true;
+          text($('empty'), 'Waiting for a connection…');
+        }
+      }
+    } finally {
+      loading = false;
+      if (again) {
+        again = false;
+        poll();
+      }
+    }
+  }
+  async function loadInventory(key) {
+    if (inventory) {
+      refreshInventory = true;
+      return;
+    }
+    inventory = true;
+    try {
+      // Serialize inventory reads to avoid queueing several calls on the host.
+      for (const v of new Set([view, ...views.slice(2)])) {
+        if (document.hidden || key !== session) break;
+        if (views.indexOf(v) < 2) continue;
+        try {
+          const items = await api('/api/' + v);
+          if (key !== session) return;
+          if (v === 'images') items.sort((a, b) => b.size - a.size);
+          if (v !== 'history' || JSON.stringify(items) !== JSON.stringify(data[v])) data[v] = items;
+          data[v + 'Error'] = '';
+        } catch (e) {
+          if (key !== session) return;
+          data[v + 'Error'] = e.message;
+        }
+        if (v === view) render();
+        else text(tabs[v].lastChild, data[v]?.length ?? '–');
+      }
+    } finally {
+      inventory = false;
+      if (refreshInventory && signed && online) {
+        refreshInventory = false;
+        loadInventory(session);
+      }
+    }
+  }
+  let detail = 0,
+    logRequest = 0,
+    fetching = false;
+  function url(name) {
+    return '/api/containers/' + encodeURIComponent(name);
+  }
+  function closePanel() {
+    detail++;
+    logRequest++;
+    fetching = false;
+    entries = visible = [];
+    selected = '';
+    if (inspect.open) {
+      $('app').after($('job'));
+      inspect.close();
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      else filter.focus({ preventScroll: true });
+      trigger = null;
+    }
+  }
+  $('close').onclick = requestClose;
+  inspect.oncancel = (e) => {
+    e.preventDefault();
+    requestClose();
+  };
+  inspect.onclick = (e) => {
+    if (e.target === inspect && e.clientX < inspect.getBoundingClientRect().left) requestClose();
+  };
+  function switchTab(details) {
+    $('reader').hidden = details;
+    $('facts').hidden = !details;
+    $('logTab').setAttribute('aria-pressed', !details);
+    $('detailTab').setAttribute('aria-pressed', details);
+    if (!details && $('auto').checked && !paused) loadLogs(true);
+  }
+  $('logTab').onclick = () => switchTab(false);
+  $('detailTab').onclick = () => switchTab(true);
+  function panel() {
+    const c = data.containers.find((x) => x.name === selected),
+      u = usage.get(selected);
+    if (!inspect.open) {
+      text($('name'), selected);
+      for (const id of [
+        'actionError',
+        'detailError',
+        'logError',
+        'count',
+        'status',
+        'ports',
+        'controls',
+        'condition',
+        'avatar'
+      ])
+        text($(id), '');
+      $('ports').stamp = null;
+      $('avatar').stamp = null;
+      $('auto').checked = true;
+      $('query').value = '';
+      pause(false);
+      text($('fields'), 'Loading…');
+      text(logs, 'Loading…');
+      inspect.append($('job'));
+      inspect.showModal();
+      inspect.scrollTop = 0;
+      switchTab(false);
+      details(selected);
+    }
+    if (!c) {
+      text($('actionError'), 'Container no longer listed.');
+      $('controls').replaceChildren();
+      $('ports').replaceChildren();
+      $('ports').stamp = null;
+      for (const k of chartKeys) metric(k, [], true);
+      return;
+    }
+    if ($('actionError').textContent === 'Container no longer listed.') text($('actionError'), '');
+    tile($('avatar'), c);
+    mark($('condition'), state(c), cap(state(c)));
+    text($('status'), [c.status, c.service].filter(Boolean).join(' · '));
+    actions($('controls'), c, 'container');
+    links($('ports'), c, 'panel');
+    for (const k of chartKeys) metric(k, u?.[k] || [], true, u?.limit);
+  }
+  async function copy(s, b) {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(s);
+      ok = true;
+    } catch {
+      const input = el('textarea');
+      input.value = s;
+      inspect.append(input);
+      input.select();
+      try {
+        ok = document.execCommand('copy');
+      } catch {}
+      input.remove();
+      b.focus();
+    }
+    const note = el('span', ok ? 'Copied' : 'Copy failed', 'toast');
+    note.setAttribute('role', 'status');
+    inspect.append(note);
+    setTimeout(() => note.remove(), 1800);
+  }
+  async function details(name) {
+    const key = ++detail;
+    try {
+      const f = await api(url(name));
+      if (key !== detail || !inspect.open) return;
+      const fields = $('fields'),
+        c = data.containers.find((x) => x.name === name);
+      fields.replaceChildren();
+      const moment = (s) =>
+        !s || s.startsWith('0001-') ? dash : Number.isFinite(Date.parse(s)) ? new Date(s).toLocaleString() : s;
+      function group(title, pairs) {
+        const dl = el('dl');
+        fields.append(el('h3', title), dl);
+        for (const [key, v] of Object.entries(pairs)) {
+          const dd = el('dd', v ?? dash);
+          if (['Container ID', 'Image', 'Image ID'].includes(key) && v) {
+            const b = tool(
+              button('', () => copy(v, b)),
+              'copy',
+              'Copy ' + key
+            );
+            dd.append(b);
+          }
+          dl.append(el('dt', key), dd);
+        }
+      }
+      function items(title, values) {
+        const ul = el('ul');
+        for (const v of values) ul.append(el('li', v));
+        fields.append(el('h3', title), values.length ? ul : el('p', 'None', 'dim'));
+      }
+      group('Container', {
+        'Container ID': f.id,
+        Image: f.image,
+        'Image ID': f.image_id,
+        Command: f.command.join(' ') || dash,
+        Stack: c?.stack,
+        Service: c?.service,
+        Ports: c?.ports.join(', ') || dash
+      });
+      group('Runtime', {
+        State: f.state,
+        Created: c ? date(c.created) : dash,
+        Started: moment(f.started),
+        Finished: moment(f.finished),
+        'Exit code': f.exit_code,
+        'Restart policy': f.restart_policy,
+        Restarts: f.restarts
+      });
+      items(
+        'Mounts',
+        f.mounts.map((m) => `${m.source} → ${m.target} (${m.writable ? 'writable' : 'read-only'})`)
+      );
+      items('Networks', f.networks);
+      items('Environment', f.environment);
+      fields.append(el('p', 'Environment values are hidden.', 'dim'));
+    } catch (e) {
+      if (key === detail) {
+        text($('fields'), '');
+        text($('detailError'), e.message);
+      }
+    }
+  }
+  const selectedLogs = () => {
+    const s = getSelection();
+    return !s.isCollapsed && s.rangeCount && s.getRangeAt(0).intersectsNode(logs);
+  };
+  function pause(on) {
+    paused = on;
+    $('jump').hidden = !on;
+  }
+  logs.onscroll = () => {
+    if (!$('reader').hidden && $('auto').checked) pause(logs.scrollHeight - logs.clientHeight - logs.scrollTop > 6);
+  };
+  function follow() {
+    pause(false);
+    logs.scrollTop = logs.scrollHeight;
+    loadLogs();
+  }
+  $('jump').onclick = follow;
+  $('auto').onchange = () => {
+    $('auto').checked ? follow() : pause(false);
+  };
+  $('wrap').onclick = () => {
+    $('wrap').setAttribute('aria-pressed', !logs.classList.toggle('nowrap'));
+    if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
+  };
+  const clock = new Intl.DateTimeFormat(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  function drawLogs() {
+    const q = $('query').value,
+      re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+    let count = 0;
+    visible = q
+      ? entries.filter((l) => {
+          const matches = l.text.match(re);
+          count += matches?.length || 0;
+          return !!matches;
+        })
+      : entries;
+    text($('count'), q ? fmt(count) + (count === 1 ? ' match' : ' matches') : '');
+    if (!visible.length) {
+      text(logs, q ? 'No matches.' : 'No log lines.');
+      return;
+    }
+    if (logs.firstChild?.nodeType === 3) logs.replaceChildren();
+    sync(
+      logs,
+      visible.map((l, i) => ({ l, i })),
+      (x) => x.i,
+      () => {
+        const row = el('div');
+        row.append(el('time'), el('b'), el('span'));
+        return row;
+      },
+      (row, { l }) => {
+        const [time, stream, msg] = row.children;
+        if (row.raw === l.text && row.at === l.at && row.channel === l.stream && row.q === q) return;
+        row.raw = l.text;
+        row.at = l.at;
+        row.channel = l.stream;
+        row.q = q;
+        time.title = l.at;
+        const t = Date.parse(l.at);
+        text(time, Number.isFinite(t) ? clock.format(t) : l.at);
+        time.hidden = !l.at;
+        const err = l.stream === 'err';
+        text(stream, err ? 'stderr' : 'stdout');
+        row.className =
+          err || /\b(error|fatal|panic|failed)\b/i.test(l.text) ? 'hot' : /\bwarn(ing)?\b/i.test(l.text) ? 'warn' : '';
+        if (!q) {
+          msg.replaceChildren(document.createTextNode(l.text));
+          return;
+        }
+        const parts = [];
+        let offset = 0;
+        for (const m of l.text.matchAll(re)) {
+          parts.push(l.text.slice(offset, m.index), el('mark', m[0]));
+          offset = m.index + m[0].length;
+        }
+        msg.replaceChildren(...parts, l.text.slice(offset));
+      }
+    );
+    if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
+  }
+  $('query').oninput = drawLogs;
+  async function loadLogs(auto = false) {
+    if (
+      !inspect.open ||
+      document.hidden ||
+      $('reader').hidden ||
+      (auto && (fetching || paused || !$('auto').checked || selectedLogs()))
+    )
+      return;
+    const id = ++logRequest;
+    fetching = true;
+    try {
+      const r = await api(url(selected) + '/logs?tail=' + $('tail').value);
+      if (id !== logRequest || !inspect.open) return;
+      text($('logError'), '');
+      if (selectedLogs() || (auto && (paused || !$('auto').checked || $('reader').hidden))) return;
+      entries = r.lines;
+      drawLogs();
+    } catch (e) {
+      if (id === logRequest) {
+        text($('logError'), e.message);
+        if (!entries.length) text(logs, '');
+      }
+    } finally {
+      if (id === logRequest) fetching = false;
+    }
+  }
+  function logText() {
+    return visible.map((l) => [l.at, l.stream === 'err' ? 'stderr' : 'stdout', l.text].join(' ')).join('\n');
+  }
+  $('copy').onclick = () => copy(logText(), $('copy'));
+  $('download').onclick = () => {
+    const a = el('a');
+    a.download = selected + '.txt';
+    a.href = URL.createObjectURL(new Blob([logText()], { type: 'text/plain' }));
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  };
+  $('refresh').onclick = $('tail').onchange = () => loadLogs();
+  setInterval(() => {
+    if ($('auto').checked) loadLogs(true);
+  }, 3000);
+  setInterval(checkJob, 1000);
+  setInterval(poll, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      poll();
+      checkJob();
+      if ($('auto').checked) loadLogs(true);
+    }
+  });
+  change();
+  poll();
+})();
+</script></body></html>"##
