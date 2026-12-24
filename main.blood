@@ -1,7 +1,7 @@
 /// Command-line grammar, service wiring and process exit codes.
 namespace hemodock
 
-const VERSION: str = "0.1.1"
+const VERSION: str = "0.2.0"
 const HELP: str = """
     hemodock [--socket PATH] [--state DIR] command
 

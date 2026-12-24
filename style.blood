@@ -80,10 +80,13 @@ main{padding-block:var(--edge) calc(32px + var(--nav) + var(--tray) + var(--bott
 .plot{background:linear-gradient(var(--divider),var(--divider)) center/100% 1px no-repeat,#101319;border-radius:10px;border:1px solid var(--divider);padding:7px;flex:1;min-height:76px;position:relative;color:var(--color)}
 .plot svg{position:absolute;inset:7px;width:calc(100% - 14px);height:calc(100% - 14px)}
 .point:after{content:"";position:absolute;inset:4px auto 4px var(--at);border-left:1px dashed currentColor}
+.stale :is(.metric,#attention,#list,#chips){opacity:.6}
 #signals{margin-top:10px}
-#signals p{justify-content:space-between;height:30px}
-#signals p+p{border-top:1px solid var(--divider)}
+#signals a{justify-content:space-between;height:30px}
+#signals a+a{border-top:1px solid var(--divider)}
 #signals strong{font-weight:550}
+#signals a:not([href]){pointer-events:none}
+#signals a[href]:hover{text-decoration:underline;text-underline-offset:3px}
 .clear h2:after{content:"All clear";color:var(--green);font-size:12px;font-weight:500;margin-left:auto;letter-spacing:0}
 @media(max-width:1360px){.clear h2:after{display:none}}
 #signals .dim strong{color:var(--text)}
@@ -276,9 +279,10 @@ nav a[aria-current]:after{top:-1px;bottom:auto}
 .plot{min-height:54px}
 #attention{display:flex;align-items:center;gap:10px;padding-block:10px}
 #attention h2{flex:1}
+#job.done pre{display:none}
 #signals{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin:0;font-size:11px}
-#signals p{height:auto;gap:3px}
-#signals p+p{border:0}
+#signals a{height:auto;gap:3px}
+#signals a+a{border:0}
 #attention.clear{padding-block:8px}
 #overview #attention.clear h2{font-size:13px}
 #attention.clear #signals{display:none}
@@ -361,7 +365,7 @@ dl{grid-template-columns:76px 1fr}
 .actions .glyph,.port .glyph{width:16px;height:16px}
 #attention h2 .glyph{display:none}
 #signals{gap:4px 9px}
-#signals p{gap:6px}}
+#signals a{gap:6px}}
 @media(max-width:370px){#overview .metric{padding:9px}
 .metric h2 .glyph,.metrics .glyph,.stack>div.row>.tile{display:none}
 .line{grid-template-columns:1fr 44px 61px 42px}

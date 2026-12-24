@@ -118,6 +118,7 @@ const SCRIPT: str = r##"<script>
     usage = new Map(),
     selected = '',
     chip = 0,
+    wanted = 0,
     sort = 0,
     direction = 1,
     paused = false,
@@ -125,6 +126,7 @@ const SCRIPT: str = r##"<script>
     visible = [],
     trigger = null;
   const chartKeys = ['cpu', 'memory'],
+    placed = new Map(),
     phone = matchMedia('(max-width: 999px)');
   function signIn(message) {
     session++;
@@ -270,7 +272,9 @@ const SCRIPT: str = r##"<script>
     }
     if (view !== next) {
       view = next;
-      chip = 0;
+      chip = view === 'containers' ? wanted : 0;
+      wanted = 0;
+      placed.clear();
       filter.value = '';
       text($('error'), '');
       list.replaceChildren();
@@ -304,7 +308,10 @@ const SCRIPT: str = r##"<script>
     };
   }
   onhashchange = change;
-  filter.oninput = render;
+  filter.oninput = () => {
+    placed.clear();
+    render();
+  };
   $('reload').onclick = () => poll();
   document.addEventListener('keydown', (e) => {
     if (!signed || ask.open || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -334,7 +341,10 @@ const SCRIPT: str = r##"<script>
     online = state === 'connected';
     text($('state'), online ? 'Live' : msg ? 'Offline' : 'Connecting…');
     $('state').className = 'push dot ' + (online ? 'ok' : 'warn');
-    text($('offline'), msg + (msg && lastSeen ? ' Last update: ' + age(lastSeen) + '.' : ''));
+    const reason = msg && cap(msg) + (msg.endsWith('.') ? '' : '.');
+    text($('offline'), reason + (msg && lastSeen ? ' Last update: ' + age(lastSeen) + '.' : ''));
+    $('main').classList.toggle('stale', !online && !!lastSeen);
+    if (msg && view === 'stacks' && data.containers) overview();
     lock();
   }
   function lock() {
@@ -440,6 +450,7 @@ const SCRIPT: str = r##"<script>
     $('dismiss').hidden = running;
     $('job').classList.toggle('running', running);
     $('job').classList.toggle('failed', j.state === 'failed');
+    $('job').classList.toggle('done', j.state === 'ok');
     text($('result'), `${cap(j.action)} ${j.kind} “${j.target}” · ${j.state === 'ok' ? 'done' : j.state}`);
     text($('elapsed'), j.seconds + ' s');
     text($('transcript'), j.output || 'No output yet.');
@@ -511,7 +522,8 @@ const SCRIPT: str = r##"<script>
   }
   // Container samples are right-aligned. CPU is per core except in the host summary.
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }),
-    fmt = (n) => number.format(n);
+    fmt = (n) => number.format(n),
+    steady = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format;
   function size(b) {
     if (b == null) return dash;
     let i = 0;
@@ -519,10 +531,10 @@ const SCRIPT: str = r##"<script>
       b /= 1000;
       i++;
     }
-    return fmt(b) + '\u00a0' + ['B', 'KB', 'MB', 'GB', 'TB', 'PB'][i];
+    return (i > 1 ? steady(b) : fmt(b)) + '\u00a0' + ['B', 'KB', 'MB', 'GB', 'TB', 'PB'][i];
   }
   function value(k, n) {
-    return n == null ? dash : k === 'cpu' ? fmt(n / 10) + '%' : size(n * 1000);
+    return n == null ? dash : k === 'cpu' ? steady(n / 10) + '%' : size(n * 1000);
   }
   const sample = (x, k) => usage.get(x.name)?.[k]?.at(-1),
     state = (c) => (c.state === 'running' && c.health ? c.health : c.state);
@@ -561,7 +573,8 @@ const SCRIPT: str = r##"<script>
       a = buckets;
     }
     const s = node.firstChild,
-      max = Math.max(1, ...a),
+      // At least 1% of a core, so an idle container draws a flat line instead of tall spikes.
+      max = Math.max(10, ...a),
       points = a.map(
         (v, i) => `${(240 - ((a.length - 1 - i) * step * 240) / 119).toFixed(1)} ${(57 - (v * 53) / max).toFixed(1)}`
       );
@@ -575,15 +588,17 @@ const SCRIPT: str = r##"<script>
       cpu = k === 'cpu',
       total = cpu
         ? panel
-          ? 'per core'
+          ? 'of one core'
           : data.cores
-            ? data.cores + ' cores'
+            ? 'of ' + data.cores + (data.cores === 1 ? ' core' : ' cores')
             : dash
         : panel
           ? limit
             ? 'limit ' + size(limit)
             : ''
-          : size(data.memory || null);
+          : data.memory
+            ? 'of ' + size(data.memory)
+            : '';
     if (!box.firstChild) {
       const title = el(panel ? 'h3' : 'h2', '', 'row');
       title.append(icon(k), el('span', cpu ? 'CPU' : 'Memory'), el('small', '10 min', 'push'));
@@ -639,7 +654,9 @@ const SCRIPT: str = r##"<script>
     text($('engine'), 'Docker ' + data.docker);
     text(
       $('health'),
-      !cs.length
+      !online
+        ? 'Not updating'
+        : !cs.length
         ? 'No containers'
         : issues
           ? issues + ' need' + (issues === 1 ? 's' : '') + ' attention'
@@ -647,9 +664,9 @@ const SCRIPT: str = r##"<script>
     );
     for (const k of chartKeys) metric(k, sum(k));
     const signals = [
-      ['Stopped', cs.filter(stopped).length, 'dim'],
-      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy').length, 'hot'],
-      ['Restarting', cs.filter((c) => c.state === 'restarting').length, 'warn'],
+      ['Stopped', cs.filter(stopped).length, 'warn', 2],
+      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy').length, 'hot', 3],
+      ['Restarting', cs.filter((c) => c.state === 'restarting').length, 'warn', 3],
       ['Deploy blocked', blocked, 'warn']
     ];
     sync(
@@ -657,17 +674,21 @@ const SCRIPT: str = r##"<script>
       signals,
       (x) => x[0],
       () => {
-        const p = el('p', '', 'row');
-        p.append(el('span'), el('strong'));
-        return p;
+        const a = el('a');
+        a.append(el('span'), el('strong'));
+        return a;
       },
-      (p, [s, n, t]) => {
-        text(p.firstChild, s);
-        text(p.lastChild, n);
-        p.className = 'row ' + (n ? t : 'dim');
+      (a, [s, n, t, target]) => {
+        text(a.firstChild, s);
+        text(a.lastChild, n);
+        a.className = 'row ' + (n ? t : 'dim');
+        // A count leads to the containers behind it; a blocked deployment is explained on its stack.
+        if (n && target) a.href = '#containers';
+        else a.removeAttribute('href');
+        a.onclick = () => (wanted = target);
       }
     );
-    $('attention').classList.toggle('clear', !blocked && !issues && !!cs.length);
+    $('attention').classList.toggle('clear', online && !blocked && !issues && !!cs.length);
   }
   function iconFor(x) {
     const keys = [x.name, x.service, x.image?.split('/').pop().split(/[:@]/)[0], x.stack];
@@ -830,15 +851,24 @@ const SCRIPT: str = r##"<script>
       list.append(el('div'), el('div'));
     }
     const columns = [[], []],
-      weights = [0, 0];
+      weights = [0, 0],
+      weight = (x) => 2 + x.children.length;
+    // A card keeps its column while other stacks come and go.
+    for (const name of placed.keys()) if (!rows.some((x) => x.name === name)) placed.delete(name);
+    for (const x of rows) if (placed.has(x.name)) weights[placed.get(x.name)] += weight(x);
     for (const x of rows) {
-      const i = phone.matches || weights[0] <= weights[1] ? 0 : 1;
+      let i = placed.get(x.name);
+      if (i == null) {
+        i = phone.matches || weights[0] <= weights[1] ? 0 : 1;
+        weights[i] += weight(x);
+        placed.set(x.name, i);
+      }
       columns[i].push(x);
-      weights[i] += 2 + x.children.length;
     }
     columns.forEach((items, i) => sync(list.children[i], items, byName, makeStack, stack));
   }
   phone.onchange = () => {
+    placed.clear();
     if (view === 'stacks') render();
   };
   const headings = {
@@ -908,8 +938,9 @@ const SCRIPT: str = r##"<script>
       return;
     }
     if (view === 'images') {
-      text(a, x.tags.join(', ') || x.id);
-      a.title = x.id;
+      const short = (s) => s.replace(/@?sha256:([a-f\d]{12})[a-f\d]{52}/g, (m, id) => (m[0] === '@' ? '@' : '') + id);
+      text(a, x.tags.map(short).join(', ') || 'Untagged · ' + short(x.id));
+      a.title = [...x.tags, x.id].join('\n');
       text(b.firstChild, size(x.size));
       b.lastChild.style.setProperty('--heat', (100 * x.size) / Math.max(1, data.images[0].size) + '%');
       text(c, age(x.created));
@@ -1105,7 +1136,10 @@ const SCRIPT: str = r##"<script>
       lastSeen = Date.now() / 1000;
       usage = new Map((o.usage || []).map((u) => [u.name, u]));
       connection('connected');
-      if (!posting && rev === revision && job?.state !== 'running') showJob(o.job);
+      // A result nobody was waiting for belongs in the history, not over the page.
+      const last = o.job;
+      if (last && last.state !== 'running' && job?.id !== last.id && o.now - last.started - last.seconds > 60) dismissed = last.id;
+      if (!posting && rev === revision && job?.state !== 'running') showJob(last);
       if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
       render();
       loadIcons(key);
