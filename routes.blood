@@ -43,7 +43,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
     let path = url[0].clone()
     let now = wall_seconds()
     if !req.post {
-        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: PAGE } }
+        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
         if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
         if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
     } else if path == "/login" {
