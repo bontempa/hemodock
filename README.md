@@ -65,7 +65,7 @@ Then open http://127.0.0.1:9121 and sign in with the token in that file.
 
 IP addresses, `localhost` and the machine's own name are always accepted.
 
-The page works on a phone as well as on a desktop. Open a container to see its graphs, follow and search its logs, copy or download them, and read its settings. Published TCP ports become links to the app. Press `/` to search and Esc to close.
+The page works on a phone as well as on a desktop. Open a container to see its graphs, follow and search its logs, copy or download them, and read its settings. Published TCP ports become links to the app, except well-known database, mail and discovery ports. Press `/` to search and Esc to close.
 
 **Icons.** Put SVG, PNG or WebP files in a folder and pass it with `--icons`. A file is used for the container, Compose service, image or stack that has the same name, so `library.svg` covers a stack called `library`. Files over 128 KiB are skipped. Without an icon, the page shows the first letter. hemodock ships no app icons.
 

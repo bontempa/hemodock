@@ -122,7 +122,7 @@ def http(f):
         require(page and name.encode() not in page, 'missing page or embedded data')
     with check('GET /health and /version'):
         require(request('/health',auth=False)[1].strip()==b'ok' and
-                json.loads(request('/version',auth=False)[1])=='0.2.0', 'unexpected public body')
+                json.loads(request('/version',auth=False)[1])=='0.2.1', 'unexpected public body')
     for label,hosts,status in [('missing',[],403), ('duplicate',[c.host,c.host],403),
                                ('foreign',['other.invalid'],403), ('IP',[c.host],200),
                                ('localhost',['localhost'],200), ('allowed',['test.invalid'],200)]:

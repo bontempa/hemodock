@@ -737,10 +737,13 @@ const SCRIPT: str = r##"<script>
       const [, ip, outer, inner] = m,
         h = ['0.0.0.0', '[::]'].includes(ip) ? location.hostname : ip,
         scheme = [outer, inner].some((v) => v.endsWith('443')) ? 'https' : 'http';
-      const href = loop(h) && !loop(location.hostname) ? '' : `${scheme}://${h}:${outer}`;
-      result.set(h + ':' + outer, { href, outer, p });
+      // Databases, mail, discovery and the like never answer a browser.
+      const other = [21, 22, 25, 53, 110, 143, 465, 587, 993, 995, 1433, 1883, 1900, 3306, 5432, 5672, 6379, 27017].includes(+inner),
+        usual = /^(80|443|[358]000|[89]\d{3})$/.test(inner);
+      const href = other || (loop(h) && !loop(location.hostname)) ? '' : `${scheme}://${h}:${outer}`;
+      result.set(h + ':' + outer, { href, outer, p, rank: other ? 2 : usual ? 0 : 1 });
     }
-    return [...result.values()];
+    return [...result.values()].sort((a, b) => a.rank - b.rank);
   }
   function links(n, c, mode) {
     const stamp = JSON.stringify(c.ports);
@@ -749,7 +752,8 @@ const SCRIPT: str = r##"<script>
     n.replaceChildren();
     const all = ports(c);
     if (!all.length && mode === 'table') text(n, c.ports[0] || dash);
-    for (const { href, outer, p } of mode === 'panel' ? all : all.slice(0, 1)) {
+    // A stack row only has room for the open button; the table and the panel list the ports.
+    for (const { href, outer, p } of mode === 'panel' ? all : all.filter((x) => mode === 'table' || x.href).slice(0, 1)) {
       const a = el(href ? 'a' : 'span', mode === 'row' && href ? '' : outer, 'port');
       a.title = p;
       if (href) {
@@ -791,7 +795,8 @@ const SCRIPT: str = r##"<script>
     const cpu = sample(c, 'cpu');
     text(n, value('cpu', cpu));
     n.className = 'heat';
-    n.style.setProperty('--heat', Math.min(100, (cpu || 0) / 10) + '%');
+    // Below 8% the line would be a stray speck.
+    n.style.setProperty('--heat', cpu >= 80 ? Math.min(100, cpu / 10) + '%' : '0');
   }
   function makeStack() {
     const box = el('section', '', 'card stack'),
