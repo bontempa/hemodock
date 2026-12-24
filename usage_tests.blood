@@ -1,0 +1,78 @@
+namespace hemodock
+
+test "host and cgroup counters distinguish missing from zero" {
+    assert core_count("cpu 3\ncpu0 2\ncpu1 1\nintr 4") == 2 && core_count("") == 1
+    assert total_memory("MemTotal:  123 kB\n") == 125952 && total_memory("") == 0
+    assert keyed("usage_usec_extra 90\nusage_usec 0\n", "usage_usec") == .Some(0)
+    assert keyed("usage_usec bad", "usage_usec").is_none()
+    assert container_memory("12345\n", "inactive_file 2000\n") == .Some(10)
+    assert container_memory("1", "inactive_file 2") == .Some(0)
+    assert container_memory("1000", "active_file 1").is_none()
+}
+
+test "elapsed CPU skips resets and advances the baseline" {
+    let h = History {}
+    record_sample(mut h, 0, 20, 10, .None)
+    assert h.cpu.is_empty()
+    record_sample(mut h, 2000000000, 3000020, 11, .None)
+    record_sample(mut h, 3000000000, 0, 12, .None)
+    record_sample(mut h, 4000000000, 10000, 13, .None)
+    assert h.cpu.len() == 2 && h.cpu[0] == 1500 && h.cpu[1] == 10
+    assert h.memory.len() == 4
+}
+
+test "both histories keep the latest 120 points in order" {
+    let h = History {}
+    for i in 0..125 { record_sample(mut h, i * 1000000, i * i, i, .None) }
+    assert h.memory.len() == 120 && h.memory[0] == 5 && h.memory[119] == 124
+    assert h.cpu.len() == 120 && h.cpu[0] == 9 && h.cpu[119] == 247
+}
+
+test "both cgroup layouts join running IDs only and drop disappeared groups" {
+    provide { std.sys.MemFs } {
+        let a = sample_record()?
+        a.id = std.text.repeat("a",64)
+        let b = a.clone()
+        b.id = std.text.repeat("b",64)
+        b.summary.name = "web"
+        let samples: Map<str, History> = Map.new()
+        for dir in ["/cg/system.slice/docker-${a.id}.scope", "/cg/docker/${b.id}", "/cg/docker/bad"] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/cpu.stat",std.bytes.of_str("usage_usec 200"))?
+            std.sys.Fs.write("$dir/memory.current",std.bytes.of_str("4000"))?
+            std.sys.Fs.write("$dir/memory.stat",std.bytes.of_str("inactive_file 0"))?
+            std.sys.Fs.write("$dir/memory.max",std.bytes.of_str(if dir.ends_with(".scope") { "max" } else { "5000" }))?
+        }
+        sample_groups(mut samples,"/cg",10)
+        assert samples.len() == 2
+        let rows = usage_rows([a.clone(),b.clone()],samples)
+        assert rows.len() == 2 && rows[0].limit.is_none() && rows[1].limit == .Some(5000)
+        b.summary.state = "exited"
+        assert usage_rows([b.clone()],samples).is_empty()
+        std.sys.Fs.remove_tree("/cg/system.slice")?
+        sample_groups(mut samples,"/cg",20)
+        assert samples.len() == 1 && !samples.contains(a.id)
+        std.sys.Fs.remove("/cg/docker/${b.id}/memory.current")?
+        sample_groups(mut samples,"/cg",30)
+        assert samples.is_empty()
+    }
+}
+
+test "icon directory is serve only" {
+    assert parse_args(["serve","--icons","art","--token-file","key"])?.icons == "art"
+    assert !(try parse_args(["ps","--icons","art"])).is_ok()
+    assert !(try parse_args(["serve","--token-file","key","--icons"])).is_ok()
+}
+
+test "icons keep first valid stem in filename order and cap the count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/art")?
+        for name in ["app.webp","App.png","bad.txt"] {
+            std.sys.Fs.write("/art/$name",std.bytes.of_str("a"))?
+        }
+        assert icons("/art") == r##"{"app":"data:image/png;base64,YQ=="}"##
+        for i in 0..201 { std.sys.Fs.write("/art/z$i.svg",std.bytes.of_str("b"))? }
+        let data = icons("/art")
+        assert data.split("data:image/").len() == 201 && !data.contains("z99")
+    }
+}

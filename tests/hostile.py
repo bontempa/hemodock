@@ -71,7 +71,52 @@ def login(secure=False):
     return ['Cookie: '+cookie]
 
 
+def icons():
+    art = c.root/'art'
+    art.mkdir()
+    for path in (art/'missing',c.key):
+        with check('icons reject '+path.name):
+            p = cli('serve','--token-file',c.key,'--port',str(c.free_port()),'--icons',path,code=1,timeout=2)
+            require(b'--icons' in p.stderr and b'directory' in p.stderr,'missing directory error')
+    (art/'App.svg').write_bytes(b'<svg/>')
+    (art/'app.png').write_bytes(b'second')
+    (art/'db.png').write_bytes(b'\x00\xff')
+    (art/'tile.webp').write_bytes(b'x')
+    (art/'large.png').write_bytes(bytes(131073))
+    (art/'empty.png').touch()
+    (art/'folder.svg').mkdir()
+    (art/'other.gif').write_bytes(b'x')
+    os.mkfifo(art/'pipe.svg')
+    with c.server('--icons',art):
+        with check('icons require sign-in'):
+            api('icons',401,auth=False)
+        with check('icons reject POST'):
+            api('icons',405,post)
+        with check('icons lowercase, data URIs and first duplicate'):
+            data = api('icons')
+            require(data.get('app')=='data:image/svg+xml;base64,PHN2Zy8+' and
+                    data.get('db')=='data:image/png;base64,AP8=' and
+                    data.get('tile')=='data:image/webp;base64,eA==','wrong icon encoding')
+        with check('icons skip oversized, empty, unsupported and nonregular files'):
+            require(set(api('icons'))=={'app','db','tile'},'wrong icon list')
+        with check('icons reread directory'):
+            (art/'App.svg').unlink()
+            require(api('icons')['app']=='data:image/png;base64,c2Vjb25k','stale icon')
+        with check('icons stop at total byte limit'):
+            for i in range(33):
+                (art/f'z{i:02}.png').write_bytes(bytes(131072))
+            data = api('icons')
+            require('z30' in data and 'z31' not in data and 'z32' not in data,'wrong byte cap')
+
+
 def http(f):
+    with check('icons disabled by default'):
+        require(api('icons')=={},'expected empty object')
+    with check('overview host capacity, sample interval and unmatched usage'):
+        data = api('overview')
+        require(type(data['cores']) is int and data['cores']>=1 and
+                type(data['memory']) is int and data['memory']>=0 and
+                type(data['step']) is int and data['step']==5 and data['usage']==[], 'wrong usage fields')
     with check('GET / page without data'):
         page = request('/',auth=False)[1]
         require(page and name.encode() not in page, 'missing page or embedded data')
@@ -262,6 +307,7 @@ def clean(p):
 
 
 def test():
+    icons()
     c.sock = c.root/'fake.sock'
     with check('missing socket'):
         cli('ps','--json',code=1)

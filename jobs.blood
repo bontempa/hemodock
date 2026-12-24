@@ -17,6 +17,9 @@ pub struct Server {
     pub settings: Settings
     pub host: str
     pub token: str
+    pub samples: Map<str, History> = Map.new()
+    pub cores: u64 = 1
+    pub memory: u64 = 0
     pub sessions: Vec<Session> = []
     pub job: Option<Job> = .None
     pub pipe: i32 = -1

@@ -7,6 +7,10 @@ pub struct Overview {
     pub docker: str
     pub version: str
     pub actions_allowed: bool
+    pub cores: u64
+    pub memory: u64
+    pub step: u64
+    pub usage: Vec<UsageRow>
     pub now: u64
     pub containers: Vec<Summary>
     pub stacks: Vec<Stack>
@@ -22,7 +26,9 @@ priv fn overview(s: Server) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Po
     let rows = records(s.settings.socket)?
     let data = engine(s.settings.socket,"/version", false)?
     let docker = std.json.Cursor.new(data).field("Version")?.as_str()?
-    std.json.encode(Overview { host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(), containers: summaries(rows), stacks: stacks(rows)?, job: s.job.clone() })
+    std.json.encode(Overview { host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(),
+        cores: s.cores, memory: s.memory, step: SAMPLE_SECONDS, usage: usage_rows(rows, s.samples),
+        containers: summaries(rows), stacks: stacks(rows)?, job: s.job.clone() })
 }
 
 priv fn set_cookie(id: str, secure: bool) -> Reply {
@@ -63,6 +69,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
     if parts.len() == 3 {
         if req.post { return wrong }
         if kind == "overview" { return Reply { body: overview(s)? } }
+        if kind == "icons" { return Reply { body: icons(s.settings.icons) } }
         if kind == "job" { return Reply { body: std.json.encode(s.job) } }
         if kind == "images" || kind == "volumes" || kind == "networks" || kind == "history" {
             return Reply { body: listing(s.settings.socket, s.settings.state, kind)? }

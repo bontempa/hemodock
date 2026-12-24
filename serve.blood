@@ -7,7 +7,12 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
 
 priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, Usage, Problem } {
     let token = read_token(s.token_file)?
+    if !s.icons.is_empty() {
+        let _ = std.sys.Fs.list(s.icons) ?? fail Problem { message: "--icons needs a readable directory" }
+    }
     let state = Server { settings: s.clone(), token, host: std.sys.Env.hostname() ?? "" }
+    state.cores = core_count(std.sys.Fs.read_text("/proc/stat") ?? "")
+    state.memory = total_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer close_signals(move watcher)
@@ -31,11 +36,17 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     defer close_clients(mut poll, move clients)
     let next_token: u64 = 3
     let resume: u64 = 0
+    let due = std.sys.Clock.now()
     while true {
         let now = std.sys.Clock.now()
-        let wake = std.u64.MAX
+        if now >= due {
+            sample_groups(mut state.samples, "/sys/fs/cgroup", now)
+            now = std.sys.Clock.now()
+            due += ((now - due) / SAMPLE_NS + 1) * SAMPLE_NS
+        }
+        let wake = due
         // If procfs is unavailable, look at the private capture stream on a short beat.
-        if slot.is_some() && state.pipe < 0 { wake = now + 50000000 }
+        if slot.is_some() && state.pipe < 0 { wake = std.num.min(wake, now + 50000000) }
         if resume != 0 && now >= resume {
             std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
             resume = 0
@@ -47,7 +58,7 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
             wake = std.num.min(wake, clients[i].io.until)
             i += 1
         }
-        let timeout: Option<u64> = if wake == std.u64.MAX { .None } else { .Some(if wake > now { wake-now } else { 0 }) }
+        let timeout: Option<u64> = .Some(if wake > now { wake-now } else { 0 })
         let _ = std.sys.Poll.wait(mut poll, mut events, timeout)?
         for e in events {
             if e.token.raw == 2 { let _ = std.sys.Signals.try_recv(watcher)?; return }

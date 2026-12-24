@@ -11,7 +11,7 @@ const HELP: str = """
       stack start|stop|restart|deploy STACK
       new-token PATH
       serve --token-file PATH [--bind IP] [--port PORT] [--allow-host HOST]...
-            [--allow-actions] [--secure-cookie]
+            [--allow-actions] [--secure-cookie] [--icons DIR]
       --version | --help
 
     Defaults: /var/run/docker.sock, 127.0.0.1:9121, 200 log lines.
@@ -25,6 +25,7 @@ pub struct Settings {
     pub hosts: Vec<str> = []
     pub actions: bool = false
     pub secure: bool = false
+    pub icons: str = ""
     pub token_file: str = ""
     pub cmd: str = ""
     pub name: str = ""
@@ -73,6 +74,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         }
         server = true
         if a == "--bind" { s.bind = value }
+        else if a == "--icons" { s.icons = value }
         else if a == "--token-file" { s.token_file = value }
         else if a == "--port" {
             s.port = number(value)

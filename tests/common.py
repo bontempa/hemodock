@@ -117,7 +117,7 @@ def server(*opts):
 
 security = {'connection':'close', 'cache-control':'no-store', 'x-content-type-options':'nosniff',
             'x-frame-options':'DENY', 'referrer-policy':'no-referrer',
-            'content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"}
+            'content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'"}
 
 
 def request(path, status=200, method='GET', auth=True, body=b'', extra=(), omit=(), timeout=8):

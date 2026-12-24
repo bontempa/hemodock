@@ -1,0 +1,106 @@
+/// Linux cgroup v2 sampling. The poll loop never asks the Engine for these readings.
+namespace hemodock
+
+const SAMPLE_SECONDS: u64 = 5
+const SAMPLE_NS: u64 = SAMPLE_SECONDS * 1000000000
+
+@derive(std.Json)
+pub struct UsageRow {
+    pub name: str
+    pub cpu: Vec<u64>
+    pub memory: Vec<u64>
+    pub limit: Option<u64>
+}
+
+pub struct History {
+    pub at: u64 = 0
+    pub usec: u64 = 0
+    pub cpu: Vec<u64> = []
+    pub memory: Vec<u64> = []
+    pub limit: Option<u64> = .None
+}
+
+priv fn core_count(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("cpu") && line.len() > 3 && line.byte(3) >= '0' && line.byte(3) <= '9' { count += 1 }
+    }
+    std.num.max(count, 1)
+}
+
+// Adapted from hemovane's keyed and container_memory; missing is not a zero sample.
+priv fn keyed(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 2 && fields[0] == key { return .Some(std.num.parse_u64(fields[1]) ?? return .None) }
+    }
+    .None
+}
+
+priv fn total_memory(text: str) -> u64 {
+    let kib = keyed(text, "MemTotal:") ?? return 0
+    if kib > std.u64.MAX / 1024 { return 0 }
+    kib * 1024
+}
+
+priv fn container_memory(current: str, stats: str) -> Option<u64> {
+    let bytes = std.num.parse_u64(current.trim()) ?? return .None
+    let inactive = keyed(stats, "inactive_file") ?? return .None
+    .Some(if bytes > inactive { (bytes - inactive) / 1000 } else { 0 })
+}
+
+priv fn append_point(mut points: Vec<u64>, value: u64) {
+    if points.len() == 120 { let _ = points.try_remove(0) }
+    points.push(value)
+}
+
+priv fn record_sample(mut h: History, now: u64, usec: u64, memory: u64, limit: Option<u64>) {
+    if !h.memory.is_empty() && now > h.at && usec >= h.usec {
+        // Microseconds of CPU per nanosecond elapsed, scaled to tenths of one percent.
+        let cpu = (usec - h.usec).to_f64() * 1000000.0 / (now - h.at).to_f64()
+        append_point(mut h.cpu, cpu.round().to_u64())
+    }
+    append_point(mut h.memory, memory)
+    h.at = now
+    h.usec = usec
+    h.limit = limit
+}
+
+priv fn sample_groups(mut samples: Map<str, History>, root: str, now: u64) needs { std.sys.Fs } {
+    // Transfer only live groups to the new map, dropping vanished IDs on this pass.
+    let next: Map<str, History> = Map.new()
+    for parent in ["system.slice", "docker"] {
+        let entries = std.sys.Fs.list("$root/$parent") ?? continue
+        for entry in entries {
+            let id = entry.name.clone()
+            if parent == "system.slice" {
+                if id.len() != 77 || !id.starts_with("docker-") || !id.ends_with(".scope") { continue }
+                id = id[7..71].clone()
+            }
+            if !is_container_id(id) || next.contains(id) { continue }
+            let dir = "$root/$parent/${entry.name}"
+            let cpu = keyed(std.sys.Fs.read_text("$dir/cpu.stat") ?? continue, "usage_usec") ?? continue
+            let current = std.sys.Fs.read_text("$dir/memory.current") ?? continue
+            let memory = container_memory(current, std.sys.Fs.read_text("$dir/memory.stat") ?? continue) ?? continue
+            let max = std.sys.Fs.read_text("$dir/memory.max") ?? continue
+            let limit: Option<u64> = .None
+            if max.trim() != "max" { limit = .Some(std.num.parse_u64(max.trim()) ?? continue) }
+            let h = samples.remove(id) ?? History {}
+            record_sample(mut h, now, cpu, memory, limit)
+            next.insert(id, h)
+        }
+    }
+    samples = next
+}
+
+// records() already returns rows in name order. Never publish the cgroup key.
+priv fn usage_rows(rows: Vec<Record>, samples: Map<str, History>) -> Vec<UsageRow> {
+    let out: Vec<UsageRow> = []
+    for row in rows {
+        if row.summary.state != "running" { continue }
+        let h = samples.get(row.id) ?? continue
+        out.push(UsageRow { name: row.summary.name.clone(), cpu: h.cpu, memory: h.memory, limit: h.limit })
+    }
+    out
+}

@@ -298,6 +298,43 @@ def deploy():
     blocked('env')
 
 
+def usage():
+    name = project+'-busy'
+    cid = docker('run','-d','--init','--memory','64m','--name',name,'alpine:latest',
+                 'sh','-c','dd if=/dev/zero of=/dev/shm/sample bs=1M count=16; while :; do :; done')
+    try:
+        with check('usage busy loop and bounded histories'):
+            for _ in range(25):
+                data = api('overview')
+                rows = data['usage']
+                sample = next((x for x in rows if x['name']==name),None)
+                if sample and sample['cpu']:
+                    break
+                time.sleep(.5)
+            require(sample and sample['cpu'] and sample['cpu'][-1]>200,'no clear CPU reading')
+            require(cid not in json.dumps(data) and [x['name'] for x in rows]==sorted(x['name'] for x in rows),'ID leak or wrong order')
+            running = {x['name'] for x in data['containers'] if x['state']=='running'}
+            for x in rows:
+                require(set(x)=={'name','cpu','memory','limit'} and x['name'] in running,'wrong usage row')
+                require(x['limit'] is None or type(x['limit']) is int,'invalid limit')
+                require(x['memory'] and all(type(x[k]) is list and len(x[k])<=120 and
+                        all(type(v) is int and v>=0 for v in x[k]) for k in ('memory','cpu')),'invalid samples')
+        with check('usage memory vs docker stats and configured limit'):
+            value = docker('stats','--no-stream','--format','{{.MemUsage}}',name).split('/')[0].strip()
+            match = re.fullmatch(r'([0-9.]+)([KkMG]?i?B)',value)
+            require(match,'unexpected stats units')
+            used = float(match[1])*{'B':1,'KIB':1024,'MIB':1024**2,'GIB':1024**3}[match[2].upper()]
+            sample = next(x for x in api('overview')['usage'] if x['name']==name)
+            require(sample['limit']==64*1024**2 and abs(sample['memory'][-1]*1000-used)<used*.15,'memory or limit mismatch')
+        docker('stop','-t','1',name)
+        with check('usage excludes stopped container'):
+            data = api('overview')
+            require(any(x['name']==name and x['state']=='exited' for x in data['containers']) and
+                    all(x['name']!=name for x in data['usage']),'stale usage')
+    finally:
+        docker('rm','-f',name)
+
+
 def shutdown(p):
     old = inspect(b)[0]['State']['StartedAt']
     n = len(history()) if (c.state/'history.jsonl').exists() else 0
@@ -333,6 +370,7 @@ def test():
         with c.server('--allow-actions') as p:
             inputs()
             inventory()
+            usage()
             actions()
             deploy()
             with check('history JSONL permissions, source and newest first'):
