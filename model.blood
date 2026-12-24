@@ -190,6 +190,9 @@ priv fn blocked(c: Record, files: Vec<str>) -> Option<str> needs { std.sys.Fs } 
     for f in env_files(c) {
         if f != "/dev/null" && path_issue(f, false) is .Some(msg) { return .Some(msg.clone()) }
     }
+    // Without `--env-file`, Compose reads a `.env` in the project directory and stops if it cannot.
+    let dot = "${c.directory}/.env"
+    if env_files(c).is_empty() && (std.sys.Fs.exists(dot) ?? true) && path_issue(dot, false) is .Some(msg) { return .Some(msg.clone()) }
     .None
 }
 

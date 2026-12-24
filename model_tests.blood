@@ -152,3 +152,23 @@ test "table cells are readable" {
     let out = table("images", "[{\"id\":\"sha256:${std.text.repeat("ab", 32)}\",\"tags\":[],\"size\":2500000,\"created\":60,\"used\":true}]")?
     assert out.contains("abababababab  -     2.5 MB  1970-01-01 00:01 UTC  yes")
 }
+
+test "an unreadable .env beside the project blocks a deployment" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        for f in ["/work/a", "/work/b", "/work/.env"] { std.sys.Fs.write(f, std.bytes.of_str("x"))? }
+        let c = sample_record()?
+        c.env = .None
+        assert stack_info([c.clone()], "sample")?.deploy_blocked is .None
+    }
+    provide { std.sys.MemFs } {
+        // The virtual filesystem has no permissions, so a directory stands in for a file that cannot be read.
+        std.sys.Fs.make_dir_all("/work/.env")?
+        for f in ["/work/a", "/work/b"] { std.sys.Fs.write(f, std.bytes.of_str("x"))? }
+        let c = sample_record()?
+        c.env = .None
+        assert stack_info([c.clone()], "sample")?.deploy_blocked == .Some("missing or unreadable file: /work/.env")
+        c.env = .Some("/dev/null")
+        assert stack_info([c.clone()], "sample")?.deploy_blocked is .None
+    }
+}

@@ -284,6 +284,12 @@ def deploy():
     configure('new')
     with check('failed pull leaves project untouched'):
         require(before==snapshot(inspect(a,b)),'containers changed')
+    dot = c.root/'.env'
+    dot.touch(mode=0)
+    try:
+        blocked('.env')
+    finally:
+        dot.unlink()
     env = c.root/'alternate.env'
     env.touch()
     compose('--env-file',str(env),'up','-d','--force-recreate','--no-deps','alpha')

@@ -61,11 +61,13 @@ Then open http://127.0.0.1:9121 and sign in with the token in that file.
 
 IP addresses, `localhost` and the machine's own name are always accepted.
 
+To run it as a systemd user service, start from `contrib/hemodock.service`. Keep its `KillMode=process` line: without it, restarting the service also kills a deployment in progress.
+
 ## Deploying
 
 hemodock does not store your Compose files. It reads the labels Compose puts on containers to find the project directory, Compose files and environment files, and uses those files as they are on disk now. So it only knows stacks that still have at least one container.
 
-It refuses to deploy, and says why, when a file is missing or when the containers of a stack were started with different files. Services that were stopped, or are new in the file, are started by a deploy. If the pull fails, nothing is changed.
+It refuses to deploy, and says why, when a file is missing or cannot be read, or when the containers of a stack were started with different files. Services that were stopped, or are new in the file, are started by a deploy. If the pull fails, nothing is changed.
 
 One web action runs at a time. Stopping the server does not interrupt it: the action finishes on its own and is written to the history.
 
