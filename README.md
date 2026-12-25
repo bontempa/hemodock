@@ -23,7 +23,7 @@ hemodock never prunes, and never deletes images or volumes. A deploy can replace
 
 ## Build
 
-You need Blood 0.0.22, Clang 16 or newer, and LLD. To run it you need Docker with the Compose plugin, and permission to use Docker's socket.
+You need Blood 0.0.23, Clang 16 or newer, and LLD. To run it you need Docker with the Compose plugin, and permission to use Docker's socket.
 
 ```sh
 blood test
