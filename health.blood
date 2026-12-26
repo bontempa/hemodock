@@ -1,0 +1,116 @@
+/// Homepage observations are never Docker health or an input to an action.
+namespace hemodock
+
+@derive(std.Json)
+pub struct AppCheck {
+    pub name: str
+    pub ok: Option<bool>
+    pub since: Option<u64>
+    pub last_ok: Option<u64>
+    pub failure_seconds: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Feed {
+    pub state: str
+    pub at: Option<u64> = .None
+    pub apps: Vec<AppCheck> = []
+}
+
+pub struct FeedCache {
+    pub url: str = ""
+    pub retry: u64 = 0
+    pub result: Feed = Feed { state: "disabled" }
+}
+
+priv fn exact_fields(obj: std.json.Cursor, keys: Vec<str>) -> bool {
+    let seen: Vec<str> = []
+    let it = obj
+    while (it.next_field() ?? return false) is .Some(f) {
+        let key = f.key_str() ?? return false
+        if !keys.contains(key) || seen.contains(key) { return false }
+        seen.push(key)
+    }
+    seen.len() == keys.len()
+}
+
+priv fn decode_feed(body: [u8], now: u64) -> Feed {
+    let bad = Feed { state: "invalid" }
+    let root = std.json.Cursor.new(body)
+    let check = root
+    check.skip_value() ?? return bad
+    if !check.at_end() || !exact_fields(root,["at","apps"]) { return bad }
+    let at = (root.field("at") ?? return bad).as_u64() ?? return bad
+    if at == 0 || at > now { return bad }
+    let apps = root.field("apps") ?? return bad
+    let seen: Vec<str> = []
+    let result = Feed { state: "fresh", at: .Some(at) }
+    let allowed: Vec<str> = ["plex","jellyfin","radarr","sonarr","prowlarr","nzbget"]
+    while (apps.next_field() ?? return bad) is .Some(f) {
+        let name = f.key_str() ?? return bad
+        let v = f.value
+        if !allowed.contains(name) || seen.contains(name) || !exact_fields(v,["ok","since","last_ok"]) { return bad }
+        seen.push(name.clone())
+        let ok = (v.field("ok") ?? return bad).decode<Option<bool>>() ?? return bad
+        let since = (v.field("since") ?? return bad).decode<Option<u64>>() ?? return bad
+        let last = (v.field("last_ok") ?? return bad).decode<Option<u64>>() ?? return bad
+        if (since ?? at) > at || (last ?? at) > at { return bad }
+        let failure_seconds: Option<u64> = .None
+        if ok == .Some(false) && since is .Some(start) { failure_seconds = .Some(at-start) }
+        result.apps.push(AppCheck { name, ok, since, last_ok: last, failure_seconds })
+    }
+    result
+}
+
+priv fn current_feed(feed: Feed, now: u64) -> Feed {
+    let .Some(at) = feed.at else { return feed.clone() }
+    if at > now { return Feed { state: "invalid" } }
+    if now-at > 90 { return Feed { state: "stale", at: .Some(at) } }
+    feed.clone()
+}
+
+// Only a local operator can choose this endpoint. Never forward browser headers,
+// resolve names, follow redirects, or relay a remote error message.
+priv fn feed_address(url: str) -> Option<std.sys.SocketAddr> {
+    let suffix = "/api/app-health"
+    if url.len() <= 7 + suffix.len() || !url.starts_with("http://") || !url.ends_with(suffix) { return .None }
+    let parts = url[7..url.len()-suffix.len()].clone().split(":")
+    if parts.len() != 2 { return .None }
+    let port = number(parts[1])
+    if port < 1 || port > 65535 { return .None }
+    .Some(std.sys.SocketAddr.parse_ip(parts[0],port.to_u16()) ?? return .None)
+}
+
+priv fn feed_reply(raw: [u8], now: u64) -> Feed {
+    if raw.len() > 8192 { return Feed { state: "invalid" } }
+    let body = split_reply(raw,false) ?? return Feed { state: "error" }
+    decode_feed(body,now)
+}
+
+priv fn fetch_feed(url: str) -> Feed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bad = Feed { state: "error" }
+    let addr = feed_address(url) ?? return Feed { state: "invalid" }
+    let until = std.sys.Clock.now() + 250000000
+    let fd = std.sys.Net.connect(addr,.Some(std.os.Timespec { sec: 0, nsec: 250000000 })) ?? return bad
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true) ?? return bad
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("GET /api/app-health HTTP/1.0\r\nHost: ${addr.text()}\r\nConnection: close\r\n\r\n")
+    if !(send_by(fd,ask,until) ?? false) { return bad }
+    let got = std.bytes.Bytes.new()
+    while got.len() <= 8192 {
+        if !(ready_by(fd,.Readable,until) ?? false) { return bad }
+        if (std.sys.Net.recv_upto(fd,mut got,2048) ?? return bad) == 0 {
+            return feed_reply(got.view_of(),wall_seconds())
+        }
+    }
+    Feed { state: "invalid" }
+}
+
+priv fn app_feed(mut cache: FeedCache) -> Feed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !cache.url.is_empty() && std.sys.Clock.now() >= cache.retry {
+        cache.result = fetch_feed(cache.url)
+        cache.retry = std.sys.Clock.now() + 15000000000
+    }
+    current_feed(cache.result,wall_seconds())
+}

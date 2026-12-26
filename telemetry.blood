@@ -1,0 +1,169 @@
+/// Bounded observations, not a Docker event log. IDs and hashes stay private.
+namespace hemodock
+
+@derive(std.Json, Copy)
+pub struct Reading {
+    pub at: u64
+    pub cpu: Option<u64>
+    pub memory: u64
+}
+
+@derive(std.Json)
+pub struct Observation {
+    pub at: u64
+    pub target: str
+    pub action: str
+    pub source: str
+    pub result: str
+    pub before: Option<Reading> = .None
+    pub after: Option<Reading> = .None
+}
+
+pub struct Previous {
+    pub at: u64
+    pub id: str
+    pub image: str
+    pub state: str
+    pub unhealthy: bool
+    pub reading: Option<Reading>
+    pub pending: Option<u64> = .None
+}
+
+pub struct Telemetry {
+    pub previous: Map<str,Previous> = Map.new()
+    pub checks: Map<str,bool> = Map.new()
+    pub events: Vec<Observation> = []
+}
+
+priv fn observe(mut t: Telemetry, event: Observation) {
+    if t.events.len() >= 100 { let _ = t.events.try_remove(0) }
+    t.events.push(event.clone())
+}
+
+priv fn observe_apps(mut t: Telemetry, feed: Feed) {
+    if feed.state != "fresh" { return }
+    for app in feed.apps {
+        let ok = app.ok ?? continue
+        // A collector restart can reset since without changing the app state.
+        let prior = t.checks.get(app.name) ?? ok
+        t.checks.insert(app.name.clone(),ok)
+        if prior != ok {
+            observe(mut t, Observation { at: app.since ?? feed.at ?? continue, target: app.name.clone(),
+                action: if ok { "app healthy" } else { "app failure" }, source: "homepage", result: if ok { "healthy" } else { "failed" } })
+        }
+    }
+}
+
+priv fn reading(samples: Map<str,History>, id: str, now: u64, tick: u64) -> Option<Reading> {
+    let h = samples.get(id) ?? return .None
+    if h.memory.is_empty() || h.at > tick { return .None }
+    let age = (tick-h.at)/1000000000
+    if age > 10 || age > now { return .None }
+    .Some(Reading { at: now-age, cpu: h.latest_cpu, memory: h.memory[h.memory.len()-1] })
+}
+
+priv fn failed_exit(status: str) -> bool {
+    if !status.starts_with("Exited (") { return false }
+    let fields = status.split(")")
+    if fields.len() < 2 { return false }
+    let code = number(fields[0][8..])
+    code > 0 && code <= 255
+}
+
+priv fn observe_rows(mut t: Telemetry, rows: Vec<Record>, samples: Map<str,History>, now: u64, tick: u64) {
+    // Allow a short disappearance during replacement, but not a match across long gaps.
+    for key in t.previous.keys() {
+        let old = t.previous.get(key) ?? continue
+        if old.at > now || now-old.at > 120 { let _ = t.previous.remove(key) }
+    }
+    for row in rows {
+        let c = row.summary
+        if !valid_name(c.name,false) || row.id.starts_with(c.name) && c.name.len() >= 12 { continue }
+        let prior = t.previous.remove(c.name)
+        let next = Previous { at: now, id: row.id.clone(), image: row.image_id.clone(), state: c.state.clone(),
+            unhealthy: c.health == .Some("unhealthy"), reading: if c.state == "running" { reading(samples,row.id,now,tick) } else { .None } }
+        let event = Observation { at: now, target: c.name.clone(), action: "", source: "docker", result: "observed" }
+        let changed = true
+        let unhealthy = false
+        if prior is .Some(old) {
+            if row.id != old.id {
+                event.action = if old.image != row.image_id { "image update" } else { "recreated" }
+                if old.reading is .Some(point) && point.at <= now && now-point.at <= 120 { event.before = .Some(point) }
+                next.pending = .Some(now)
+                observe(mut t,event)
+                event.before = .None
+            } else {
+                changed = old.state != c.state
+                unhealthy = old.unhealthy
+                next.pending = old.pending
+                if next.reading.is_none() && old.reading is .Some(point) && point.at <= now && now-point.at <= 120 { next.reading = old.reading }
+                if changed && c.state == "running" {
+                    event.action = if old.state == "restarting" { "restarted" } else { "started" }
+                    observe(mut t,event)
+                }
+            }
+        }
+        if next.pending is .Some(at) && now-at <= 120 {
+            if next.reading is .Some(point) {
+                for i in 0..t.events.len() {
+                    let e = t.events[i]
+                    if e.target == c.name && e.at == at && (e.action == "image update" || e.action == "recreated") {
+                        t.events[i].after = .Some(point)
+                    }
+                }
+                if point.cpu.is_some() { next.pending = .None }
+            }
+        }
+        if changed && (c.state == "dead" || c.state == "restarting" || c.state == "exited") {
+            event.action = c.state.clone()
+            event.result = if c.state == "dead" || (c.state == "exited" && failed_exit(c.status)) { "failed" } else { "observed" }
+            observe(mut t,event)
+        }
+        if next.unhealthy && !unhealthy {
+            event.action = "health check"
+            event.result = "failed"
+            observe(mut t,event)
+        }
+        if t.previous.len() < 2048 { t.previous.insert(c.name.clone(),next) }
+    }
+}
+
+priv fn file_signal(modified: i64, created: u64) -> str {
+    if modified <= 0 || created == 0 { return "unknown" }
+    if (modified / 1000000000).to_u64() > created { return "file newer than a container" }
+    "none observed"
+}
+
+// Compare project metadata only. Do not execute Compose or parse environment values.
+priv fn drift(rows: Vec<Record>, stack: Stack) -> str needs { std.sys.Fs } {
+    if stack.deploy_blocked is .Some(reason) {
+        if reason.starts_with("containers disagree") { return "conflicting project labels" }
+        return "unknown"
+    }
+    let oldest = std.u64.MAX
+    let hashes: Map<str,str> = Map.new()
+    let paths = stack.files.clone()
+    for row in rows {
+        if !belongs(row,stack.name) { continue }
+        if oldest == std.u64.MAX {
+            for path in env_files(row) { if path != "/dev/null" { paths.push(path.clone()) } }
+            let dot = "${row.directory}/.env"
+            if env_files(row).is_empty() && (std.sys.Fs.exists(dot) ?? return "unknown") { paths.push(dot) }
+        }
+        oldest = std.num.min(oldest,row.summary.created)
+        let service = row.summary.service ?? continue
+        if service.is_empty() || row.config_hash.is_empty() { continue }
+        if (try hashes.get(service)) is .Ok(hash) {
+            if hash != row.config_hash { return "replica configurations differ" }
+        }
+        hashes.insert(service.clone(),row.config_hash.clone())
+    }
+    if oldest == 0 || oldest == std.u64.MAX || paths.is_empty() { return "unknown" }
+    for path in paths {
+        let st = std.sys.Fs.stat(path) ?? return "unknown"
+        if st.kind != .File { return "unknown" }
+        let signal = file_signal(st.modified.ns,oldest)
+        if signal != "none observed" { return signal }
+    }
+    "none observed"
+}

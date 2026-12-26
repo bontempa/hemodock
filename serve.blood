@@ -11,6 +11,7 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         let _ = std.sys.Fs.list(s.icons) ?? fail Problem { message: "--icons needs a readable directory" }
     }
     let state = Server { settings: s.clone(), token, host: std.sys.Env.hostname() ?? "" }
+    state.feed.url = std.sys.Env.var_non_empty("HEMODOCK_HEALTH_URL") ?? ""
     state.cores = core_count(std.sys.Fs.read_text("/proc/stat") ?? "")
     state.memory = total_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }

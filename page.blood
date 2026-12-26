@@ -59,6 +59,7 @@ const SHELL: str = r##"<!doctype html>
 <dialog id="inspect" aria-labelledby="name"><div class="dock">
 <div class="row"><span id="avatar"></span><h2 id="name" translate="no"></h2><button class="push" id="close" autofocus></button></div>
 <div class="row"><span id="condition"></span><span id="status" class="dim"></span></div>
+<small id="appStatus"></small>
 <div class="row"><div class="row" id="ports"></div><div class="actions" id="controls"></div></div>
 <p role="alert" id="actionError"></p><div class="metrics"><section class="metric" id="panelcpu"></section><section class="metric" id="panelmemory"></section></div>
 <div class="row tabs"><button id="logTab">Logs</button><button id="detailTab">Details</button></div></div>

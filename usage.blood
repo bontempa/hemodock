@@ -15,6 +15,7 @@ pub struct UsageRow {
 pub struct History {
     pub at: u64 = 0
     pub usec: u64 = 0
+    pub latest_cpu: Option<u64> = .None
     pub cpu: Vec<u64> = []
     pub memory: Vec<u64> = []
     pub limit: Option<u64> = .None
@@ -56,9 +57,11 @@ priv fn append_point(mut points: Vec<u64>, value: u64) {
 }
 
 priv fn record_sample(mut h: History, now: u64, usec: u64, memory: u64, limit: Option<u64>) {
+    h.latest_cpu = .None
     if !h.memory.is_empty() && now > h.at && usec >= h.usec {
         // Microseconds of CPU per nanosecond elapsed, scaled to tenths of one percent.
         let cpu = (usec - h.usec).to_f64() * 1000000.0 / (now - h.at).to_f64()
+        h.latest_cpu = .Some(cpu.round().to_u64())
         append_point(mut h.cpu, cpu.round().to_u64())
     }
     append_point(mut h.memory, memory)

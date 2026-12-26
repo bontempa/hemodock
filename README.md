@@ -73,6 +73,57 @@ The page works on a phone as well as on a desktop. Open a container to see its g
 
 To run it as a systemd user service, start from `contrib/hemodock.service`. Keep its `KillMode=process` line: without it, restarting the service also kills a deployment in progress.
 
+## Read-only observations
+
+**App checks (optional).** Set `HEMODOCK_HEALTH_URL` on the server to a trusted
+Homepage backend, in the form `http://127.0.0.1:9000/api/app-health` (example;
+use a numeric IPv4 address and explicit port). Leave it unset to disable this.
+No new listener, browser request or background timer is needed. Authenticated
+`GET /api/overview` requests share a 15-second cache, including errors. A cache
+miss can hold up the server for up to 250 ms of network time. No redirects,
+credentials or cookies; HTTP only, so keep this on a trusted network.
+
+The backend must return a small JSON object (8 KiB including HTTP headers):
+
+```json
+{"at":1700000060,"apps":{"plex":{"ok":false,"since":1700000000,"last_ok":1699999970}}}
+```
+
+Times are Unix seconds. Only `plex`, `jellyfin`, `sonarr`, `radarr`, `prowlarr`
+and `nzbget` match, by exact container name. The overview's `app_health` has
+`state`, `at` and an `apps` list with `name`, `ok`, `since`, `last_ok` and
+`failure_seconds` (at the time of the check, not a running estimate). Unknown
+values stay null. The page distinguishes missing apps, unknown results, stale
+checks (over 90 seconds old), invalid data including future times, and connection
+or HTTP errors. Only fresh failures count toward Needs attention. No app result
+changes Docker health, enables an action or triggers a restart.
+
+**History** merges the existing action journal with `observations` from the
+same overview. It shows deployments and restarts alongside observed container
+replacements, starts, exits, restarts, unhealthy transitions and app failures
+or recoveries. Docker times are when seen, not the exact time of the event.
+The first known app status sets a baseline. Only changes between known `ok`
+values create events, dated by `since` when known. Gaps and collector timestamp
+resets do not themselves create events. A nonzero exit does not identify its
+cause. The last 100 observations are in memory only, across at most 2,048
+tracked container names at a time. Observations depend on overview requests:
+brief restarts between reads or changes while the page is closed can be missed.
+The action journal and `/api/history` are unchanged.
+
+For a same-name replacement seen within two minutes, History compares the last
+available CPU and RAM reading before it with the first available reading after
+it (up to two minutes on either side, waiting for a CPU interval). Missing
+readings stay unavailable. An image ID change is labeled **Image update**;
+a replacement alone does not prove a deployment or a performance change.
+
+**Compose drift** on a stack is advisory: conflicting project labels, differing
+config hashes between replicas of one service, or a Compose or environment file
+newer than a member container. Only metadata is checked; no file contents are
+loaded or Compose commands run for this check. A touch can produce a warning;
+unchanged timestamps cannot prove the effective configuration matches. Unknown
+metadata is not a clean bill of health. Only the existing deployment checks can
+block deployment.
+
 ## Deploying
 
 hemodock does not store your Compose files. It reads the labels Compose puts on containers to find the project directory, Compose files and environment files, and uses those files as they are on disk now. So it only knows stacks that still have at least one container.
@@ -88,7 +139,7 @@ Send `Authorization: Bearer TOKEN`. Requests that change something also need `Co
 | Path | Answer |
 |---|---|
 | `GET /health`, `GET /version` | open to anyone who can connect |
-| `GET /api/overview` | containers, stacks, usage and the current action |
+| `GET /api/overview` | containers, stacks with drift hints, usage, app health, observations and the current action |
 | `GET /api/icons` | icons from `--icons`, as data URIs |
 | `GET /api/containers/NAME`, `.../logs?tail=N` | details and logs |
 | `GET /api/images`, `volumes`, `networks`, `history`, `job` | lists, and the current or last action |
@@ -105,6 +156,7 @@ Send `Authorization: Bearer TOKEN`. Requests that change something also need `Co
 
 ```sh
 blood test
+node tests/telemetry.cjs              # offline UI fixtures, no Docker or HTTP
 python3 tests/hostile.py ./hemodock   # fake Docker socket, malformed and hostile requests
 python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it creates and removes
 ```
@@ -119,6 +171,7 @@ python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it c
 | `view.blood` | tables and JSON |
 | `http.blood`, `auth.blood`, `routes.blood` | request rules, sessions and API |
 | `serve.blood`, `clients.blood`, `jobs.blood` | poll loop, connections and the running action |
+| `health.blood`, `telemetry.blood` | optional app checks, observations and drift hints |
 | `usage.blood`, `icons.blood` | CPU and memory readings, and app icons |
 | `page.blood`, `style.blood`, `script.blood` | the web page |
 | `native/append.c` | adds one whole line to the history file |

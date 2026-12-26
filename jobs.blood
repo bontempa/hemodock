@@ -18,6 +18,8 @@ pub struct Server {
     pub host: str
     pub token: str
     pub samples: Map<str, History> = Map.new()
+    pub feed: FeedCache = FeedCache {}
+    pub telemetry: Telemetry = Telemetry {}
     pub cores: u64 = 1
     pub memory: u64 = 0
     pub sessions: Vec<Session> = []

@@ -145,6 +145,7 @@ const SCRIPT: str = r##"<script>
       'host',
       'engine',
       'health',
+      'appStatus',
       'signals',
       'name',
       'status',
@@ -344,7 +345,7 @@ const SCRIPT: str = r##"<script>
     const reason = msg && cap(msg) + (msg.endsWith('.') ? '' : '.');
     text($('offline'), reason + (msg && lastSeen ? ' Last update: ' + age(lastSeen) + '.' : ''));
     $('main').classList.toggle('stale', !online && !!lastSeen);
-    if (msg && view === 'stacks' && data.containers) overview();
+    if (msg && data.containers) render();
     lock();
   }
   function lock() {
@@ -643,8 +644,41 @@ const SCRIPT: str = r##"<script>
     };
     g.read(g.index);
   }
+  // Feed status is separate from the Engine state and never enables an action.
+  function appStatus(name) {
+    const feed = data.app_health;
+    if (!feed || feed.state === 'disabled' || !['plex', 'jellyfin', 'sonarr', 'radarr', 'prowlarr', 'nzbget'].includes(name)) return '';
+    const checked = feed.at == null ? '' : ' · Checked ' + date(feed.at);
+    if (!online || feed.state !== 'fresh') return 'App: ' + (online ? feed.state : 'offline') + checked;
+    const app = feed.apps.find((x) => x.name === name);
+    if (!app) return 'App: missing' + checked;
+    let status = app.ok == null ? 'unknown' : app.ok ? 'healthy' : 'failed';
+    if (app.ok === false && app.failure_seconds != null) {
+      const seconds = app.failure_seconds;
+      status += ' for ' + (seconds < 60 ? seconds + ' s' : Math.floor(seconds / 60) + ' min');
+    }
+    return 'App: ' + status + checked + ' · Last success ' + (app.last_ok == null ? 'unknown' : date(app.last_ok));
+  }
+  function appFailed(name) {
+    const feed = data.app_health;
+    return online && feed?.state === 'fresh' && feed.apps.some((app) => app.name === name && app.ok === false);
+  }
+  function appNote(node, name) {
+    const status = appStatus(name);
+    node.className = 'app-note ' + (appFailed(name) ? 'hot' : 'dim');
+    text(node, status);
+  }
+  function timeline() {
+    if (!data.history && !data.observations?.length) return data.history;
+    return [...(data.history || []), ...(data.observations || [])].sort((a, b) => b.at - a.at);
+  }
+  function comparison(x) {
+    if (x.action !== 'image update' && x.action !== 'recreated') return '';
+    const point = (p) => p ? `${value('cpu', p.cpu)} CPU · ${value('memory', p.memory)} RAM (${date(p.at)})` : 'unavailable';
+    return `Before: ${point(x.before)} · After: ${point(x.after)}`;
+  }
   const stopped = (c) => !['running', 'restarting'].includes(c.state),
-    problem = (c) => stopped(c) || c.health === 'unhealthy' || c.state === 'restarting';
+    problem = (c) => appFailed(c.name) || stopped(c) || c.health === 'unhealthy' || c.state === 'restarting';
   function overview() {
     const cs = data.containers,
       issues = cs.filter(problem).length,
@@ -665,7 +699,7 @@ const SCRIPT: str = r##"<script>
     for (const k of chartKeys) metric(k, sum(k));
     const signals = [
       ['Stopped', cs.filter(stopped).length, 'warn', 2],
-      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy').length, 'hot', 3],
+      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy' || appFailed(c.name)).length, 'hot', 3],
       ['Restarting', cs.filter((c) => c.state === 'restarting').length, 'warn', 3],
       ['Deploy blocked', blocked, 'warn']
     ];
@@ -822,7 +856,8 @@ const SCRIPT: str = r##"<script>
     text(meta.lastChild.lastChild, x.directory || 'No directory recorded');
     meta.lastChild.title = x.directory || '';
     if (!x.loose) actions(buttons, x, 'stack');
-    text(reason, x.deploy_blocked ? 'Deploy unavailable: ' + x.deploy_blocked : '');
+    const drift = x.drift && x.drift !== 'none observed' ? 'Compose drift: ' + x.drift : '';
+    text(reason, [x.deploy_blocked && 'Deploy unavailable: ' + x.deploy_blocked, drift].filter(Boolean).join(' · '));
     sync(
       members,
       x.children,
@@ -835,7 +870,8 @@ const SCRIPT: str = r##"<script>
           el('span'),
           el('span', '', 'ram'),
           el('span', '', 'mini'),
-          el('span', '', 'external')
+          el('span', '', 'external'),
+          el('small')
         );
         return row;
       },
@@ -847,6 +883,7 @@ const SCRIPT: str = r##"<script>
         text(ram, value('memory', sample(c, 'memory')));
         spark(graph, usage.get(c.name)?.cpu || []);
         links(open, c, 'row');
+        appNote(row.lastChild, c.name);
       }
     );
   }
@@ -912,7 +949,7 @@ const SCRIPT: str = r##"<script>
       tr.append(cell);
     }
     if (view === 'containers') {
-      tr.cells[0].append(makeName());
+      tr.cells[0].append(makeName(), el('small'));
       tr.cells[7].append(el('div', '', 'actions'));
     }
     if (view === 'images') tr.cells[1].append(el('span'), el('div', '', 'meter'));
@@ -922,6 +959,7 @@ const SCRIPT: str = r##"<script>
     const [a, b, c, d, e, f, g, h] = tr.cells;
     if (view === 'containers') {
       updateName(a.firstChild, x);
+      appNote(a.lastChild, x.name);
       text(b, x.stack || dash);
       mark(c, state(x), cap(state(x)));
       c.title = x.status;
@@ -934,12 +972,15 @@ const SCRIPT: str = r##"<script>
       return;
     }
     if (view === 'history') {
-      text(a, `${cap(x.action)} ${x.kind} “${x.target}”`);
+      text(a, `${cap(x.action)} ${x.kind || 'container'} “${x.target}”`);
+      const detail = comparison(x);
+      if (detail) a.append(el('small', detail, 'app-note dim'));
       text(b, age(x.at));
       b.title = date(x.at);
       text(c, cap(x.source));
-      text(d, x.seconds + ' s');
-      mark(e, x.ok ? 'ok' : 'failed', x.ok ? 'Done' : 'Failed');
+      text(d, x.seconds == null ? dash : x.seconds + ' s');
+      if (x.result) mark(e, x.result, cap(x.result));
+      else mark(e, x.ok ? 'ok' : 'failed', x.ok ? 'Done' : 'Failed');
       return;
     }
     if (view === 'images') {
@@ -1021,8 +1062,9 @@ const SCRIPT: str = r##"<script>
   }
   function render() {
     if (!view || !signed) return;
-    for (const v of views) text(tabs[v].lastChild, data[v]?.length ?? dash);
-    const all = data[view],
+    const events = timeline();
+    for (const v of views) text(tabs[v].lastChild, (v === 'history' ? events : data[v])?.length ?? dash);
+    const all = view === 'history' ? events : data[view],
       q = lower(filter.value.trim()),
       cs = data.containers || [];
     text($('listError'), data[view + 'Error'] || '');
@@ -1079,6 +1121,8 @@ const SCRIPT: str = r##"<script>
         }
       );
       items = cs.filter(tests[chip]);
+    } else if (view === 'history') {
+      summary = 'Actions & observed changes · newest first';
     } else if (view === 'images') {
       const bytes = (xs) => size(xs.reduce((sum, x) => sum + x.size, 0));
       summary = bytes(all) + ' total · ' + bytes(all.filter((x) => !x.used)) + ' unused';
@@ -1088,9 +1132,9 @@ const SCRIPT: str = r##"<script>
         !q ||
         lower(JSON.stringify(Object.values(x))).includes(q) ||
         (view === 'history'
-          ? x.ok
+          ? x.result || (x.ok
             ? 'ok done'
-            : 'failed'
+            : 'failed')
           : x.used == null
             ? ''
             : x.used
@@ -1187,7 +1231,7 @@ const SCRIPT: str = r##"<script>
           data[v + 'Error'] = e.message;
         }
         if (v === view) render();
-        else text(tabs[v].lastChild, data[v]?.length ?? '–');
+        else text(tabs[v].lastChild, (v === 'history' ? timeline() : data[v])?.length ?? '–');
       }
     } finally {
       inventory = false;
@@ -1264,6 +1308,7 @@ const SCRIPT: str = r##"<script>
       switchTab(false);
       details(selected);
     }
+    appNote($('appStatus'), c?.name);
     if (!c) {
       text($('actionError'), 'Container no longer listed.');
       $('controls').replaceChildren();

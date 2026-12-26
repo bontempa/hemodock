@@ -374,5 +374,8 @@ dl{grid-template-columns:76px 1fr}
 .logbar .entry{flex-basis:50%}
 #chips button{font-size:10px;padding:2px 4px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
+.app-note{display:block;white-space:normal;overflow-wrap:anywhere;font-size:12px;line-height:1.5;padding-block:4px}
+.line .app-note{grid-column:1/-1}
+.app-note:empty{display:none}
 </style>
 "##

@@ -18,6 +18,7 @@ pub struct Record {
     pub summary: Summary
     pub id: str
     pub image_id: str
+    pub config_hash: str = ""
     pub mounts: Vec<str>
     pub nets: Vec<str>
     pub directory: str
@@ -35,6 +36,7 @@ pub struct Stack {
     pub files: Vec<str>
     pub directory: Option<str>
     pub deploy_blocked: Option<str>
+    pub drift: Option<str> = .None
 }
 
 priv fn alnum(c: u8, stack: bool) -> bool {
@@ -123,6 +125,7 @@ priv fn parse_records(body: [u8]) -> Vec<Record> fails { std.json.Bad } {
             id, image_id: c.field("ImageID")?.as_str()?
             mounts, nets: networks(c)?, directory: label(c,"project.working_dir")? ?? ""
             configs: label(c,"project.config_files")? ?? "", env: label(c,"project.environment_file")?
+            config_hash: (label(c,"config-hash") ?? .None) ?? ""
             oneoff: std.text.lower(label(c,"oneoff")? ?? "") == "true"
             summary: Summary {
                 name, image: c.field("Image")?.as_str()?, state: c.field("State")?.as_str()?
@@ -228,7 +231,9 @@ priv fn stacks(rows: Vec<Record>) -> Vec<Stack> needs { std.sys.Fs } fails { Pro
     for c in rows {
         let name = c.summary.stack ?? ""
         if !c.oneoff && !name.is_empty() && !seen.contains(name) {
-            out.push(stack_info(rows, name)?)
+            let group = stack_info(rows, name)?
+            group.drift = .Some(drift(rows,group))
+            out.push(group)
             seen.push(name.clone())
         }
     }

@@ -1,0 +1,123 @@
+namespace hemodock
+
+priv fn fixture_feed(text: str) -> Feed { decode_feed(std.bytes.of_str(text),1000) }
+
+test "health URL has a fixed route and numeric destination" {
+    assert feed_address("http://127.0.0.1:9000/api/app-health").is_some()
+    for url in ["http://api/app-health","http://host:9/api/app-health","http://127.0.0.1:0/api/app-health","http://127.0.0.1:9/api/app-health?token=bad","http://127.0.0.1:9/other"] {
+        assert feed_address(url).is_none()
+    }
+}
+
+test "only complete small HTTP success replies reach checks" {
+    let body = r##"{"at":990,"apps":{}}"##
+    let header = "HTTP/1.0 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n"
+    assert feed_reply(std.bytes.of_str("$header$body"),1000).state == "fresh"
+    assert feed_reply(std.bytes.of_str(header),1000).state == "error"
+    let fail_reply = feed_reply(std.bytes.of_str("HTTP/1.1 302 Redirect\r\n\r\n{\"message\":\"sensitive\"}"),1000)
+    assert fail_reply.state == "error" && !std.json.encode(fail_reply).contains("sensitive")
+    assert feed_reply(std.bytes.of_str(std.text.repeat("x",8193)),1000).state == "invalid"
+}
+
+test "health timestamps survive projection and cached results expire" {
+    let f = fixture_feed(r##"{"at":990,"apps":{"plex":{"ok":false,"since":910,"last_ok":900},"sonarr":{"ok":null,"since":null,"last_ok":null}}}"##)
+    assert f.state == "fresh" && f.apps.len() == 2
+    assert f.apps[0].ok == .Some(false) && f.apps[0].last_ok == .Some(900) && f.apps[1].ok.is_none()
+    assert f.apps[0].failure_seconds == .Some(80) && f.apps[1].failure_seconds.is_none()
+    assert current_feed(f,1080).state == "fresh"
+    assert current_feed(f,1081).state == "stale" && current_feed(f,1081).apps.is_empty()
+    assert current_feed(f,980).state == "invalid"
+    let t = Telemetry {}
+    observe_apps(mut t,f)
+    observe_apps(mut t,f)
+    observe_apps(mut t,current_feed(f,1081))
+    assert t.events.is_empty()
+    observe_apps(mut t,fixture_feed(r##"{"at":1000,"apps":{"plex":{"ok":true,"since":999,"last_ok":1000}}}"##))
+    assert t.events.len() == 1 && t.events[0].result == "healthy" && t.events[0].at == 999
+}
+
+test "collector restart and gaps preserve the last known app state" {
+    let t = Telemetry {}
+    observe_apps(mut t,fixture_feed(r##"{"at":900,"apps":{"plex":{"ok":true,"since":800,"last_ok":900}}}"##))
+    observe_apps(mut t,Feed { state: "error" })
+    observe_apps(mut t,fixture_feed(r##"{"at":920,"apps":{"plex":{"ok":true,"since":920,"last_ok":920}}}"##))
+    assert t.events.is_empty()
+    observe_apps(mut t,fixture_feed(r##"{"at":930,"apps":{}}"##))
+    observe_apps(mut t,fixture_feed(r##"{"at":940,"apps":{"plex":{"ok":false,"since":938,"last_ok":920}}}"##))
+    observe_apps(mut t,fixture_feed(r##"{"at":950,"apps":{"plex":{"ok":null,"since":null,"last_ok":null}}}"##))
+    observe_apps(mut t,fixture_feed(r##"{"at":960,"apps":{"plex":{"ok":false,"since":960,"last_ok":null}}}"##))
+    assert t.events.len() == 1 && t.events[0].at == 938 && t.events[0].result == "failed"
+    observe_apps(mut t,Feed { state: "stale" })
+    observe_apps(mut t,fixture_feed(r##"{"at":980,"apps":{"plex":{"ok":true,"since":null,"last_ok":980}}}"##))
+    observe_apps(mut t,fixture_feed(r##"{"at":990,"apps":{"plex":{"ok":true,"since":989,"last_ok":990}}}"##))
+    assert t.events.len() == 2 && t.events[1].at == 980 && t.events[1].result == "healthy"
+}
+
+test "invalid or future health never becomes a green check" {
+    for body in ["<html>ok</html>",r##"{"at":1001,"apps":{}}"##,r##"{"at":1,"apps":{}} {}"##,
+        r##"{"at":1,"apps":{"plex":{"ok":true,"since":1,"last_ok":2}}}"##,
+        r##"{"at":1,"apps":{"plex":{"ok":true,"since":2,"last_ok":null}}}"##,
+        r##"{"at":1,"apps":{"other":{"ok":true,"since":1,"last_ok":1}}}"##,
+        r##"{"at":1,"apps":{"plex":{"ok":"yes","since":1,"last_ok":1}}}"##,
+        r##"{"at":1,"apps":{"plex":{"ok":true,"since":1,"last_ok":1,"extra":"<img>"}}}"##,
+        r##"{"at":1,"at":2,"apps":{}}"##] {
+        assert fixture_feed(body).state == "invalid"
+    }
+}
+
+test "replacement compares real samples only and tolerates a gap" {
+    let t = Telemetry {}
+    let c = sample_record()?
+    let samples: Map<str,History> = Map.new()
+    samples.insert(c.id.clone(),History { at: 1, memory: [100], latest_cpu: .Some(0) })
+    observe_rows(mut t,[c.clone()],samples,100,1)
+    observe_rows(mut t,[],samples,105,2)
+    c.id = "new-id"
+    c.image_id = "new-image"
+    observe_rows(mut t,[c.clone()],samples,110,3)
+    assert t.events.len() == 1 && t.events[0].action == "image update" && t.events[0].after.is_none()
+    samples.insert(c.id.clone(),History { at: 4, memory: [200], latest_cpu: .Some(50) })
+    observe_rows(mut t,[c.clone()],samples,115,4)
+    let .Some(a) = t.events[0].before else { assert false; return }
+    let .Some(b) = t.events[0].after else { assert false; return }
+    assert a.cpu == .Some(0) && b.cpu == .Some(50) && a.memory == 100 && b.memory == 200
+    assert !std.json.encode(t.events).contains("new-")
+    c.summary.state = "restarting"
+    observe_rows(mut t,[c.clone()],samples,120,5)
+    observe_rows(mut t,[c.clone()],samples,121,6)
+    c.summary.state = "running"
+    observe_rows(mut t,[c.clone()],samples,125,7)
+    assert t.events.len() == 3 && t.events[2].action == "restarted"
+    c.id = "different"
+    observe_rows(mut t,[c],samples,300,8)
+    assert t.events.len() == 3
+    for i in 0..120 { observe(mut t,Observation { at: i, action: "started", source: "docker", target: "db", result: "observed" }) }
+    assert t.events.len() == 100 && t.events[0].at == 20
+}
+
+test "timestamp and exit hints require evidence" {
+    assert file_signal(0,42) == "unknown"
+    assert file_signal(42000000001,42) == "none observed"
+    assert file_signal(43000000000,42) == "file newer than a container"
+    assert !failed_exit("Exited (0) yesterday") && !failed_exit("Exited (bad)")
+    assert failed_exit("Exited (1) 2 seconds ago")
+}
+
+test "Compose drift is advisory and scoped to replicas" {
+    provide { std.sys.MemFs } {
+        let a = sample_record()?
+        let b = a.clone()
+        a.config_hash = "one"
+        b.config_hash = "two"
+        let group = stack_info([a.clone(),b.clone()],"sample")?
+        assert drift([a.clone(),b.clone()],group) == "unknown"
+        group.deploy_blocked = .None
+        assert drift([a.clone(),b.clone()],group) == "replica configurations differ"
+        b.summary.service = .Some("other")
+        assert drift([a.clone(),b.clone()],group) == "unknown"
+        b.directory = "/other"
+        let conflict = stack_info([a.clone(),b.clone()],"sample")?
+        assert stacks([a.clone(),b.clone()])?[0].drift == .Some("conflicting project labels")
+        assert drift([a,b],conflict) == "conflicting project labels" && conflict.deploy_blocked.is_some()
+    }
+}

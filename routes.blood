@@ -15,6 +15,8 @@ pub struct Overview {
     pub containers: Vec<Summary>
     pub stacks: Vec<Stack>
     pub job: Option<Job>
+    pub app_health: Feed
+    pub observations: Vec<Observation>
 }
 
 @derive(std.Json)
@@ -22,13 +24,17 @@ pub struct Login {
     pub token: str
 }
 
-priv fn overview(s: Server) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
+priv fn overview(mut s: Server) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
     let rows = records(s.settings.socket)?
     let data = engine(s.settings.socket,"/version", false)?
     let docker = std.json.Cursor.new(data).field("Version")?.as_str()?
-    std.json.encode(Overview { host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(),
+    let groups = stacks(rows)?
+    let app_health = app_feed(mut s.feed)
+    observe_apps(mut s.telemetry,app_health)
+    observe_rows(mut s.telemetry,rows,s.samples,wall_seconds(),std.sys.Clock.now())
+    std.json.encode(Overview { app_health, observations: s.telemetry.events.clone(), host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(),
         cores: s.cores, memory: s.memory, step: SAMPLE_SECONDS, usage: usage_rows(rows, s.samples),
-        containers: summaries(rows), stacks: stacks(rows)?, job: s.job.clone() })
+        containers: summaries(rows), stacks: groups, job: s.job.clone() })
 }
 
 priv fn set_cookie(id: str, secure: bool) -> Reply {
@@ -68,7 +74,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
     let kind = parts[2].clone()
     if parts.len() == 3 {
         if req.post { return wrong }
-        if kind == "overview" { return Reply { body: overview(s)? } }
+        if kind == "overview" { return Reply { body: overview(mut s)? } }
         if kind == "icons" { return Reply { body: icons(s.settings.icons) } }
         if kind == "job" { return Reply { body: std.json.encode(s.job) } }
         if kind == "images" || kind == "volumes" || kind == "networks" || kind == "history" {
