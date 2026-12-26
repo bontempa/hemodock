@@ -32,7 +32,7 @@ def main(test):
         sys.exit('usage: python3 ' + sys.argv[0] + ' PATH_TO_BINARY')
     binary = Path(sys.argv[1]).resolve(strict=True)
     for k in list(os.environ):
-        if k.startswith('COMPOSE_') or k in ('HEMODOCK_SOURCE', 'DOCKER_CONTEXT', 'DOCKER_HOST'):
+        if k.startswith('COMPOSE_') or k in ('HEMODOCK_SOURCE', 'HEMODOCK_TICKET', 'DOCKER_CONTEXT', 'DOCKER_HOST'):
             del os.environ[k]
     if not binary.is_file() or not os.access(binary, os.X_OK):
         sys.exit('expected executable file')

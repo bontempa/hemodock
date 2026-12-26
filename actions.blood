@@ -5,11 +5,11 @@ priv fn is_action(action: str, stack: bool) -> bool {
     action == "start" || action == "stop" || action == "restart" || (stack && action == "deploy")
 }
 
-priv fn command(program: str, args: Vec<str>, socket: str, timeout: u64) -> std.sys.Command needs { std.sys.Env } {
+priv fn command(program: str, args: Vec<str>, socket: str, timeout: u64, ticket: str) -> std.sys.Command needs { std.sys.Env } {
     let env: Vec<str> = ["DOCKER_HOST=unix://$socket", "COMPOSE_ANSI=never"]
-    if program != "docker" { env.push("HEMODOCK_SOURCE=web") }
+    if program != "docker" { env.push("HEMODOCK_TICKET=$ticket") }
     for (k, v) in std.sys.Env.vars() {
-        if k != "DOCKER_HOST" && k != "DOCKER_CONTEXT" && k != "HEMODOCK_SOURCE" && k != "COMPOSE_ANSI" { env.push("$k=$v") }
+        if k != "DOCKER_HOST" && k != "DOCKER_CONTEXT" && k != "HEMODOCK_SOURCE" && k != "HEMODOCK_TICKET" && k != "COMPOSE_ANSI" { env.push("$k=$v") }
     }
     std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: timeout }
 }
@@ -21,7 +21,7 @@ priv fn emit(text: str) needs { std.sys.Stdio } {
 priv fn compose(socket: str, args: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let now = std.sys.Clock.now()
     if now >= until { fail Problem { message: "Compose timed out" } }
-    let result = std.sys.Process.run_status(command("docker", args, socket, until-now)) ?? fail Problem { message: "could not run docker compose" }
+    let result = std.sys.Process.run_status(command("docker", args, socket, until-now, "")) ?? fail Problem { message: "could not run docker compose" }
     emit(clean(result.stdout, true))
     if result.timed_out { fail Problem { message: "Compose timed out" } }
     if result.status != .Code(0) { fail Problem { message: "docker compose failed" } }
@@ -62,10 +62,17 @@ priv fn perform(socket: str, action: str, stack: bool, name: str) needs { std.sy
     compose(socket, args, until)?
 }
 
-priv fn take_action(socket: str, state: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, Journal } fails { Problem } {
-    let at = wall_seconds()
+priv fn take_action(socket: str, state: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, Journal } fails { Problem } {
+    let web = std.sys.Env.var("HEMODOCK_TICKET") ?? ""
+    let ticket = if web.is_empty() { random_hex()? } else { web.clone() }
+    let source = if web.is_empty() { "terminal" } else { "web" }
+    let lease = action_lease(state,0)?
+    defer Journal.release(lease)
+    reserve(state,ticket,attempt(action,stack,name,source),!web.is_empty())?
     let result = try perform(socket, action, stack, name)
-    let event = Event { at, action: action.clone(), kind: if stack { "stack" } else { "container" }, target: name.clone(), ok: result.is_ok(), seconds: elapsed(at), source: if (std.sys.Env.var("HEMODOCK_SOURCE") ?? "") == "web" { "web" } else { "terminal" } }
-    if !(append_history(state, event) ?? false) { std.sys.Stdio.eprintln("hemodock: warning: could not write history") }
+    if !(try complete(state,ticket,result.is_ok(),1)).is_ok() {
+        let outcome = if result.is_ok() { "succeeded" } else { "failed" }
+        fail Problem { message: "action $outcome; history commit uncertain ($ticket); check history-pending, do not retry Docker" }
+    }
     if result is .Err(e) { fail e.clone() }
 }

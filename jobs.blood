@@ -53,7 +53,7 @@ priv fn detach(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
     }
 }
 
-priv fn launch(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, stack: bool, name: str, action: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn launch(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, stack: bool, name: str, action: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem } {
     if !s.settings.actions { return refuse(403,"actions are disabled") }
     if slot.is_some() { return refuse(409,"a job is running") }
     let socket = s.settings.socket.clone()
@@ -67,10 +67,15 @@ priv fn launch(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys
     args.push(action.clone())
     args.push(name.clone())
     let bad = Problem { message: "could not start job" }
-    let cmd = command(std.sys.Process.self_path() ?? fail bad, args, socket, 0)
+    let ticket = random_hex()?
+    let cmd = command(std.sys.Process.self_path() ?? fail bad, args, socket, 0,ticket)
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: true }
     let before = pipes()
-    let child = std.sys.spawn_io(cmd, options) ?? fail bad
+    reserve(s.settings.state,ticket,attempt(action,stack,name,"web"),false)?
+    let .Ok(child) = try std.sys.spawn_io(cmd,options) else {
+        complete(s.settings.state,ticket,false,0)?
+        fail bad
+    }
     detach(std.mem.replace(mut slot, .Some(move child)))
     for fd in pipes() {
         if before.contains(fd) { continue }

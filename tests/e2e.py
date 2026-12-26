@@ -183,7 +183,7 @@ def stack():
 
 
 def history():
-    raw = (c.state/'history.jsonl').read_bytes()
+    raw = cli('history-export').stdout
     c.safe(raw)
     return [json.loads(line) for line in raw.splitlines()]
 
@@ -224,7 +224,7 @@ def actions():
                 previous = action
                 with check(f'{source} {kind} {action}{suffix}: inspect and history'):
                     before = inspect(a,b)
-                    count = len(history()) if (c.state/'history.jsonl').exists() else 0
+                    count = len(history()) if (c.state/'actions.db').exists() else 0
                     if source=='terminal':
                         cli(*(['stack'] if kind=='stack' else []),action,target)
                     else:
@@ -337,7 +337,7 @@ def usage():
 
 def shutdown(p):
     old = inspect(b)[0]['State']['StartedAt']
-    n = len(history()) if (c.state/'history.jsonl').exists() else 0
+    n = len(history()) if (c.state/'actions.db').exists() else 0
     with check('SIGTERM during POST restart: prompt exit 0'):
         job = api('containers/'+b+'/restart',202,'POST')
         time.sleep(.35)
@@ -346,7 +346,7 @@ def shutdown(p):
         require(p.wait(2)==0,'expected exit 0')
     with check('restart survives SIGTERM and writes web history'):
         for _ in range(100):
-            if len(history())>n:
+            if not cli('history-pending').stdout and len(history())>n:
                 break
             time.sleep(.2)
         st = inspect(b)[0]['State']
@@ -373,10 +373,10 @@ def test():
             usage()
             actions()
             deploy()
-            with check('history JSONL permissions, source and newest first'):
+            with check('history DB permissions, source and newest first'):
                 h = history()
                 require({x['source'] for x in h}=={'terminal','web'},'missing source')
-                require([stat.S_IMODE(x.stat().st_mode) for x in (c.state,c.state/'history.jsonl')]==[0o700,0o600],'expected 0700/0600')
+                require([stat.S_IMODE(x.stat().st_mode) for x in (c.state,c.state/'actions.db')]==[0o700,0o600],'expected 0700/0600')
                 require(api('history')==listing('history')==h[::-1][:200],'history mismatch')
                 require(project.encode() in cli('history').stdout,'empty table')
             shutdown(p)

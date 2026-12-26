@@ -25,15 +25,12 @@ test "control bytes are not printed to a terminal" {
     assert clean(text,false) == "A?????"
     assert clean(text,true) == "A?\n\t??"
 }
-test "newest 200 undamaged history events" {
-    let text = ""
-    for i in 0..202 {
-        let event = Event { at: i, action: "stop", kind: "container", target: "db", ok: true, seconds: 2, source: "terminal" }
-        text.push("${std.json.encode(event)}\n")
-    }
-    text.push("{broken\n{}\n")
-    let list = scan_history(text, "")
-    assert list.len() == 200 && list[0].at == 201 && list[199].at == 2
+test "migration accepts only valid actions" {
+    let event = Event { at: 1, action: "stop", kind: "container", target: "db", ok: true, seconds: 2, source: "terminal" }
+    assert event_line(std.json.encode(event)).is_some()
+    event.target = "../db"
+    assert event_line(std.json.encode(event)).is_none()
+    assert event_line("{broken").is_none()
 }
 test "command scope and global options" {
     let args = parse_args(["--state","state","stack","deploy","sample","--socket","engine"])?

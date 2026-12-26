@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.23"
     entry: "hemodock.main"
     ffi: Ffi {
-        symbols: ["hemodock_append", "hemodock_projection", "hemodock_lan", "hemodock_local"]
+        symbols: ["hemodock_lock", "hemodock_unlock", "hemodock_status", "hemodock_publish", "hemodock_lease", "hemodock_release", "hemodock_lan", "hemodock_local"]
         linux: Link { c_sources: ["native/append.c", "native/lan.c"] }
     }
     deps: [Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/fuzzy" } }, Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/metrics" } }, Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }]

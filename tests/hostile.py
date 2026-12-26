@@ -307,8 +307,8 @@ def clean(p):
 
 
 def test():
-    icons()
     c.sock = c.root/'fake.sock'
+    icons()
     with check('missing socket'):
         cli('ps','--json',code=1)
     with socket.socket(socket.AF_UNIX) as s:

@@ -1,6 +1,6 @@
 # hemodock
 
-A small manager for Docker containers and Compose stacks on one Linux machine, written in [Blood](https://github.com/anomalyco/blood). It is a single program with a command line, a web page and an embedded SQLite history index. There is no separate database service or agent.
+A small manager for Docker containers and Compose stacks on one Linux machine, written in [Blood](https://github.com/anomalyco/blood). It is a single program with a command line, a web page and an embedded SQLite action database. There is no separate database service or agent.
 
 ![The stacks page: machine summary, CPU and memory, and one card per stack](docs/stacks.png)
 
@@ -138,22 +138,67 @@ resets do not themselves create events. A nonzero exit does not identify its
 cause. The last 100 observations are in memory only, across at most 2,048
 tracked container names at a time. Observations depend on overview requests:
 brief restarts between reads or changes while the page is closed can be missed.
-The action journal and `/api/history` response format are unchanged. `history`
+The `/api/history` response format is unchanged. `history`
 and `GET /api/history` show the newest 200 valid actions. Try `hemodock history
 --search deploy --json` or type in History to search **before** that limit.
 Search matches a literal case-insensitive substring of the target, action,
 kind, source, result (`ok`, `done`, `failed`), Unix timestamp or duration.
 
-`history.jsonl` remains authoritative. In a private, owner-only state directory,
-the next history read imports valid entries into `history.db` with Blood's
-`bsqlite`. The checkpoint and rows commit together. The reader verifies the
-imported prefix before appending, so rotation or edits rebuild the index and
-identical attempts stay distinct. A busy or unreadable index, a shared directory,
-or a journal over 2 MiB falls back to searching JSONL directly. The projection
-is a cache, not a second backup. For rollback just use the previous binary with
-the same journal. To regenerate a damaged projection, with all readers stopped,
-move the database and any `history.db-*` sidecars aside as a set; never remove
-the journal. Reserve those names for hemodock.
+### History migration and rollback (Linux)
+
+Stop **all** older servers, detached jobs and CLI writers first. Don't mix
+versions on one state directory. Use a trusted local path without symlinks,
+owned by the service user (directory 0700, files 0600, one link). Back it up,
+then run `hemodock --state DIR history-export` as that user with output
+redirected to a **new private file outside DIR**, not to `history.jsonl`.
+Any first history operation can perform this same migration. No Docker calls
+are needed. On Linux the file checks require `openat2` support.
+
+Blood's `bsqlite` imports valid UTF-8 JSONL events in file order, duplicates
+included, in one transaction. As in the old view, malformed records are not
+actions. The `hemodock_v2` row stores original byte length, Base64 SHA-256,
+imported and rejected nonempty line counts, total and pending counts. Check
+those against the backup and compare the full export before enabling writes.
+Invalid UTF-8 or a source larger than 64 MiB stops migration. The importer
+closes, reopens and compares the rows before atomic rename. It never writes
+`history.jsonl` or the obsolete `history.db` projection. After publication
+only `actions.db` is authoritative. Legacy edits are ignored, not merged.
+
+Keep `actions.sealed`, `actions.db` and any `actions.db-*` together. An
+unexpected `actions.import*`, missing member, unsafe path, failed validation
+or lock timeout is an error, never a reason to scan or append JSONL. After
+an interrupted **initial** migration stop writers, save the entire directory,
+and only if you verified no actions were accepted yet, restore the original
+pre-migration backup to a fresh directory and repeat. Otherwise restore a
+verified complete DB backup. Never delete a seal or journal to clear an error.
+
+Actions reserve a ticket before Docker. History shows completed events only.
+`history-pending` lists outstanding tickets and whether a worker claimed them.
+A pending web job blocks another web job even after a server restart. A
+failed final commit can mean Docker already succeeded. **Do not rerun it.**
+Stop submissions, check the history and pending list again, wait for detached
+workers and inspect Docker independently. Only for a known outcome run
+`history-resolve TICKET ok` or `history-resolve TICKET failed` locally.
+This records the result once (elapsed time includes recovery), never executes
+an action and refuses while a worker holds a lease. Leave unknowns pending.
+
+For rollback after new actions, quiesce every writer and resolve pending
+work first. Export all completed rows oldest first to a **fresh** directory:
+
+```sh
+umask 077
+mkdir -m 700 "$NEW" &&
+  hemodock --state "$DIR" history-export > "$NEW/history.jsonl" &&
+  hemodock --state "$DIR" history-export > "$NEW/verify" &&
+  cmp "$NEW/history.jsonl" "$NEW/verify" &&
+  hemodock --state "$DIR" history --json > "$NEW/current" &&
+  "$OLD_BINARY" --state "$NEW" history --json > "$NEW/legacy" &&
+  cmp "$NEW/current" "$NEW/legacy"
+```
+
+Check every exit status. Switch the old version to NEW only after comparison;
+retain DIR unchanged. Returning to the new version after legacy writes requires
+migrating NEW, **not** reopening the stale database in DIR.
 
 The Stacks, Containers and Images filters combine immediate local matches with
 Blood fuzzy results (e.g. `lghhs` for `lighthouse`). Container sorting still
@@ -238,7 +283,7 @@ python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it c
 | `page.blood`, `style.blood`, `script.blood` | the web page |
 | `monitor.blood`, `search.blood` | Prometheus exposition and fuzzy inventory search |
 | `hemocore/` | shared Blood snapshot, including bounded argument and HTTP length parsing |
-| `native/append.c` | atomic journal append and projection file checks |
+| `native/append.c` | history file admission, migration publish and operation leases |
 
 The server never acts itself. It starts its own binary with the matching command, so the web page and the terminal share the same code.
 
