@@ -1,0 +1,368 @@
+namespace hemodock_update
+
+pub extern service Journal {
+    fn lock(path: [u8]) -> i32 = "hdu_lock";
+    fn record(line: [u8], phase: i32) -> i32 = "hdu_record";
+    fn mount(path: [u8], uuid: [u8]) -> i32 = "hdu_mount";
+    fn path(path: [u8]) -> i32 = "hdu_path";
+}
+
+pub struct Fault { pub reason: str }
+@derive(std.Json)
+pub struct RequiredMount { pub target: str, pub uuid: str }
+@derive(std.Json)
+pub struct Target {
+    pub required_mounts: Vec<RequiredMount> = []
+    pub project: str
+    pub service: str
+    pub directory: str
+    pub files: Vec<str>
+    pub image: str
+    pub approve: str = ""
+    pub require_health: bool = false
+    pub cleanup: bool = true
+}
+@derive(std.Json)
+pub struct Receipt {
+    pub at: i64 = 0
+    pub target: str = ""
+    pub event: str = ""
+    pub old: str = ""
+    pub candidate: str = ""
+    pub digest: str = ""
+}
+
+priv fn log_event(r: Receipt, event: str, phase: i32) -> bool needs { Journal, std.sys.Clock, std.sys.Stdio } {
+    let row = r.clone()
+    row.at = std.sys.Clock.wall().ns / 1000000000
+    row.event = event.clone()
+    let text = "${std.json.encode(row)}\n"
+    let ok = Journal.record(std.bytes.of_str(text),phase) == 0
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false
+    ok
+}
+
+priv fn safe(s: str, image: bool) -> bool {
+    if s.is_empty() || s.len() > 255 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') { continue }
+        if i == 0 || (c != '.' && c != '_' && c != '-' && !(image && (c == '/' || c == ':'))) { return false }
+    }
+    true
+}
+
+priv fn hex_id(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+priv fn digest(s: str) -> bool { s.starts_with("sha256:") && hex_id(s[7..]) }
+
+priv fn repository(image: str) -> str {
+    let parts = image.split("/")
+    let last = parts[parts.len()-1].clone()
+    let tags = last.split(":")
+    if tags.len() != 2 || !safe(tags[0],false) || !safe(tags[1],false) { return "" }
+    image[0..image.len()-tags[1].len()-1].clone()
+}
+
+priv fn allowed(t: Target) -> bool {
+    let key = std.text.lower("${t.project}/${t.service}/${t.image}")
+    safe(t.project,false) && safe(t.service,false) && safe(t.image,true) && !repository(t.image).is_empty() &&
+        !key.contains("watchtower") && !key.contains("hemodock") && !t.image.starts_with("local/") &&
+        !t.image.starts_with("localhost/") && !t.files.is_empty() && t.directory.starts_with("/")
+}
+
+priv fn docker(bin: str, args: Vec<str>, step: str) -> str needs { std.sys.Process, std.sys.Env } fails { Fault } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let env: Vec<str> = ["HOME=$home", "PATH=/usr/bin:/bin", "DOCKER_HOST=unix:///var/run/docker.sock", "COMPOSE_ANSI=never", "COMPOSE_REMOVE_ORPHANS=0"]
+    let output = std.sys.Process.run_status(std.sys.Command {
+        program: bin.clone(), args: args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .Capture,
+        timeout_ns: if step == "pull" { 900000000000 } else { 180000000000 }
+    }) ?? fail Fault { reason: "$step-exec" }
+    if output.timed_out || output.status != .Code(0) { fail Fault { reason: "$step-failed" } }
+    output.stdout.trim().clone()
+}
+
+priv fn compose(bin: str, t: Target, tail: Vec<str>, step: str) -> str needs { std.sys.Process, std.sys.Env, Journal } fails { Fault } {
+    let args: Vec<str> = ["compose", "-p", t.project.clone(), "--project-directory", t.directory.clone()]
+    for file in t.files {
+        if Journal.path(std.bytes.of_str(file)) != 0 { fail Fault { reason: "missing-compose-file" } }
+        args.push("-f")
+        args.push(file.clone())
+    }
+    for word in tail { args.push(word.clone()) }
+    docker(bin,args,step)?
+}
+
+priv fn excluded(labels: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let on = std.text.lower(labels.str_or("com.centurylinklabs.watchtower.enable","true")?)
+    let monitor = std.text.lower(labels.str_or("com.centurylinklabs.watchtower.monitor-only","false")?)
+    let pull = std.text.lower(labels.str_or("com.centurylinklabs.watchtower.no-pull","false")?)
+    on != "true" || monitor != "false" || pull != "false" || labels.str_or("hemodock.update","true")? != "true"
+}
+
+pub struct Snapshot {
+    pub id: str
+    pub image: str
+    pub hash: str
+    pub health: str
+    pub binds: Vec<str>
+    pub volumes: Vec<str>
+    pub skip: bool
+}
+
+priv fn mount_path(src: str, dst: str) -> str needs { Journal } fails { Fault } {
+    if Journal.path(std.bytes.of_str(src)) != 0 || !dst.starts_with("/") { fail Fault { reason: "missing-bind" } }
+    "${std.json.encode(src)}${std.json.encode(dst)}"
+}
+
+priv fn inspect_row(t: Target, text: str, id: str) -> Snapshot needs { Journal } fails { Fault, std.json.Bad } {
+    let row = std.json.Cursor.new(std.bytes.of_str(text))
+    let cfg = row.field("Config")?
+    let labels = cfg.field("Labels")?
+    let hash = labels.field("com.docker.compose.config-hash")?.as_str()?
+    let image = row.field("Image")?.as_str()?
+    if row.field("Id")?.as_str()? != id || !digest(image) || !hex_id(hash) || cfg.field("Image")?.as_str()? != t.image ||
+        labels.field("com.docker.compose.project")?.as_str()? != t.project || labels.field("com.docker.compose.service")?.as_str()? != t.service ||
+        labels.field("com.docker.compose.project.working_dir")?.as_str()? != t.directory ||
+        labels.field("com.docker.compose.project.config_files")?.as_str()?.split(",") != t.files ||
+        labels.str_or("com.docker.compose.project.environment_file","")? != "" ||
+        std.text.lower(labels.field("com.docker.compose.oneoff")?.as_str()?) != "false" { fail Fault { reason: "identity-mismatch" } }
+    let state = row.field("State")?
+    let health = "none"
+    if state.opt_field("Health")? is .Some(h) { health = h.field("Status")?.as_str()? }
+    if state.field("Status")?.as_str()? != "running" || row.field("RestartCount")?.as_u64()? > 0 { health = "unstable" }
+    let binds: Vec<str> = []
+    let volumes: Vec<str> = []
+    let mounts = row.field("Mounts")?
+    while mounts.next_elem()? is .Some(m) {
+        let kind = m.field("Type")?.as_str()?
+        if kind == "bind" { binds.push(mount_path(m.field("Source")?.as_str()?,m.field("Destination")?.as_str()?)?) }
+        else if kind == "volume" {
+            let name = m.field("Name")?.as_str()?
+            let dest = m.field("Destination")?.as_str()?
+            if !safe(name,false) || !dest.starts_with("/") { fail Fault { reason: "invalid-volume" } }
+            volumes.push("$name:$dest")
+        }
+        else if kind != "tmpfs" { fail Fault { reason: "unsupported-mount" } }
+    }
+    binds.sort_by { a,b => a.cmp(b) }
+    volumes.sort_by { a,b => a.cmp(b) }
+    Snapshot { volumes, id: id.clone(), image, hash, health, binds, skip: excluded(labels)? }
+}
+
+priv fn snapshot(bin: str, t: Target) -> Snapshot needs { std.sys.Process, std.sys.Env, Journal } fails { Fault } {
+    let id = docker(bin,["ps","-aq","--no-trunc","--filter","label=com.docker.compose.project=${t.project}","--filter","label=com.docker.compose.service=${t.service}"],"discover")?
+    if !hex_id(id) { fail Fault { reason: "absent-or-multiple" } }
+    let text = docker(bin,["container","inspect","--format","{{json .}}",id.clone()],"inspect")?
+    try { inspect_row(t,text,id)? } catch { std.json.Bad { .. } => fail Fault { reason: "invalid-inspect" }, _ => ? }
+}
+
+priv fn validate_config(t: Target, s: Snapshot, text: str) -> bool needs { Journal } fails { Fault, std.json.Bad } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    let svc = doc.field("services")?.field(t.service)?
+    if svc.opt_field("build")?.is_some() || svc.str_or("pull_policy","")? == "never" { return false }
+    if svc.opt_field("labels")? is .Some(labels) { if excluded(labels)? { return false } }
+    if svc.field("image")?.as_str()? != t.image || svc.u64_or("scale",1)? != 1 || svc.opt_field("volumes_from")?.is_some() { fail Fault { reason: "config-drift" } }
+    if svc.opt_field("deploy")? is .Some(d) { if d.u64_or("replicas",1)? != 1 { fail Fault { reason: "replicas" } } }
+    let binds: Vec<str> = []
+    if svc.opt_field("volumes")? is .Some(items) {
+        let volumes = items
+        while volumes.next_elem()? is .Some(v) {
+            let kind = v.field("type")?.as_str()?
+            if kind == "bind" { binds.push(mount_path(v.field("source")?.as_str()?,v.field("target")?.as_str()?)?) }
+            else if kind == "volume" {
+                let key = v.field("source")?.as_str()?
+                let name = doc.field("volumes")?.field(key)?.field("name")?.as_str()?
+                let dest = v.field("target")?.as_str()?
+                if !s.volumes.contains("$name:$dest") { fail Fault { reason: "volume-drift" } }
+            }
+            else if kind != "tmpfs" { fail Fault { reason: "unsupported-mount" } }
+        }
+    }
+    binds.sort_by { a,b => a.cmp(b) }
+    if binds != s.binds { fail Fault { reason: "mount-drift" } }
+    true
+}
+
+priv fn preflight(bin: str, t: Target, s: Snapshot) -> bool needs { std.sys.Process, std.sys.Env, Journal } fails { Fault } {
+    for m in t.required_mounts {
+        if Journal.mount(std.bytes.of_str(m.target),std.bytes.of_str(m.uuid)) != 0 { fail Fault { reason: "required-mount-mismatch" } }
+    }
+    let text = compose(bin,t,["config","--format","json"],"config")?
+    let ok = try { validate_config(t,s,text)? } catch { std.json.Bad { .. } => fail Fault { reason: "invalid-config" }, _ => ? }
+    if !ok { return false }
+    let hash = compose(bin,t,["config","--hash",t.service.clone()],"hash")?
+    if hash != "${t.service} ${s.hash}" { fail Fault { reason: "config-drift" } }
+    true
+}
+
+priv fn image_id(bin: str, name: str) -> str needs { std.sys.Process, std.sys.Env } fails { Fault } {
+    let id = docker(bin,["image","inspect","--format","{{.Id}}",name.clone()],"image-id")?
+    if !digest(id) { fail Fault { reason: "bad-image-id" } }
+    id
+}
+
+priv fn pulled(text: str) -> str fails { Fault } {
+    let found = ""
+    for line in text.split("\n") {
+        if line.starts_with("Digest: ") {
+            if !found.is_empty() { fail Fault { reason: "ambiguous-digest" } }
+            found = line[8..].clone()
+        }
+    }
+    if !digest(found) { fail Fault { reason: "bad-digest" } }
+    found
+}
+
+priv fn healthy(h: str) -> bool { h == "none" || h == "healthy" }
+
+priv fn replace_service(bin: str, t: Target, before: Snapshot, expected: str) needs { Journal, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Fault } {
+    if !preflight(bin,t,before)? || image_id(bin,t.image)? != expected { fail Fault { reason: "pre-up-drift" } }
+    let _ = compose(bin,t,["up","-d","--no-deps","--no-build","--pull","never","--force-recreate",t.service.clone()],"recreate")?
+    let until = std.sys.Clock.now() + 240000000000
+    let first = ""
+    let stable: u64 = 0
+    while std.sys.Clock.now() < until {
+        let s = snapshot(bin,t)?
+        if s.skip || s.id == before.id || s.image != expected || s.hash != before.hash || s.binds != before.binds || s.volumes != before.volumes || (!first.is_empty() && first != s.id) { fail Fault { reason: "replacement-mismatch" } }
+        first = s.id.clone()
+        if !healthy(s.health) && s.health != "starting" { fail Fault { reason: "unhealthy" } }
+        if s.health == "none" && before.health != "none" { fail Fault { reason: "healthcheck-removed" } }
+        if healthy(s.health) { stable += 1 } else { stable = 0 }
+        if stable >= 3 { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2000000000 })
+    }
+    fail Fault { reason: "health-timeout" }
+}
+
+priv fn rollback(bin: str, t: Target, before: Snapshot) needs { Journal, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Fault } {
+    let _ = docker(bin,["image","tag",before.image.clone(),t.image.clone()],"restore-tag")?
+    if image_id(bin,t.image)? != before.image { fail Fault { reason: "restore-tag-mismatch" } }
+    let current = try snapshot(bin,t)
+    if current is .Ok(s) {
+        if s.id == before.id && s.image == before.image && healthy(s.health) { return }
+    }
+    replace_service(bin,t,before,before.image)?
+}
+
+priv fn cleanup(bin: str, old: str) -> str needs { std.sys.Process, std.sys.Env } fails { Fault } {
+    let refs = docker(bin,["ps","-aq","--filter","ancestor=$old"],"references")?
+    if !refs.is_empty() { return "retained-shared" }
+    let tags = docker(bin,["image","inspect","--format","{{json .RepoTags}}",old.clone()],"tags")?
+    if tags != "[]" && tags != "null" { return "retained-tagged" }
+    let _ = docker(bin,["image","rm","--no-prune",old.clone()],"cleanup")?
+    "removed-old"
+}
+
+priv fn update(bin: str, t: Target, apply: bool, mut r: Receipt) -> str needs { Journal, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    if !allowed(t) { return "excluded" }
+    let s = snapshot(bin,t)?
+    r.old = s.image.clone()
+    if s.skip || !preflight(bin,t,s)? { return "excluded" }
+    if !healthy(s.health) || image_id(bin,s.image)? != s.image { fail Fault { reason: "not-ready" } }
+    let key = std.text.lower("${t.project}/${t.service}/${t.image}")
+    if t.require_health && s.health != "healthy" { fail Fault { reason: "health-required" } }
+    if t.approve == "hold" { return "held" }
+    if !t.approve.is_empty() && !digest(t.approve) { fail Fault { reason: "invalid-approval" } }
+    if t.approve.is_empty() && (key.contains("postgres") || key.contains("vehicle") || key.contains("tesla") || key.contains("hemovane") || key.contains("fin365")) { return "approval-required" }
+    if !apply { return "eligible" }
+    let io = Fault { reason: "journal-failed" }
+    if !log_event(r,"pulling",0) { fail io }
+    let ref = if t.approve.is_empty() { t.image.clone() } else { "${repository(t.image)}@${t.approve}" }
+    r.digest = pulled(docker(bin,["pull",ref],"pull")?)?
+    if !t.approve.is_empty() && r.digest != t.approve { fail Fault { reason: "unapproved-digest" } }
+    r.candidate = image_id(bin,"${repository(t.image)}@${r.digest}")?
+    if !t.approve.is_empty() && r.candidate != s.image {
+        let _ = docker(bin,["image","tag",r.candidate.clone(),t.image.clone()],"approve-tag")?
+    }
+    if image_id(bin,t.image)? != r.candidate { fail Fault { reason: "tag-moved" } }
+    if r.candidate == s.image { return "unchanged" }
+    let fresh = snapshot(bin,t)?
+    if fresh.id != s.id || fresh.image != s.image || fresh.skip || fresh.hash != s.hash || fresh.binds != s.binds || fresh.volumes != s.volumes || fresh.health != s.health || !preflight(bin,t,s)? { fail Fault { reason: "changed-during-pull" } }
+    if !log_event(r,"replacing",1) { fail io }
+    try { replace_service(bin,t,s,r.candidate)? } catch {
+        Fault { reason } => {
+            let noted = log_event(r,reason,0)
+            let recovered = try rollback(bin,t,s)
+            if !recovered.is_ok() { fail Fault { reason: "rollback-failed" } }
+            if !noted || !log_event(r,"restored",2) { fail io }
+            fail Fault { reason: "rolled-back" }
+        }
+    }
+    if !log_event(r,"healthy",2) { fail io }
+    if !t.cleanup { return "retained" }
+    cleanup(bin,s.image)?
+}
+
+priv fn session(bin: str, file: str, apply: bool) -> u8 needs { Journal, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    let io = Fault { reason: "journal-failed" }
+    if !log_event(Receipt {},if apply { "apply" } else { "dry-run" },3) { fail Fault { reason: "pending-or-journal-failed" } }
+    let text = std.sys.Fs.read_text(file) ?? fail Fault { reason: "allowlist-unreadable" }
+    let targets = std.json.decode<Vec<Target>>(text) ?? fail Fault { reason: "invalid-allowlist" }
+    if targets.is_empty() { fail Fault { reason: "empty-allowlist" } }
+    let seen: Vec<str> = []
+    for t in targets {
+        let key = "${t.project}/${t.service}"
+        if seen.contains(key) { fail Fault { reason: "duplicate-target" } }
+        seen.push(key)
+    }
+    // Check the entire batch before any image-cache or service mutation.
+    // Each update repeats its checks in case the host changed meanwhile.
+    if apply && targets.len() > 1 {
+        for t in targets {
+            let row = Receipt { target: "${t.project}/${t.service}" }
+            try { let _ = update(bin,t,false,mut row)? } catch {
+                Fault { reason } => {
+                    if !log_event(row,reason,0) { fail io }
+                    fail Fault { reason: "failed" }
+                }
+            }
+        }
+    }
+    for t in targets {
+        let r = Receipt { target: "${t.project}/${t.service}" }
+        let result = try { update(bin,t,apply,mut r)? } catch {
+            Fault { reason } => {
+                if !log_event(r,reason,0) { fail io }
+                fail Fault { reason: "failed" }
+            }
+        }
+        if !log_event(r,result,0) { fail io }
+    }
+    if !log_event(Receipt {},"completed",0) { fail io }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    if args.len() != 4 || (args[0] != "--apply" && args[0] != "--dry-run") || !args[3].starts_with("/") {
+        std.sys.Stdio.eprintln("usage: hemodock-update --dry-run|--apply ALLOW.json STATE /absolute/path/to/docker")
+        return 2
+    }
+    provide { Journal } {
+        if Journal.lock(std.bytes.of_str(args[2])) != 0 { std.sys.Stdio.eprintln("state directory unsafe, missing or locked"); return 2 }
+        try { session(args[3],args[1],args[0] == "--apply")? } catch {
+            Fault { reason } => {
+                let _ = log_event(Receipt {},reason,0)
+                std.sys.Stdio.eprintln(reason)
+                1
+            }
+        }
+    }
+}
+
+test "immutable identities and explicit image tags" {
+    assert !digest("sha256:abcd")
+    assert repository("registry.test:5000/a/b:stable") == "registry.test:5000/a/b"
+    assert repository("registry.test:5000/a/b").is_empty()
+    assert !safe("--all",false)
+    assert !safe("app@sha256:bad",true)
+    assert !healthy("starting")
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh allowlisted Compose services
+ConditionPathExists=%h/.config/hemodock-update/allow.json
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+Environment=TZ=America/New_York
+StateDirectory=hemodock-update
+StateDirectoryMode=0700
+ExecStart=%h/.local/bin/hemodock-update --apply %h/.config/hemodock-update/allow.json %S/hemodock-update /usr/bin/docker
+TimeoutStartSec=infinity

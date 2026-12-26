@@ -1,0 +1,119 @@
+[
+  {
+    "project": "fixture",
+    "service": "dashboard",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/dashboard:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "plex",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/plex:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "sonarr",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/sonarr:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "radarr",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/radarr:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "prowlarr",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/prowlarr:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "jellyfin",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/jellyfin:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "nzbget",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/nzbget:stable",
+    "approve": "",
+    "require_health": false,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "postgres",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/postgres:stable",
+    "approve": "hold",
+    "require_health": true,
+    "cleanup": true
+  },
+  {
+    "project": "fixture",
+    "service": "vehicle",
+    "directory": "/opt/example",
+    "files": [
+      "/opt/example/compose.yaml",
+      "/opt/example/health.yaml"
+    ],
+    "image": "example.invalid/vehicle:stable",
+    "approve": "hold",
+    "require_health": true,
+    "cleanup": true
+  }
+]
