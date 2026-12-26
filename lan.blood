@@ -1,0 +1,17 @@
+/// Linux verifies the listener and the accepted TCP socket independently of HTTP.
+namespace hemodock
+
+pub extern service Lan {
+    fn local(fd: i32) -> i32 = "hemodock_local";
+    fn check(fd: i32, addr: [u8], network: [u8], listener: i32) -> i32 = "hemodock_lan";
+}
+
+priv fn lan_ok(s: Settings, fd: i32, listener: i32) -> bool needs { Lan } {
+    Lan.check(fd, std.bytes.of_str(s.bind), std.bytes.of_str(s.lan), listener) == 1
+}
+
+priv fn lan_host(s: Settings) -> str {
+    if s.lan.is_empty() { return "" }
+    if s.port == 80 { return s.bind.clone() }
+    "${s.bind}:${s.port}"
+}

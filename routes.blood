@@ -6,6 +6,7 @@ pub struct Overview {
     pub host: str
     pub docker: str
     pub version: str
+    pub passwordless_lan: bool
     pub actions_allowed: bool
     pub cores: u64
     pub memory: u64
@@ -32,7 +33,7 @@ priv fn overview(mut s: Server) -> str needs { std.sys.Unix, std.sys.Net, std.sy
     let app_health = app_feed(mut s.feed)
     observe_apps(mut s.telemetry,app_health)
     observe_rows(mut s.telemetry,rows,s.samples,wall_seconds(),std.sys.Clock.now())
-    std.json.encode(Overview { app_health, observations: s.telemetry.events.clone(), host: s.host.clone(), docker, version: VERSION, actions_allowed: s.settings.actions, now: wall_seconds(),
+    std.json.encode(Overview { app_health, observations: s.telemetry.events.clone(), host: s.host.clone(), docker, version: VERSION, passwordless_lan: !s.settings.lan.is_empty(), actions_allowed: s.settings.actions, now: wall_seconds(),
         cores: s.cores, memory: s.memory, step: SAMPLE_SECONDS, usage: usage_rows(rows, s.samples),
         containers: summaries(rows), stacks: groups, job: s.job.clone() })
 }
@@ -47,6 +48,8 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
 priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem, std.json.Bad } {
     let url = req.path.split("?")
     let path = url[0].clone()
+    let lan = !s.settings.lan.is_empty()
+    if lan && (path == "/login" || path == "/logout") { return refuse(404,"not found") }
     let now = wall_seconds()
     if !req.post {
         if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
@@ -59,7 +62,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
         remember(mut s.sessions, id, now)
         return set_cookie(id, s.settings.secure)
     }
-    if !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
+    if !lan && !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
     if path == "/logout" && req.post {
         for i in 0..s.sessions.len() {
             if same(s.sessions[i].id, req.cookie) { let _ = s.sessions.try_remove(i); break }

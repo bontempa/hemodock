@@ -1,12 +1,19 @@
-/// A single poll loop owns the listener, the clients, shutdown signals and any job pipe.
+/// A single poll loop owns the listeners, the clients, shutdown signals and any job pipe.
 namespace hemodock
 
 priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     std.sys.Signals.close(move w) ?? return
 }
 
-priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, Usage, Problem } {
-    let token = read_token(s.token_file)?
+priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move listeners { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan } fails { std.sys.IoError, Usage, Problem } {
+    if !s.lan.is_empty() && !lan_ok(s, -1, 2) {
+        fail Usage { message: "--passwordless-lan needs an active private IPv4 interface matching --bind and prefix (16..30)" }
+    }
+    let token = if s.lan.is_empty() { read_token(s.token_file)? } else { "" }
     if !s.icons.is_empty() {
         let _ = std.sys.Fs.list(s.icons) ?? fail Problem { message: "--icons needs a readable directory" }
     }
@@ -17,26 +24,40 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer close_signals(move watcher)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "cannot listen on ${addr.text()}: ${kind.message()}" }
+    // Listener 0 serves the application. Listener 1, when present, is health-only.
+    // Neither is polled until both are bound and registered successfully.
+    let listeners: Vec<std.os.Fd> = Vec.with_capacity(2)
+    defer close_listeners(move listeners)
+    let addresses: Vec<std.sys.SocketAddr> = [addr]
+    if !s.lan.is_empty() {
+        addresses.push(std.sys.SocketAddr.parse_ip("127.0.0.1", s.port.to_u16()) ?? fail Problem { message: "invalid health address" })
     }
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer close_poll(mut poll)
-    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let resume: Vec<u64> = []
+    for i in 0..addresses.len() {
+        let fd = std.sys.Net.listen(addresses[i], std.sys.ListenOptions {}) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "cannot listen on ${addresses[i].text()}: ${kind.message()}" }
+        }
+        listeners.push(move fd)
+        if i == 0 && !s.lan.is_empty() && !lan_ok(s, listeners[i].borrow().raw_fd(), 1) {
+            fail Problem { message: "cannot restrict listener to the specified private LAN interface and prefix" }
+        }
+        std.sys.Net.set_nonblocking(listeners[i], true)?
+        std.sys.Poll.register(mut poll, listeners[i].borrow().raw_fd(), std.sys.Token { raw: 4+i }, std.sys.Interest.of(.Readable))?
+        resume.push(0)
+    }
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
         std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
 
-    std.sys.Stdio.eprintln("hemodock: listening on ${addr.text()}")
+    std.sys.Stdio.eprintln("hemodock: listening on ${addresses[0].text()}")
     let slot: Option<std.sys.IoChild> = .None
     defer detach(move slot)
     let events: Vec<std.sys.PollEvent> = []
     let clients: Vec<WebClient> = Vec.with_capacity(CLIENT_LIMIT)
     defer close_clients(mut poll, move clients)
-    let next_token: u64 = 3
-    let resume: u64 = 0
+    let next_token: u64 = 5
     let due = std.sys.Clock.now()
     while true {
         let now = std.sys.Clock.now()
@@ -48,11 +69,13 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         let wake = due
         // If procfs is unavailable, look at the private capture stream on a short beat.
         if slot.is_some() && state.pipe < 0 { wake = std.num.min(wake, now + 50000000) }
-        if resume != 0 && now >= resume {
-            std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-            resume = 0
+        for i in 0..listeners.len() {
+            if resume[i] != 0 && now >= resume[i] {
+                std.sys.Poll.register(mut poll, listeners[i].borrow().raw_fd(), std.sys.Token { raw: 4+i }, std.sys.Interest.of(.Readable))?
+                resume[i] = 0
+            }
+            if resume[i] != 0 { wake = std.num.min(wake, resume[i]) }
         }
-        if resume != 0 { wake = std.num.min(wake, resume) }
         let i: u64 = 0
         while i < clients.len() {
             if now >= clients[i].io.until && !(expire(mut poll, mut clients[i]) ?? false) { drop_client(mut poll, mut clients, i); continue }
@@ -66,13 +89,14 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         }
         update(mut state, mut poll, mut slot)
         for e in events {
-            if e.token.raw == 1 {
+            if e.token.raw >= 4 && e.token.raw < 4+listeners.len() {
+                let index = e.token.raw-4
                 next_token += 1
-                if (try accept_client(mut poll, listener, mut clients, next_token)) is .Err(err) {
+                if (try accept_client(mut poll, listeners[index], mut clients, next_token, s, index == 1)) is .Err(err) {
                     // With no descriptors left the listener stays readable; pause instead of spinning.
                     if err.kind != .WouldBlock {
-                        unregister(mut poll, listener.borrow().raw_fd())
-                        resume = std.sys.Clock.now() + ACCEPT_BACKOFF
+                        unregister(mut poll, listeners[index].borrow().raw_fd())
+                        resume[index] = std.sys.Clock.now() + ACCEPT_BACKOFF
                     }
                 }
             } else if e.token.raw != 3 { client_event(mut state, mut poll, mut slot, mut clients, e) }

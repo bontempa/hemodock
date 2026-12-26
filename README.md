@@ -63,7 +63,36 @@ Then open http://127.0.0.1:9121 and sign in with the token in that file.
 | `--allow-host NAME` | accept this name in the address bar; may be repeated |
 | `--secure-cookie` | use when the page is reached over HTTPS |
 
-IP addresses, `localhost` and the machine's own name are always accepted.
+In token mode, IP addresses, `localhost` and the machine's own name are always accepted.
+
+**Optional passwordless LAN mode (Linux, direct HTTP only).** Use only on an
+isolated network where you trust every device. Replace the token option, not
+just the bind address:
+
+```sh
+hemodock serve --bind "$LAN_IPV4" --passwordless-lan "$INTERFACE/$PREFIX" --port 9121
+```
+
+Use the exact RFC 1918 address and numeric prefix length (16–30) assigned to
+an active broadcast interface. The server checks the address and mask, pins
+the socket to that device with `SO_BINDTODEVICE`, and checks each accepted
+socket's device, local address and actual IPv4 peer before reading HTTP. Only
+other hosts on that subnet qualify for the application. Changes to the
+address or mask require reconfiguration. No wildcard, proxy,
+`--allow-host`, `--secure-cookie`, login, logout or token fallback. Do not
+forward this port or put it behind NAT or a proxy: a relay on the subnet can
+make outside traffic look local. Use the numeric IP and port in the browser.
+
+Every eligible device can read logs and inventory without signing in. Adding
+`--allow-actions` also grants every such device Docker controls, including
+Compose deploy, with root-equivalent risk. The access mode alone never enables
+actions. POSTs require the exact `Origin: http://IP:PORT` (omit port 80),
+JSON and `X-Hemodock: 1`. These checks protect browsers, not against a
+malicious LAN device. For local monitors this mode also requires a separate
+listener on `127.0.0.1` at the same port. Only requests from `127.0.0.1`
+with the matching numeric Host can get `ok` from `GET /` and `GET /health`.
+No dashboard, API, POST or other route is available there. If either bind
+fails, the server exits. Local health does not test LAN reachability.
 
 The page works on a phone as well as on a desktop. Open a container to see its graphs, follow and search its logs, copy or download them, and read its settings. Published TCP ports become links to the app, except well-known database, mail and discovery ports. Press `/` to search and Esc to close.
 
@@ -134,7 +163,7 @@ One web action runs at a time. Stopping the server does not interrupt it: the ac
 
 ## API
 
-Send `Authorization: Bearer TOKEN`. Requests that change something also need `Content-Type: application/json` and `X-Hemodock: 1`.
+In token mode send `Authorization: Bearer TOKEN`. Requests that change something also need `Content-Type: application/json` and `X-Hemodock: 1`.
 
 | Path | Answer |
 |---|---|
@@ -157,6 +186,7 @@ Send `Authorization: Bearer TOKEN`. Requests that change something also need `Co
 ```sh
 blood test
 node tests/telemetry.cjs              # offline UI fixtures, no Docker or HTTP
+python3 tests/lan.py ./hemodock       # Linux + cc, loopback LAN fixtures and fake Engine
 python3 tests/hostile.py ./hemodock   # fake Docker socket, malformed and hostile requests
 python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it creates and removes
 ```

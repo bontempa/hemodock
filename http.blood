@@ -48,7 +48,7 @@ priv fn host_allowed(host: str, own: str, allowed: Vec<str>) -> bool {
     name == "localhost" || name == std.text.lower(own) || allowed.contains(name) || (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok()
 }
 
-priv fn parse_request(head: str, own: str, allowed: Vec<str>) -> Request fails { Problem } {
+priv fn parse_request(head: str, own: str, allowed: Vec<str>, lan_host: str) -> Request fails { Problem } {
     let bad = Problem { code: 400, message: "invalid request" }
     let denied = Problem { code: 403, message: "request forbidden" }
     if head.len()+4 > 8192 { fail Problem { code: 431, message: "headers too large" } }
@@ -93,7 +93,13 @@ priv fn parse_request(head: str, own: str, allowed: Vec<str>) -> Request fails {
         }
         seen.push(key)
     }
-    if !host_allowed(host, own, allowed) { fail denied }
+    if lan_host.is_empty() {
+        if !host_allowed(host, own, allowed) { fail denied }
+    } else {
+        if host != lan_host || ((req.post || seen.contains("origin")) && origin != "http://$lan_host") { fail denied }
+        if seen.contains("forwarded") || seen.contains("x-real-ip") { fail denied }
+        for key in seen { if key.starts_with("x-forwarded-") { fail denied } }
+    }
     if req.post {
         if !json { fail Problem { code: 415, message: "expected application/json" } }
         if !marker || (seen.contains("origin") && origin != "http://$host" && origin != "https://$host") { fail denied }

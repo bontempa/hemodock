@@ -2,7 +2,7 @@ namespace hemodock
 
 
 priv fn check_head(head: str) -> u64 {
-    let _ = parse_request(head,"machine",["panel.example"]) catch { Problem { code, .. } => return code }
+    let _ = parse_request(head,"machine",["panel.example"],"") catch { Problem { code, .. } => return code }
     200
 }
 test "Host requires one exact authority" {

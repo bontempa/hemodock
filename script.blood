@@ -1180,7 +1180,7 @@ const SCRIPT: str = r##"<script>
       Object.assign(data, o);
       const groups = new Map(o.stacks.map((s) => [s.name, (s.children = [])]));
       for (const c of o.containers) groups.get(c.stack)?.push(c);
-      $('logout').hidden = false;
+      $('logout').hidden = !!o.passwordless_lan;
       $('readonly').hidden = o.actions_allowed;
       lastSeen = Date.now() / 1000;
       usage = new Map((o.usage || []).map((u) => [u.name, u]));

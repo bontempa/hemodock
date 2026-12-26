@@ -17,6 +17,7 @@ pub struct Exchange {
 
 pub linear struct WebClient {
     pub fd: std.os.Fd
+    pub health_only: bool
     pub token: u64
     pub io: Exchange
 }
@@ -29,7 +30,7 @@ priv fn header_end(data: [u8]) -> Option<u64> {
 }
 
 /// The reply to a complete request, or none while more bytes are due.
-priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8]) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8], health_only: bool) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
     let start = header_end(bytes) ?? 0
     if start == 0 {
         if bytes.len() >= HEAD_LIMIT { return .Some(refuse(431, "headers too large")) }
@@ -39,7 +40,17 @@ priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys
     let head = std.text.from_utf8_lossy(bytes[0..start-4])
     if head.starts_with("HEAD ") { return .Some(Reply { status: "405 Method Not Allowed", body: "" }) }
     let reply = try {
-        let req = parse_request(head, s.host, s.settings.hosts)?
+        let authority = if health_only {
+            if s.settings.port == 80 { "127.0.0.1" } else { "127.0.0.1:${s.settings.port}" }
+        } else { lan_host(s.settings) }
+        let req = parse_request(head, s.host, s.settings.hosts, authority)?
+        // Never dispatch a loopback probe to the application, even with credentials.
+        if health_only {
+            if req.post || req.length != 0 || bytes.len() != start || (req.path != "/" && req.path != "/health") {
+                return .Some(refuse(403, "health checks only"))
+            }
+            return .Some(Reply { kind: "text/plain; charset=utf-8", body: "ok" })
+        }
         let total = start + req.length
         if bytes.len() < total { return .None }
         if bytes.len() > total { fail Problem { code: 400, message: "unexpected data after request" } }
@@ -65,7 +76,7 @@ priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sy
     }
     let ended = std.sys.Net.recv_upto(c.fd, mut c.io.bytes, HEAD_LIMIT + BODY_LIMIT - c.io.bytes.len())? == 0
     if ended { return expire(mut poll, mut c)? }
-    let reply = answer(mut s, mut poll, mut slot, c.io.bytes.view_of())
+    let reply = answer(mut s, mut poll, mut slot, c.io.bytes.view_of(), c.health_only)
     if reply is .Some(r) { start_reply(mut poll, mut c, r, std.sys.Clock.now())? }
     true
 }
@@ -92,20 +103,27 @@ priv fn drop_client(mut poll: std.sys.Poller, mut clients: Vec<WebClient>, i: u6
     if clients.try_remove(i) is .Some(c) { close_client(mut poll, move c) }
 }
 
-priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, settings: Settings, health_only: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Lan } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    let allowed = if health_only {
+        !settings.lan.is_empty() && Lan.local(fd.borrow().raw_fd()) == 1
+    } else { settings.lan.is_empty() || lan_ok(settings, fd.borrow().raw_fd(), 0) }
+    if !allowed {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
     // When full, make room by closing the oldest connection that has sent nothing.
     if clients.len() == CLIENT_LIMIT {
         for i in 0..clients.len() {
             if !clients[i].io.sending && clients[i].io.bytes.len() == 0 { drop_client(mut poll, mut clients, i); break }
         }
     }
-    let fd = std.sys.Net.accept_nonblocking(listener)?
     if clients.len() == CLIENT_LIMIT { std.sys.Net.close_quiet(move fd); return }
     if (try std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))) is .Err(err) {
         std.sys.Net.close_quiet(move fd)
         fail err.clone()
     }
-    clients.push(WebClient { fd: move fd, token, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
+    clients.push(WebClient { fd: move fd, token, health_only, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
 }
 
 priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {

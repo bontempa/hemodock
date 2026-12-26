@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.23"
     entry: "hemodock.main"
     ffi: Ffi {
-        symbols: ["hemodock_append"]
-        linux: Link { c_sources: ["native/append.c"] }
+        symbols: ["hemodock_append", "hemodock_lan", "hemodock_local"]
+        linux: Link { c_sources: ["native/append.c", "native/lan.c"] }
     }
 }

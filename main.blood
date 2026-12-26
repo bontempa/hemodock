@@ -12,6 +12,7 @@ const HELP: str = """
       new-token PATH
       serve --token-file PATH [--bind IP] [--port PORT] [--allow-host HOST]...
             [--allow-actions] [--secure-cookie] [--icons DIR]
+      serve --passwordless-lan IFACE/PREFIX --bind IPv4 [--port PORT] [--allow-actions] [--icons DIR]
       --version | --help
 
     Defaults: /var/run/docker.sock, 127.0.0.1:9121, 200 log lines.
@@ -26,6 +27,7 @@ pub struct Settings {
     pub actions: bool = false
     pub secure: bool = false
     pub icons: str = ""
+    pub lan: str = ""
     pub token_file: str = ""
     pub cmd: str = ""
     pub name: str = ""
@@ -73,7 +75,8 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
             continue
         }
         server = true
-        if a == "--bind" { s.bind = value }
+        if a == "--passwordless-lan" && s.lan.is_empty() { s.lan = value }
+        else if a == "--bind" { s.bind = value }
         else if a == "--icons" { s.icons = value }
         else if a == "--token-file" { s.token_file = value }
         else if a == "--port" {
@@ -85,7 +88,13 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     if words.is_empty() { fail bad }
     s.cmd = words[0].clone()
     if (s.json && !is_list(s.cmd)) || (tail && s.cmd != "logs") || (server && s.cmd != "serve") { fail bad }
-    if s.cmd == "serve" && s.token_file.is_empty() { fail Usage { message: "serve requires --token-file" } }
+    if s.cmd == "serve" {
+        if s.lan.is_empty() {
+            if s.token_file.is_empty() { fail Usage { message: "serve requires --token-file or --passwordless-lan" } }
+        } else if !s.token_file.is_empty() || s.secure || !s.hosts.is_empty() || s.bind == "127.0.0.1" || s.bind == "0.0.0.0" {
+            fail Usage { message: "--passwordless-lan requires a private --bind and no token, cookie or host options" }
+        }
+    }
     if s.cmd == "serve" || is_list(s.cmd) {
         if words.len() != 1 { fail bad }
         return s
@@ -100,7 +109,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     s
 }
 
-priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Journal } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
+priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Journal, Lan } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
     if s.cmd == "--help" { emit(HELP) }
     else if s.cmd == "--version" { emit("hemodock $VERSION\n") }
     else if s.cmd == "new-token" { new_token(s.name)? }
@@ -126,7 +135,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clo
             let dir = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
             s.state = "$dir/hemodock"
         }
-        provide { Journal } { execute(s)? }
+        provide { Journal, Lan } { execute(s)? }
         0
     } catch {
         Usage { message } => error(message, 2)
