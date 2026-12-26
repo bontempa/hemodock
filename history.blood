@@ -19,24 +19,105 @@ priv fn elapsed(start: u64) -> u64 needs { std.sys.Clock } {
     if now > start { now-start } else { 0 }
 }
 
-priv fn history(text: str) -> Vec<Event> {
+priv fn event_line(line: str) -> Option<Event> {
+    let e = std.json.decode<Event>(line) ?? return .None
+    if (e.kind == "container" || e.kind == "stack") && is_action(e.action, e.kind == "stack") && valid_name(e.target, e.kind == "stack") && (e.source == "web" || e.source == "terminal") { return .Some(e) }
+    .None
+}
+
+priv fn searchable(e: Event) -> str {
+    let result = if e.ok { "ok done" } else { "failed" }
+    std.text.lower("${e.target} ${e.action} ${e.kind} ${e.source} $result ${e.at} ${e.seconds}")
+}
+
+priv fn scan_history(text: str, query: str) -> Vec<Event> {
     let out: Vec<Event> = []
     let lines = text.split("\n")
     let i = lines.len()
     while i > 0 && out.len() < 200 {
         i -= 1
-        let e = std.json.decode<Event>(lines[i]) ?? continue
-        if (e.kind == "container" || e.kind == "stack") && is_action(e.action, e.kind == "stack") && valid_name(e.target, e.kind == "stack") && (e.source == "web" || e.source == "terminal") { out.push(e) }
+        let e = event_line(lines[i]) ?? continue
+        if query.is_empty() || searchable(e).contains(query) { out.push(e) }
     }
     out
 }
 
-priv fn read_history(dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+// A digest of the exact imported prefix detects truncation, edits and rotation.
+// A final unterminated record is visible, but never used as an append boundary.
+priv fn fingerprint(text: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    let out = ""
+    std.enc.push_base64(mut out, hash, 32, .Standard)
+    out
+}
+
+priv fn project(mut db: bsqlite.Database, text: str, query: str) -> Option<Vec<Event>> needs { std.sys.Fs } {
+    let _ = db.exec("BEGIN") ?? return .None
+    // Never repurpose an unrelated history.db or downgrade a future schema.
+    let schema = db.query("SELECT name FROM sqlite_schema ORDER BY name LIMIT 3") ?? return .None
+    if schema.is_empty() {
+        let _ = db.exec("CREATE TABLE actions(seq INTEGER PRIMARY KEY, event TEXT NOT NULL, terms TEXT NOT NULL); CREATE TABLE hemodock_checkpoint_v1(n INTEGER, digest TEXT, total INTEGER)") ?? return .None
+    } else {
+        if schema.len() != 2 { return .None }
+        let first = (schema.cell(0,0) ?? return .None).as_str() ?? return .None
+        let last = (schema.cell(1,0) ?? return .None).as_str() ?? return .None
+        if first != "actions" || last != "hemodock_checkpoint_v1" { return .None }
+    }
+    let meta = db.query("SELECT n,digest,total,(SELECT count(*) FROM actions) FROM hemodock_checkpoint_v1 LIMIT 1") ?? return .None
+    let start: u64 = 0
+    let total: u64 = 0
+    if !meta.is_empty() {
+        let n = (meta.cell(0,0) ?? return .None).as_i64() ?? return .None
+        let digest = (meta.cell(0,1) ?? return .None).as_str() ?? return .None
+        let count = (meta.cell(0,2) ?? return .None).as_i64() ?? return .None
+        let actual = (meta.cell(0,3) ?? return .None).as_i64() ?? return .None
+        if n > 0 && n.to_u64() <= text.len() && count == actual {
+            let end = n.to_u64()
+            if (end == text.len() || text.byte(end-1) == '\n') && fingerprint(text[0..end]) == digest {
+                start = end
+                total = count.to_u64()
+            }
+        }
+    }
+    if start == 0 { let _ = db.exec("DELETE FROM actions; DELETE FROM hemodock_checkpoint_v1") ?? return .None }
+    if start < text.len() {
+        for line in text[start..].lines() {
+            let e = event_line(line) ?? continue
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.json.encode(e)), bsqlite.OwnedVal.text(searchable(e))]
+            let _ = db.exec_params("INSERT INTO actions(event,terms) VALUES(?,?)",args.view_of()) ?? return .None
+            total += 1
+        }
+        if start > 0 { let _ = db.exec("DELETE FROM hemodock_checkpoint_v1") ?? return .None }
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(text.len().to_i64()), bsqlite.OwnedVal.text(fingerprint(text)), bsqlite.OwnedVal.Int(total.to_i64())]
+        let _ = db.exec_params("INSERT INTO hemodock_checkpoint_v1 VALUES(?,?,?)",args.view_of()) ?? return .None
+    }
+    let _ = db.exec("COMMIT") ?? return .None
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(query)]
+    let rows = db.query_params("SELECT event FROM actions WHERE instr(terms,?) > 0 ORDER BY seq DESC LIMIT 200",args.view_of()) ?? return .None
+    let out: Vec<Event> = []
+    for i in 0..rows.len() {
+        let line = (rows.cell(i,0) ?? return .None).as_str() ?? return .None
+        out.push(event_line(line) ?? return .None)
+    }
+    .Some(out)
+}
+
+priv fn indexed_history(dir: str, path: str, query: str) -> Option<Vec<Event>> needs { std.sys.Fs, Journal } {
+    if Journal.projection(std.bytes.of_str(dir)) != 0 { return .None }
+    // Acquire the nonblocking writer lease before taking the JSONL snapshot.
+    let db = bsqlite.Database.open_rw("$dir/history.db") ?? return .None
+    defer bsqlite.Database.close(move db)
+    let bytes = std.sys.Fs.read_regular_bounded(path,2097152) ?? return .None
+    project(mut db, std.text.from_utf8_lossy(bytes), query)
+}
+
+priv fn read_history(dir: str, query: str) -> str needs { std.sys.Fs, Journal } fails { Problem } {
     let path = "$dir/history.jsonl"
     let bad = Problem { message: "could not read history" }
     if !(std.sys.Fs.exists(path) ?? fail bad) { return "[]" }
+    if indexed_history(dir,path,query) is .Some(events) { return std.json.encode(events) }
     let bytes = std.sys.Fs.read(path) ?? fail bad
-    std.json.encode(history(std.text.from_utf8_lossy(bytes)))
+    std.json.encode(scan_history(std.text.from_utf8_lossy(bytes),query))
 }
 
 priv fn append_history(dir: str, e: Event) -> bool needs { std.sys.Fs, Journal } fails { std.sys.IoError } {
@@ -51,5 +132,6 @@ priv fn append_history(dir: str, e: Event) -> bool needs { std.sys.Fs, Journal }
 
 /// One O_APPEND write, even on short-write errors (see native/append.c).
 pub extern service Journal {
+    fn projection(dir: [u8]) -> i32 = "hemodock_projection";
     fn append(dir: [u8], line: [u8]) -> i32 = "hemodock_append";
 }

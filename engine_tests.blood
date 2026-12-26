@@ -32,7 +32,7 @@ test "newest 200 undamaged history events" {
         text.push("${std.json.encode(event)}\n")
     }
     text.push("{broken\n{}\n")
-    let list = history(text)
+    let list = scan_history(text, "")
     assert list.len() == 200 && list[0].at == 201 && list[199].at == 2
 }
 test "command scope and global options" {
@@ -41,5 +41,7 @@ test "command scope and global options" {
     assert !(try parse_args(["start","--json","db"])).is_ok()
     assert !(try parse_args(["logs","db","--tail","5001"])).is_ok()
     assert !(try parse_args(["serve"])).is_ok()
+    assert parse_args(["serve","--port","65535","--token-file","key"])?.port == 65535
+    assert !(try parse_args(["serve","--port","65536","--token-file","key"])).is_ok()
     assert !(try parse_args(["deploy","db"])).is_ok()
 }

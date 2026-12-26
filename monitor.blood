@@ -1,0 +1,32 @@
+/// A new registry per scrape bounds label lifetime to the current inventory.
+namespace hemodock
+
+priv fn monitoring(rows: Vec<Record>, samples: Map<str, History>) -> str fails { metrics.Error } {
+    let reg = metrics.Registry.new()
+    defer metrics.Registry.close(move reg)
+    let count = reg.gauge("hemodock_containers", "Containers in the current Engine inventory.")?
+    defer metrics.Gauge.close(move count)
+    count.set(rows.len().to_i64())
+    let running = reg.gauge_vec("hemodock_container_running", "One when running.", ["container"])?
+    defer metrics.GaugeVec.close(move running)
+    let unhealthy = reg.gauge_vec("hemodock_container_unhealthy", "Engine health check failed.", ["container"])?
+    defer metrics.GaugeVec.close(move unhealthy)
+    let cpu = reg.float_gauge_vec("hemodock_container_cpu_cores", "CPU cores used over the latest sample interval.", ["container"])?
+    defer metrics.FloatGaugeVec.close(move cpu)
+    let mem = reg.float_gauge_vec("hemodock_container_memory_bytes", "Working set excluding inactive file pages, rounded down to kB.", ["container"])?
+    defer metrics.FloatGaugeVec.close(move mem)
+    let limit = reg.float_gauge_vec("hemodock_container_memory_limit_bytes", "Finite cgroup memory limit.", ["container"])?
+    defer metrics.FloatGaugeVec.close(move limit)
+    for row in rows {
+        let labels = [row.summary.name.clone()]
+        let active = row.summary.state == "running"
+        running.set(labels, if active { 1 } else { 0 })?
+        if row.summary.health is .Some(status) { unhealthy.set(labels, if status == "unhealthy" { 1 } else { 0 })? }
+        if !active { continue }
+        let h = samples.get(row.id) ?? continue
+        if h.latest_cpu is .Some(value) { cpu.set(labels, value.to_f64() / 1000.0)? }
+        if !h.memory.is_empty() { mem.set(labels, h.memory[h.memory.len()-1].to_f64() * 1000.0)? }
+        if h.limit is .Some(bytes) { limit.set(labels,bytes.to_f64())? }
+    }
+    reg.export_prometheus()
+}

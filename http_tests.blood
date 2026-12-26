@@ -26,6 +26,7 @@ test "post requires matching origin, marker and json" {
 test "header and body bounds and ambiguous framing" {
     let get = "GET / HTTP/1.1\r\nHost: localhost"
     for h in ["Content-Length: +2","Content-Length: -1","Content-Length: 2,2","Content-Length: 1\r\ncontent-length: 1","Transfer-Encoding: identity","Content-Length : 1","bad"] { assert check_head("$get\r\n$h") == 400 }
+    assert check_head("$get\r\nContent-Length: 18446744073709551616") == 400
     assert check_head("$get\r\nContent-Length: 4097") == 413
     assert check_head("$get\r\nContent-Length: 4096") == 200
     assert check_head(std.text.repeat("a",8193)) == 431

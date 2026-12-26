@@ -1,8 +1,8 @@
 /// Use the same projections for API responses, JSON commands and table cells.
 namespace hemodock
 
-priv fn listing(socket: str, state: str, kind: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
-    if kind == "history" { return read_history(state)? }
+priv fn listing(socket: str, state: str, kind: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Journal } fails { Problem, std.json.Bad } {
+    if kind == "history" { return read_history(state, "")? }
     let rows = records(socket)?
     if kind == "ps" { return std.json.encode(summaries(rows)) }
     if kind == "stacks" { return std.json.encode(stacks(rows)?) }

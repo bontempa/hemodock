@@ -1,0 +1,49 @@
+namespace hemocore.index
+
+/// Display/search metadata only. Never treat this as permission to open a path.
+pub struct Entry {
+    pub relative: str
+    pub folded: str
+    pub excluded: bool
+}
+
+pub fn entry(relative: str, exclusions: Vec<str>) -> Option<Entry> {
+    if relative.is_empty() || relative.len() > 4096 { return .None }
+    for c in relative.chars() {
+        if c == 0 { return .None }
+    }
+    let excluded = false
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+        if exclusions.contains(part) { excluded = true }
+    }
+    .Some(Entry { relative: relative.clone(), folded: std.text.lower(relative), excluded })
+}
+
+pub struct Page {
+    pub indices: Vec<u64> = []
+    pub more: bool = false
+}
+
+/// Stable literal substring search. Offset counts hits, not scanned rows.
+pub fn search(rows: Vec<Entry>, query: str, offset: u64, limit: u64) -> Option<Page> {
+    if query.len() > 512 || limit == 0 || limit > 1000 { return .None }
+    let needle = std.text.lower(query)
+    let result = Page {}
+    let skip = offset
+    for i in 0..rows.len() {
+        if rows[i].excluded || !rows[i].folded.contains(needle) { continue }
+        if skip > 0 { skip -= 1; continue }
+        if result.indices.len() == limit { result.more = true; break }
+        result.indices.push(i)
+    }
+    .Some(result)
+}
+
+/// Count excluded children too. Incomplete subtrees and overflow stay unknown.
+pub fn add_size(total: Option<u64>, child: Option<u64>) -> Option<u64> {
+    let .Some(a) = total else { return .None }
+    let .Some(b) = child else { return .None }
+    if std.u64.MAX - a < b { return .None }
+    .Some(a + b)
+}

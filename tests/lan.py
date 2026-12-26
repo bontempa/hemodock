@@ -65,8 +65,9 @@ def exercise(engine, env, actions):
                 local(path, 403, Host=host)
                 request(path, None, local=True, src='0.2')
             for path in ('/version', '/login', '/logout', '/?probe', '/health?probe',
-                         '/api/overview', '/api/job', '/api/icons', ACTION):
+                         '/api/overview', '/api/job', '/api/icons', '/api/metrics', '/api/search', ACTION):
                 local(path, 403, Authorization='Bearer ' + c.token)
+            local('/api/search', 403, post=True)
             local(ACTION, 403, post=True)
             local(ACTION, 403, post=True, Host=host, Origin='http://' + host)
             c.require(not engine.seen, 'local probes reached Engine')
@@ -82,6 +83,9 @@ def exercise(engine, env, actions):
         request('/logout', 404, post=True)
         o = json.loads(request('/api/overview'))
         c.require(o['passwordless_lan'] and o['actions_allowed'] is actions, 'wrong access mode')
+        c.require(b'hemodock_container_running' in request('/api/metrics'), 'missing LAN metrics')
+        request('/api/search', 403, post=True, Origin='http://other')
+        request('/api/search', 400, post=True)
         request(ACTION, 405)
         for headers in ({'Origin': None}, {'Origin': 'https://' + host}, {'Origin': 'http://other'},
                         {'X-Hemodock': None}, {'X-Forwarded-For': IP}, {'Host': 'other'}):
@@ -95,6 +99,8 @@ def exercise(engine, env, actions):
                     break
                 time.sleep(.02)
             c.require(job['state'] == 'ok', 'fixture action did not finish')
+            event = json.loads(request('/api/history'))[0]
+            c.require(event['target'] == name and event['ok'] and event['source'] == 'web', 'missing web event')
         writes = [path for method, path, _ in engine.seen if method == 'POST']
         c.require(writes == (['/containers/' + cid + '/start'] if actions else []), 'wrong Engine writes')
     finally:

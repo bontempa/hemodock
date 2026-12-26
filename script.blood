@@ -130,6 +130,7 @@ const SCRIPT: str = r##"<script>
     phone = matchMedia('(max-width: 999px)');
   function signIn(message) {
     session++;
+    resetSearch();
     signed = online = false;
     data = {};
     usage.clear();
@@ -277,6 +278,7 @@ const SCRIPT: str = r##"<script>
       wanted = 0;
       placed.clear();
       filter.value = '';
+      resetSearch();
       text($('error'), '');
       list.replaceChildren();
       scrollTo(0, 0);
@@ -309,7 +311,33 @@ const SCRIPT: str = r##"<script>
     };
   }
   onhashchange = change;
+  // Local substring results stay usable during a search or a server outage.
+  let searchTimer, pendingSearch, matches;
+  function resetSearch() {
+    clearTimeout(searchTimer);
+    pendingSearch = matches = null;
+  }
+  function findMatches(refresh = false) {
+    const scope = view, query = filter.value.trim();
+    if (!refresh) resetSearch();
+    if (!query || !['containers', 'images', 'stacks', 'history'].includes(scope) || pendingSearch) return;
+    const request = pendingSearch = { scope, query };
+    searchTimer = setTimeout(async () => {
+      try {
+        const result = await api('/api/search', request);
+        if (request !== pendingSearch) return;
+        matches = scope === 'history' ? result : new Map(result.map((key, i) => [key, i]));
+      } catch {
+        if (request !== pendingSearch) return;
+        matches = null;
+      }
+      pendingSearch = null;
+      placed.clear();
+      render();
+    }, 180);
+  }
   filter.oninput = () => {
+    findMatches();
     placed.clear();
     render();
   };
@@ -1127,9 +1155,11 @@ const SCRIPT: str = r##"<script>
       const bytes = (xs) => size(xs.reduce((sum, x) => sum + x.size, 0));
       summary = bytes(all) + ' total · ' + bytes(all.filter((x) => !x.used)) + ' unused';
     }
+    const rank = (x) => matches.get(x.id ?? x.name) ?? Infinity;
     const rows = items.filter(
       (x) =>
         !q ||
+        (matches instanceof Map && matches.has(x.id ?? x.name)) ||
         lower(JSON.stringify(Object.values(x))).includes(q) ||
         (view === 'history'
           ? x.result || (x.ok
@@ -1142,7 +1172,15 @@ const SCRIPT: str = r##"<script>
               : 'unused'
         ).includes(q)
     );
-    text($('summary'), q ? `${rows.length} of ${items.length}` : summary);
+    if (q && matches instanceof Map && view !== 'containers') rows.sort((a, b) => rank(a) - rank(b));
+    if (q && view === 'history' && matches) {
+      // Observations are memory-only. Keep matching changes alongside older actions.
+      const changes = rows.filter((x) => x.result);
+      rows.splice(0, rows.length, ...matches, ...changes);
+      rows.sort((a, b) => b.at - a.at);
+    }
+    const count = view === 'history' && matches ? `${rows.length} matches · up to 200 actions` : `${rows.length} of ${items.length}`;
+    text($('summary'), q ? count + (pendingSearch ? ' · Searching…' : matches === null && ['history','containers','stacks','images'].includes(view) ? ' · Local filter only' : '') : summary);
     text($('empty'), rows.length ? '' : q || chip ? 'No matches.' : 'No ' + view + '.');
     list.hidden = !rows.length;
     if (view === 'stacks') stacks(rows);
@@ -1191,6 +1229,7 @@ const SCRIPT: str = r##"<script>
       if (!posting && rev === revision && job?.state !== 'running') showJob(last);
       if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
       render();
+      findMatches(true);
       loadIcons(key);
       loadInventory(key);
     } catch (e) {

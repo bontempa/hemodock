@@ -45,7 +45,7 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
     Reply { status: "204 No Content", body: "", cookie }
 }
 
-priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem, std.json.Bad } {
+priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
     let url = req.path.split("?")
     let path = url[0].clone()
     let lan = !s.settings.lan.is_empty()
@@ -76,7 +76,15 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
     if parts.len() < 3 || parts[1] != "api" { return missing }
     let kind = parts[2].clone()
     if parts.len() == 3 {
+        if kind == "search" {
+            if !req.post { return wrong }
+            return search(s.settings,body)?
+        }
         if req.post { return wrong }
+        if kind == "metrics" {
+            let report = monitoring(records(s.settings.socket)?,s.samples) ?? fail Problem { message: "could not export metrics" }
+            return Reply { kind: metrics.CONTENT_TYPE_PROMETHEUS, body: report }
+        }
         if kind == "overview" { return Reply { body: overview(mut s)? } }
         if kind == "icons" { return Reply { body: icons(s.settings.icons) } }
         if kind == "job" { return Reply { body: std.json.encode(s.job) } }

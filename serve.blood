@@ -9,7 +9,7 @@ priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
     for fd in move listeners { std.sys.Net.close_quiet(move fd) }
 }
 
-priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan } fails { std.sys.IoError, Usage, Problem } {
+priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan, Journal } fails { std.sys.IoError, Usage, Problem } {
     if !s.lan.is_empty() && !lan_ok(s, -1, 2) {
         fail Usage { message: "--passwordless-lan needs an active private IPv4 interface matching --bind and prefix (16..30)" }
     }

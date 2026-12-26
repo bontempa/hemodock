@@ -30,7 +30,7 @@ priv fn header_end(data: [u8]) -> Option<u64> {
 }
 
 /// The reply to a complete request, or none while more bytes are due.
-priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8], health_only: bool) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8], health_only: bool) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
     let start = header_end(bytes) ?? 0
     if start == 0 {
         if bytes.len() >= HEAD_LIMIT { return .Some(refuse(431, "headers too large")) }
@@ -68,7 +68,7 @@ priv fn start_reply(mut poll: std.sys.Poller, mut c: WebClient, r: Reply, now: u
 }
 
 /// One read or write per ready socket, answering false once the connection is finished.
-priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut c: WebClient) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut c: WebClient) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { std.sys.IoError } {
     if c.io.sending {
         let count = std.sys.Net.send_from(c.fd, c.io.bytes, c.io.sent)?
         c.io.sent += count
@@ -126,7 +126,7 @@ priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients
     clients.push(WebClient { fd: move fd, token, health_only, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
 }
 
-priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
     // Tokens are never reused, so an event for a connection closed earlier in this batch finds nothing.
     for i in 0..clients.len() {
         if clients[i].token != e.token.raw { continue }

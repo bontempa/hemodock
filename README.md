@@ -1,6 +1,6 @@
 # hemodock
 
-A small manager for Docker containers and Compose stacks on one Linux machine, written in [Blood](https://github.com/anomalyco/blood). It is a single program of about 1 MB with a command line and a web page. There is no database and no agent.
+A small manager for Docker containers and Compose stacks on one Linux machine, written in [Blood](https://github.com/anomalyco/blood). It is a single program with a command line, a web page and an embedded SQLite history index. There is no separate database service or agent.
 
 ![The stacks page: machine summary, CPU and memory, and one card per stack](docs/stacks.png)
 
@@ -26,6 +26,7 @@ hemodock never prunes, and never deletes images or volumes. A deploy can replace
 You need Blood 0.0.23, Clang 16 or newer, and LLD. To run it you need Docker with the Compose plugin, and permission to use Docker's socket.
 
 ```sh
+blood pkg fetch
 blood test
 blood build hemodock.main --release -o ./hemodock
 ./hemodock ps
@@ -137,7 +138,34 @@ resets do not themselves create events. A nonzero exit does not identify its
 cause. The last 100 observations are in memory only, across at most 2,048
 tracked container names at a time. Observations depend on overview requests:
 brief restarts between reads or changes while the page is closed can be missed.
-The action journal and `/api/history` are unchanged.
+The action journal and `/api/history` response format are unchanged. `history`
+and `GET /api/history` show the newest 200 valid actions. Try `hemodock history
+--search deploy --json` or type in History to search **before** that limit.
+Search matches a literal case-insensitive substring of the target, action,
+kind, source, result (`ok`, `done`, `failed`), Unix timestamp or duration.
+
+`history.jsonl` remains authoritative. In a private, owner-only state directory,
+the next history read imports valid entries into `history.db` with Blood's
+`bsqlite`. The checkpoint and rows commit together. The reader verifies the
+imported prefix before appending, so rotation or edits rebuild the index and
+identical attempts stay distinct. A busy or unreadable index, a shared directory,
+or a journal over 2 MiB falls back to searching JSONL directly. The projection
+is a cache, not a second backup. For rollback just use the previous binary with
+the same journal. To regenerate a damaged projection, with all readers stopped,
+move the database and any `history.db-*` sidecars aside as a set; never remove
+the journal. Reserve those names for hemodock.
+
+The Stacks, Containers and Images filters combine immediate local matches with
+Blood fuzzy results (e.g. `lghhs` for `lighthouse`). Container sorting still
+follows the selected column. A failed remote search leaves local filtering
+available; in History this is limited to the visible window.
+
+For Prometheus, scrape `/api/metrics` on the administrative listener with the
+same access rules as the overview. It reports the container count, running
+and unhealthy gauges, CPU in cores, working set and finite limit in bytes.
+The only label is `container`. Missing readings are omitted, not zero, and
+disappeared containers drop out on the next scrape. No metrics or search
+endpoint is exposed on the LAN mode's loopback health listener.
 
 For a same-name replacement seen within two minutes, History compares the last
 available CPU and RAM reading before it with the first available reading after
@@ -172,6 +200,8 @@ In token mode send `Authorization: Bearer TOKEN`. Requests that change something
 | `GET /api/icons` | icons from `--icons`, as data URIs |
 | `GET /api/containers/NAME`, `.../logs?tail=N` | details and logs |
 | `GET /api/images`, `volumes`, `networks`, `history`, `job` | lists, and the current or last action |
+| `GET /api/metrics` | Prometheus text 0.0.4, current inventory and cgroup samples |
+| `POST /api/search` | JSON `{"scope":"stacks","query":"lghhs"}`; 1–128 bytes, up to 200 names (`stacks`, `containers`), IDs (`images`) or newest matching action records (`history`) |
 | `POST /api/containers/NAME/ACTION`, `POST /api/stacks/NAME/ACTION` | start an action; follow it at `/api/job` |
 
 ## Security
@@ -186,6 +216,8 @@ In token mode send `Authorization: Bearer TOKEN`. Requests that change something
 ```sh
 blood test
 node tests/telemetry.cjs              # offline UI fixtures, no Docker or HTTP
+python3 tests/integrations.py ./hemodock  # fake Engine, SQLite, concurrent CLI and API
+# Optional UI check: install Playwright for Node and set HEMODOCK_TEST_BROWSER to Chromium's executable path for integrations.py.
 python3 tests/lan.py ./hemodock       # Linux + cc, loopback LAN fixtures and fake Engine
 python3 tests/hostile.py ./hemodock   # fake Docker socket, malformed and hostile requests
 python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it creates and removes
@@ -204,7 +236,9 @@ python3 tests/e2e.py ./hemodock       # real Docker, on a temporary project it c
 | `health.blood`, `telemetry.blood` | optional app checks, observations and drift hints |
 | `usage.blood`, `icons.blood` | CPU and memory readings, and app icons |
 | `page.blood`, `style.blood`, `script.blood` | the web page |
-| `native/append.c` | adds one whole line to the history file |
+| `monitor.blood`, `search.blood` | Prometheus exposition and fuzzy inventory search |
+| `hemocore/` | shared Blood snapshot, including bounded argument and HTTP length parsing |
+| `native/append.c` | atomic journal append and projection file checks |
 
 The server never acts itself. It starts its own binary with the matching command, so the web page and the terminal share the same code.
 

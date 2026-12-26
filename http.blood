@@ -78,8 +78,8 @@ priv fn parse_request(head: str, own: str, allowed: Vec<str>, lan_host: str) -> 
         if key == "host" { host = std.text.lower(value) }
         else if key == "transfer-encoding" { fail bad }
         else if key == "content-length" {
-            req.length = number(value)
-            if req.length == std.u64.MAX { fail bad }
+            // Preserve the distinction between malformed (400) and oversized (413).
+            req.length = hemocore.http.content_length(value, std.u64.MAX - 1) ?? fail bad
             if req.length > 4096 { fail Problem { code: 413, message: "body too large" } }
         } else if key == "content-type" { json = std.text.lower(value.split(";")[0].trim()) == "application/json" }
         else if key == "origin" { origin = std.text.lower(value) }

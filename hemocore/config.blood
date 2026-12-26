@@ -1,0 +1,20 @@
+namespace hemocore.config
+
+/// Decimal only. Missing values and policy defaults belong to the host.
+pub fn bounded(raw: str, low: u64, high: u64) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20 { return .None }
+    for c in raw.chars() {
+        if c < '0' || c > '9' { return .None }
+    }
+    let n = std.num.parse_u64(raw) ?? return .None
+    if n < low || n > high { return .None }
+    .Some(n)
+}
+
+pub fn flag(raw: str) -> Option<bool> {
+    match raw {
+        "1" | "true" | "on" => .Some(true),
+        "0" | "false" | "off" => .Some(false),
+        _ => .None
+    }
+}

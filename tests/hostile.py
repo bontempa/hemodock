@@ -46,7 +46,7 @@ class Engine(socketserver.StreamRequestHandler):
             elif path == '/containers/'+cid+'/start' and verb == post:
                 status, data = 304, b''
             elif path in ('/networks','/images/json','/volumes'):
-                data = {'Volumes':None} if path == '/volumes' else []
+                data = {'Volumes':None} if path == '/volumes' else (getattr(f,'images',[]) if path == '/images/json' else [])
             else:
                 status, data = 404, {'message':'unexpected path'}
             if not isinstance(data,bytes):

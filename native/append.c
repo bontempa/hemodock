@@ -28,3 +28,23 @@ int32_t hemodock_append(const uint8_t *dir, size_t len,
     }
     return close(fd) == 0 && n == (ssize_t)size ? 0 : -1;
 }
+// bsqlite expects a trusted directory and private, unaliased files. Never
+// create a database in a shared state directory or follow sidecar links.
+int32_t hemodock_projection(const uint8_t *dir, size_t len) {
+    char path[4096];
+    if (!len || len >= sizeof path || memchr(dir, 0, len)) return -1;
+    memcpy(path, dir, len);
+    path[len] = 0;
+    int fd = open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    int ok = !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0077);
+    const char *files[] = {"history.db", "history.db-journal", "history.db-wal", "history.db-shm"};
+    for (size_t i = 0; ok && i < sizeof files / sizeof *files; ++i) {
+        if (fstatat(fd, files[i], &st, AT_SYMLINK_NOFOLLOW)) ok = errno == ENOENT;
+        else ok = S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1
+                  && st.st_size <= 16777216;
+    }
+    close(fd);
+    return ok ? 0 : -1;
+}

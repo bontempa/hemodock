@@ -47,7 +47,17 @@ test "both cgroup layouts join running IDs only and drop disappeared groups" {
         assert samples.len() == 2
         let rows = usage_rows([a.clone(),b.clone()],samples)
         assert rows.len() == 2 && rows[0].limit.is_none() && rows[1].limit == .Some(5000)
+        let first = monitoring([a.clone(), b.clone()],samples)?
+        assert first.contains(r##"hemodock_container_memory_bytes{container="web"} 4000"##)
+        assert first.contains(r##"hemodock_container_memory_limit_bytes{container="web"} 5000"##)
+        assert !first.contains(r##"hemodock_container_cpu_cores{container="web"}"##)
+        std.sys.Fs.write("/cg/docker/${b.id}/cpu.stat", std.bytes.of_str("usage_usec 1250200"))?
+        sample_groups(mut samples,"/cg",1000000010)
+        let second = monitoring([b.clone()],samples)?
+        assert second.contains(r##"hemodock_container_cpu_cores{container="web"} 1.25"##)
+        assert !second.contains(a.id) && !second.contains(b.id)
         b.summary.state = "exited"
+        assert !monitoring([b.clone()],samples)?.contains(r##"hemodock_container_memory_bytes{container="web"}"##)
         assert usage_rows([b.clone()],samples).is_empty()
         std.sys.Fs.remove_tree("/cg/system.slice")?
         sample_groups(mut samples,"/cg",20)

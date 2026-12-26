@@ -5,7 +5,8 @@ const VERSION: str = "0.2.1"
 const HELP: str = """
     hemodock [--socket PATH] [--state DIR] command
 
-      ps | stacks | images | volumes | networks | history   [--json]
+      ps | stacks | images | volumes | networks   [--json]
+      history [--search TEXT] [--json]
       logs CONTAINER [--tail 1..5000]
       start | stop | restart CONTAINER
       stack start|stop|restart|deploy STACK
@@ -33,6 +34,7 @@ pub struct Settings {
     pub name: str = ""
     pub stack: bool = false
     pub tail: u64 = 200
+    pub query: str = ""
     pub json: bool = false
 }
 
@@ -68,10 +70,10 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         i += 1
         if a == "--socket" { s.socket = value; continue }
         if a == "--state" { s.state = value; continue }
+        if a == "--search" && s.query.is_empty() && value.len() <= 128 { s.query = std.text.lower(value); continue }
         if a == "--tail" {
             tail = true
-            s.tail = number(value)
-            if s.tail < 1 || s.tail > 5000 { fail Usage { message: "--tail needs 1 to 5000" } }
+            s.tail = hemocore.config.bounded(value,1,5000) ?? fail Usage { message: "--tail needs 1 to 5000" }
             continue
         }
         server = true
@@ -80,13 +82,13 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         else if a == "--icons" { s.icons = value }
         else if a == "--token-file" { s.token_file = value }
         else if a == "--port" {
-            s.port = number(value)
-            if s.port < 1 || s.port > 65535 { fail Usage { message: "invalid port" } }
+            s.port = hemocore.config.bounded(value,1,65535) ?? fail Usage { message: "invalid port" }
         } else if a == "--allow-host" { s.hosts.push(std.text.lower(value)) }
         else { fail bad }
     }
     if words.is_empty() { fail bad }
     s.cmd = words[0].clone()
+    if !s.query.is_empty() && s.cmd != "history" { fail bad }
     if (s.json && !is_list(s.cmd)) || (tail && s.cmd != "logs") || (server && s.cmd != "serve") { fail bad }
     if s.cmd == "serve" {
         if s.lan.is_empty() {
@@ -115,7 +117,7 @@ priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, st
     else if s.cmd == "new-token" { new_token(s.name)? }
     else if s.cmd == "serve" { run_server(s)? }
     else if is_list(s.cmd) {
-        let text = listing(s.socket, s.state, s.cmd)?
+        let text = if s.cmd == "history" { read_history(s.state,s.query)? } else { listing(s.socket, s.state, s.cmd)? }
         if s.json { emit("$text\n") } else { emit(table(s.cmd, text)?) }
     } else if s.cmd == "logs" { emit(inspect(s.socket, s.name, true, s.tail, false)?) }
     else { take_action(s.socket, s.state, s.cmd, s.stack, s.name)? }

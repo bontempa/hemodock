@@ -1,0 +1,39 @@
+namespace hemocore.metrics
+
+@derive(Copy, std.Json)
+pub struct Sample {
+    pub at: u64
+    pub value: u64
+}
+
+/// Oldest first; reject time regressions and replace duplicate observations.
+pub fn append(mut samples: Vec<Sample>, point: Sample, capacity: u64) -> bool {
+    let n = samples.len()
+    if capacity == 0 || capacity > 4096 || n > capacity { return false }
+    if n > 0 {
+        if samples[n - 1].at > point.at { return false }
+        if samples[n - 1].at == point.at {
+            samples[n - 1] = point
+            return true
+        }
+    }
+    if n == capacity { samples = samples.slice(1, n) }
+    samples.push(point)
+    true
+}
+
+pub fn restore(raw: str, capacity: u64) -> Option<Vec<Sample>> {
+    if raw.len() > 262144 || capacity == 0 || capacity > 4096 { return .None }
+    let .Ok(rows) = try std.json.decode<Vec<Sample>>(raw) else { return .None }
+    if rows.len() > capacity || std.json.encode(rows) != raw { return .None }
+    for i in 1..rows.len() {
+        if rows[i - 1].at >= rows[i].at { return .None }
+    }
+    .Some(rows)
+}
+
+/// Return no delta across a reset or a nonpositive interval.
+pub fn delta(first: Sample, last: Sample) -> Option<u64> {
+    if last.at <= first.at || last.value < first.value { return .None }
+    .Some(last.value - first.value)
+}
