@@ -1,0 +1,145 @@
+namespace hemodock
+
+const UI_SCHEDULES: str = r##"<style>
+.timed-editor{display:grid;gap:12px;min-width:0;overflow-wrap:anywhere}.timed-editor :is(input,select,textarea){min-width:0}.kit .field[hidden]{display:none}.timed-editor summary{cursor:pointer;color:var(--dim)}
+</style><script>
+(() => {
+  'use strict';
+  const {el, button, api, head, table, dialog, date, toast, can} = HD;
+  const tools = (...buttons) => {
+    const box = el('div', '', 'screen-head');
+    box.append(...buttons);
+    return box;
+  };
+  let root, timer, stamp, generation = 0;
+  async function refresh() {
+    const id = ++generation;
+    try {
+      const warning = await api(path+'/status');
+      if (warning && id === generation && root) {
+        stamp=null;
+        const note=el('p',warning,'card hot'); note.setAttribute('role','alert');
+        root.replaceChildren(el('h2','Schedules'),note);
+        return;
+      }
+      const data = await api(path), key = JSON.stringify([data, HD.data.level, can('manage'), can('shell')]);
+      if (id !== generation || !root || key === stamp) return;
+      stamp = key;
+      root.replaceChildren();
+      draw(data);
+    } catch (e) {
+      if (id === generation && root) { stamp = null; root.replaceChildren(el('p', e.message)); }
+    }
+  }
+  function render(node) {
+    root = node;
+    stamp = null;
+    refresh();
+    clearInterval(timer);
+    timer = setInterval(refresh, 2500);
+  }
+  function leave() { generation++; root = null; clearInterval(timer); }
+  async function save(action, data = {}) {
+    const job = await HD.job(path + '/' + action, data);
+    for (let i = 0; i < 50; i++) {
+      await new Promise(r => setTimeout(r, 150));
+      const j = (await api('/api/jobs')).find(x => x.id === job.id);
+      if (j?.state === 'failed') throw Error(j.output || 'Could not save.');
+      if (j?.state === 'ok') return refresh();
+    }
+    toast('Check the job for the final result.');
+  }
+  const path = '/api/schedules', days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  function explain(expr) {
+    const [m,h,d,mon,w] = expr.trim().split(/\s+/), time = [h,m].map(v=>String(v).padStart(2,'0')).join(':');
+    if (/^\d+ \d+ \* \* [*0-6]$/.test(expr)) return (w==='*'?'Every day':'Every '+days[w])+' at '+time;
+    if (/^0 \*\/\d+ \* \* \*$/.test(expr)) return h==='*/1'?'Every hour':'Every '+h.slice(2)+' hours';
+    if (expr==='* * * * *') return 'Every minute';
+    if (/^\*\/\d+ \* \* \* \*$/.test(expr)) return 'Every '+m.slice(2)+' minutes';
+    return `Runs when the machine clock matches ${expr}`;
+  }
+  function edit(p = {}) {
+    const body=el('div','','timed-editor'), preview=el('p'), steps=el('div','','timed-editor');
+    preview.setAttribute('role','status');
+    const btn=(label,fn)=>Object.assign(button(label,fn),{type:'button'});
+    body.append(preview,el('h3','Steps'),steps,btn('Add step',()=>add({})));
+    const actions=[['start','Start container'],['stop','Stop container'],['restart','Restart container'],['stack-start','Start stack'],['stack-stop','Stop stack'],['stack-restart','Restart stack'],['stack-deploy','Deploy stack'],['wait','Wait'],['backup','Back up volume'],['check','Check for updates']];
+    if(can('shell')) actions.push(['exec','Run command in container']);
+    function add(x) {
+      const box = el('div','','card timed-editor'), action=el('select'), target=el('input'), args=el('textarea'), seconds=el('input');
+      const field=(label,n)=>{const l=el('label','','field');l.append(el('span',label),n);box.append(l);};
+      for(const [k,label] of actions) action.append(new Option(label,k));
+      action.value=x.action?(x.stack?'stack-':'')+x.action:'wait';
+      target.value=x.target||'';
+      seconds.type='number'; seconds.value=x.seconds||5;
+      args.value=x.args?.join('\n')||'';
+      field('Action',action); field('Name of target',target); field('Seconds',seconds); field('Command, then one argument per line. Do not include secrets.',args);
+      (action.onchange=()=>{
+        target.parentNode.hidden=['wait','check'].includes(action.value);
+        seconds.parentNode.hidden=action.value!=='wait';
+        args.parentNode.hidden=action.value!=='exec';
+      })();
+      box.read=()=>({action:action.value.replace('stack-',''),stack:action.value.startsWith('stack-'),target:target.parentNode.hidden?'':target.value.trim(),seconds:action.value==='wait'?+seconds.value:0,args:action.value==='exec'?args.value.split('\n'):[]});
+      box.append(tools(btn('Move up',()=>{if(box.previousElementSibling) steps.insertBefore(box,box.previousElementSibling);}),btn('Remove step',()=>box.remove())));
+      steps.append(box);
+    }
+    for(const x of p.steps||[{}]) add(x);
+    const {inputs:f} = dialog({title:p.name?'Edit schedule':'Add schedule',note:'All times use the machine clock.',fields:[
+      {name:'name',label:'Name',required:true,value:p.name,help:'Use letters, numbers, dots, dashes or underscores.'},
+      {name:'enabled',label:'On',type:'checkbox',value:p.enabled??true},
+      {name:'when',label:'Repeat',type:'select',options:[['daily','Every day'],['week','Every week'],['hours','Every few hours'],['cron','Cron expression']],value:p.name?'cron':'daily'},
+      {name:'day',label:'Day',type:'select',options:days}, {name:'time',label:'At',type:'time',value:'03:00'},
+      {name:'hours',label:'Hours between runs',type:'select',options:['1','2','3','4','6','8','12']},
+      {name:'cron',label:'Cron expression',value:p.cron||'0 3 * * *',help:'Minute, hour, day, month and weekday.'},
+      {name:'catchup',label:'Run once after a missed start',type:'checkbox',value:p.catchup},
+      {name:'keepGoing',label:'Continue after a failed step',type:'checkbox',value:p.keepGoing}
+    ],run:v=>save(p.name?'edit':'add',{name:v.name,enabled:v.enabled,catchup:v.catchup,keepGoing:v.keepGoing,cron:expression(),steps:Array.from(steps.children,x=>x.read())}),body});
+    f.name.readOnly=!!p.name;
+    function expression() {
+      const mode=f.when.value,[h,m]=f.time.value.split(':');
+      if(mode==='cron') return f.cron.value.trim();
+      if(mode==='hours') return '0 */'+f.hours.value+' * * *';
+      return `${+m} ${+h} * * ${mode==='week'?days.indexOf(f.day.value):'*'}`;
+    }
+    let serial=0;
+    async function update() {
+      const k=f.when.value, id=++serial;
+      f.time.parentNode.hidden=!['daily','week'].includes(k); f.day.parentNode.hidden=k!=='week';
+      f.hours.parentNode.hidden=k!=='hours'; f.cron.parentNode.hidden=k!=='cron';
+      const expr=expression();
+      if(!expr){ preview.textContent='Enter a time.'; return; }
+      try {
+        const times=await api(path+'/next',expr);
+        if(id===serial) preview.textContent=explain(expr)+'. Next: '+times.join(' · ');
+      } catch(e) { if(id===serial) preview.textContent=e.message; }
+    }
+    for(const input of [f.when,f.day,f.time,f.hours,f.cron]) input.oninput=update;
+    update();
+  }
+  function draw(rows) {
+    const manage=can('manage');
+    head(root,'Schedules','This machine · local time',...(manage?[button('Add schedule',()=>edit(),'primary')]:[]));
+    for(const {plan:p,times,runs} of rows) {
+      const card=el('section','','card timed-editor'), shell=p.steps.some(x=>x.action==='exec'), permitted=!shell||can('shell');
+      head(card,p.name,p.retryUntil?'Waiting for a place until '+date(p.retryUntil):p.enabled?'Next: '+times[0]:'Off');
+      card.append(el('p',explain(p.cron)+' · '+p.steps.map(x=>x.action+(x.action==='wait'?' '+x.seconds+'s':x.target?' '+x.target:'')).join(' → ')));
+      const run=()=>HD.confirm('Run now?', 'Run all steps of '+p.name+' now?', 'Run now',()=>HD.job(path+'/run/'+p.name));
+      const remove=()=>HD.confirm('Remove schedule?', 'Stop scheduling '+p.name+'? Past runs are kept.', 'Remove',()=>save('remove/'+p.name));
+      const buttons=[];
+      if(can('act')&&permitted) buttons.push(button('Run now',run));
+      if(manage&&permitted) buttons.push(button('Edit',()=>edit(p)));
+      if(manage) buttons.push(button('Remove',remove));
+      card.append(tools(...buttons));
+      if(runs.length) {
+        const list=el('details'), latest=runs.at(-1);
+        list.append(el('summary',`Last run: ${latest.result} · ${date(latest.at)}`));
+        for(const r of runs.slice().reverse()) list.append(el('p',date(r.at)+' · '+r.result));
+        card.append(list);
+      }
+      root.append(card);
+    }
+    if(!rows.length) root.append(el('p','No schedules yet. Add one to run steps in order, even when the page is closed.','card kit-empty'));
+  }
+  HD.addView({id:'schedules',title:'Schedules',path:'M4 5h16v16H4z M8 3v4m8-4v4M4 10h16M9 15h6',render,leave});
+})();
+</script>"##

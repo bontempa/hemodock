@@ -1,0 +1,24 @@
+namespace hemodock
+
+test "Git restricts transports, user info and option injection" {
+    for url in ["https://host:443/org/repo.git","git@host:owner/repo","ssh://git@host:2222/org/project"] { assert git_url(url,false) }
+    for url in ["file:///repo","ext::run","-x","https://user:token@host/repo","https://host/path?token=a","git@-x:p","ssh://host/../config","https://host/a\nb","https://host/a\tb","https://host/é"] { assert !git_url(url,false) }
+    assert git_url("file:///repo",true)
+    assert !git_url("ext::run",true)
+}
+
+test "Git paths and revisions do not accept traversal or arbitrary refs" {
+    for p in ["../a","a/../b","/abs",".git/config","a//b","a/./b","-foo","x\\y"] { assert !git_path(p) }
+    assert git_path("services/my_app/compose.yml")
+    assert !git_sha("HEAD~1")
+    assert !git_sha("--exec=abc")
+    assert git_sha("0123456789abcdef0123456789abcdef01234567")
+}
+
+test "Git webhooks reject missing secrets and modified bodies" {
+    let req = Request { post: true, path: "/hooks/git/demo" }
+    assert !git_signed(req,"","")
+    req.headers.insert("x-hub-signature-256","sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+    assert git_signed(req,"key","The quick brown fox jumps over the lazy dog")
+    assert !git_signed(req,"key","The quick brown fox jumps over the lazy dog.")
+}

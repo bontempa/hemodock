@@ -1,0 +1,126 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct ServerCard {
+    pub name: str
+    pub status: str
+    pub config: Option<Remote> = .None
+    pub docker: str = ""
+    pub containers: u64 = 0
+    pub running: u64 = 0
+    pub cores: u64 = 0
+    pub memory: u64 = 0
+    pub cpu: Option<u64> = .None
+    pub used: Option<u64> = .None
+    pub age: u64 = 0
+}
+
+priv fn link_usage(link: LinkState, data: Snapshot) -> Vec<UsageRow> {
+    let rows: Vec<UsageRow> = []
+    for c in data.counters {
+        let h = link.samples.get(c.id) ?? continue
+        rows.push(UsageRow { name: c.name.clone(), cpu: h.cpu, memory: h.memory, limit: h.limit })
+    }
+    rows
+}
+
+priv fn server_card(link: LinkState, admin: bool) -> ServerCard needs { std.sys.Clock } {
+    let r = link.config.clone()
+    let card = ServerCard { name: r.name.clone(), status: if !r.enabled { "Off" } else if !link.error.is_empty() { link.error.clone() } else { "Connecting" } }
+    if admin { r.pin = ""; card.config = .Some(r) }
+    if link.snapshot is .Some(data) {
+        card.status = "Connected"
+        card.docker = data.docker.clone()
+        card.cores = data.cores
+        card.memory = data.memory
+        card.containers = data.containers.len()
+        for c in data.containers { if c.state == "running" { card.running += 1 } }
+        for u in link_usage(link,data) {
+            if !u.cpu.is_empty() { card.cpu = .Some((card.cpu ?? 0) + std.num.min(u.cpu[u.cpu.len()-1],100000000)) }
+            if !u.memory.is_empty() { card.used = .Some((card.used ?? 0) + std.num.min(u.memory[u.memory.len()-1],1000000000000)) }
+        }
+        card.age = elapsed(link.at)
+    }
+    card
+}
+
+priv fn route_servers(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Random, std.sys.Clock, std.sys.Fs, Journal } fails { Problem } {
+    if gate(s,req,if req.post { ADMIN } else { SEE }) is .Some(no) { return no.clone() }
+    if !req.post && parts.len() == 3 {
+        if !s.areas.servers.error.is_empty() { return refuse(503,s.areas.servers.error) }
+        let cards: Vec<ServerCard> = []
+        let admin = may(s,req,ADMIN)
+        for i in 0..s.areas.servers.links.len() {
+            if req.query.contains_str("watch") { s.areas.servers.links[i].seen = wall_seconds() }
+            cards.push(server_card(s.areas.servers.links[i],admin))
+        }
+        return Reply { body: std.json.encode(cards) }
+    }
+    if !req.post || parts.len() != 4 { return refuse(405,"Method not allowed.") }
+    let action = parts[3].clone()
+    if action == "test" || action == "remove" {
+        let name = std.json.Cursor.new(std.bytes.of_str(body)).str_or("name","") ?? ""
+        if !valid_name(name,true) { return refuse(400,"Invalid server name.") }
+        let _ = link_at(s,name)?
+        if action == "test" { return park(mut s,Pending { op: "test" },["--state",s.settings.state.clone(),"server","test",name],"")? }
+        return start_job(mut s,JobSpec { kind: "server", target: name.clone(), action, args: ["server","remove",name], by: req.who.name.clone(), peer: req.peer.clone() })?
+    }
+    if action != "scan" && action != "add" && action != "edit" { return refuse(404,"Not found.") }
+    let r = std.json.decode<Remote>(body) ?? return refuse(400,"Check the server details.")
+    validate_remote(r)?
+    let args: Vec<str> = ["server",action.clone(),r.name.clone(),"--stdin"]
+    if action == "scan" { return park(mut s,Pending { op: "scan" },args,std.json.encode(r))? }
+    if !r.fingerprint.starts_with("SHA256:") || r.fingerprint.len() != 50 { return refuse(400,"Scan and verify the SSH host key first.") }
+    let exists = (try link_at(s,r.name)).is_ok()
+    if action == "add" && exists { return refuse(409,"Server already exists.") }
+    if action == "edit" && !exists { return refuse(404,"No such server.") }
+    start_job(mut s,JobSpec { kind: "server", target: r.name.clone(), action, args, input: std.json.encode(r), by: req.who.name.clone(), peer: req.peer.clone() })?
+}
+
+priv fn remote_route(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Random, std.sys.Fs, Journal } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    let kind = parts[2].clone()
+    let stack = kind == "stacks"
+    let _ = server_socket(s,req.server)?
+    let i = link_at(s,req.server)?
+    s.areas.servers.links[i].seen = wall_seconds()
+    if parts.len() > 3 {
+        let name = segment(parts[3],stack)?
+        let logs = parts.len() == 5 && parts[4] == "logs"
+        if !stack && (parts.len() == 4 || logs) {
+            if req.post { return refuse(405,"Method not allowed.") }
+            for key in req.query.keys() { if key != "tail" && key != "server" { return refuse(400,"Invalid query.") } }
+            let tail: u64 = if logs { number(req.query.lookup_str("tail") ?? "200") } else { 0 }
+            if logs && (tail == 0 || tail > 5000) { return refuse(400,"Invalid tail.") }
+            return park_read(mut s,req,"detail",name,"$tail","",.None)?
+        }
+        if parts.len() != 5 || !is_action(parts[4],stack) { return refuse(404,"Not found.") }
+        if !req.post { return refuse(405,"Method not allowed.") }
+        if gate(s,req,ACT) is .Some(no) { return no.clone() }
+        let action = parts[4].clone()
+        if action == "deploy" { return refuse(409,SSH_DEPLOY) }
+        return launch(mut s,req,stack,name,action)?
+    }
+    if !req.post && kind == "metrics" { return park_read(mut s,req,kind,"","","",.None)? }
+    if kind == "search" {
+        if !req.post { return refuse(405,"method not allowed") }
+        return park_read(mut s,req,kind,"","",body,.None)?
+    }
+    if req.post { return refuse(405,"Method not allowed.") }
+    let link = s.areas.servers.links[i]
+    let .Some(data) = link.snapshot else { return refuse(503,if link.error.is_empty() { "Waiting for the first Docker update." } else { link.error.clone() }) }
+    let age = elapsed(link.at)
+    let text = match kind {
+        "images" => data.images.clone()
+        "volumes" => data.volumes.clone()
+        "networks" => data.networks.clone()
+        "containers" => std.json.encode(data.containers)
+        "stacks" => std.json.encode(data.stacks)
+        "overview" => std.json.encode(Overview { host: req.server.clone(), server: req.server.clone(), docker: data.docker.clone(), version: VERSION,
+            passwordless_lan: !s.settings.lan.is_empty(), actions_allowed: may(s,req,ACT), manage_allowed: may(s,req,MANAGE), shell_allowed: may(s,req,CONSOLE),
+            user: req.who.name.clone(), level: req.who.level, age, now: link.at, cores: data.cores, memory: data.memory, step: SAMPLE_SECONDS,
+            containers: data.containers.clone(), stacks: data.stacks.clone(), usage: link_usage(link,data), job: latest_job(s,req.who), limited: false, app_health: Feed { state: "disabled" }, observations: [] })
+        _ => return refuse(409,"Available on this machine only.")
+    }
+    Reply { body: text, age: .Some(age) }
+}

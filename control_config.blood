@@ -1,0 +1,186 @@
+/// Keep unknown fields (including exact integers) on the server, never round-trip through JS.
+namespace hemodock
+
+priv fn resource_fields(row: std.json.Cursor) -> Map<str,str> fails { Problem } {
+    let obj = row.decode<std.json.Value>() ?? fail resource_bad()
+    let .Object { keys,values } = obj else { fail resource_bad() }
+    let out: Map<str,str> = Map.new()
+    for i in 0..keys.len() {
+        if out.contains_str(keys[i]) { fail resource_bad() }
+        out.insert(keys[i].clone(),std.json.encode(values[i]))
+    }
+    out
+}
+
+priv fn resource_json(fields: Map<str,str>) -> str {
+    let out = "{"
+    for key in fields.keys() {
+        let value = fields.lookup_str(key) ?? continue
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(key)}:$value")
+    }
+    out.push("}")
+    out
+}
+
+priv fn editable(key: str, host: bool) -> bool {
+    if host {
+        match key {
+            "Binds" | "Mounts" | "CapAdd" | "CapDrop" | "Devices" | "RestartPolicy" | "Memory" | "NanoCpus" | "NetworkMode" | "PortBindings" | "Privileged" => true
+            _ => false
+        }
+    } else {
+        match key {
+            "Image" | "Entrypoint" | "Cmd" | "Env" | "Labels" | "User" | "WorkingDir" | "Healthcheck" | "ExposedPorts" | "HostConfig" => true
+            _ => false
+        }
+    }
+}
+
+priv fn config_text(edit: std.json.Cursor) -> str fails { Problem } {
+    let fields = resource_fields(edit)?
+    if fields.is_empty() { fail resource_bad() }
+    for key in fields.keys() { if !editable(key,false) { fail resource_bad() } }
+    if fields.contains_str("HostConfig") {
+        let host = resource_fields(edit.field("HostConfig") ?? fail resource_bad())?
+        for key in host.keys() { if !editable(key,true) { fail resource_bad() } }
+    }
+    resource_json(fields)
+}
+
+priv fn standalone(row: std.json.Cursor) fails { Problem } {
+    let cfg = row.field("Config") ?? fail resource_bad()
+    if (label(cfg,"project") ?? fail resource_bad()) is .Some(_) { fail Problem { code:409,message:"Use the stack editor for a Compose container." } }
+    let host = row.field("HostConfig") ?? fail resource_bad()
+    if host.bool_or("AutoRemove",false) ?? fail resource_bad() { fail Problem { code:409,message:"This container deletes itself on stop and cannot be safely replaced." } }
+}
+
+priv fn edit_projection(data: [u8], id: str, missing: bool, running: bool) -> str fails { Problem } {
+    let row = std.json.Cursor.new(data)
+    standalone(row)?
+    let out: Map<str,str> = Map.new()
+    for part in ["Config","HostConfig"] {
+        let fields = resource_fields(row.field(part) ?? fail resource_bad())?
+        let filtered: Map<str,str> = Map.new()
+        for key in fields.keys() {
+            if editable(key,part == "HostConfig") { filtered.insert(key.clone(),fields.lookup_str(key) ?? fail resource_bad()) }
+        }
+        if part == "Config" { out = filtered } else { out.insert("HostConfig",resource_json(filtered)) }
+    }
+    "{\"id\":\"$id\",\"missing\":$missing,\"running\":$running,\"config\":${resource_json(out)}}"
+}
+
+priv fn apply_fields(mut dest: Map<str,str>, src: Map<str,str>) {
+    for key in src.keys() { dest.insert(key.clone(),src.lookup_str(key) ?? continue) }
+}
+
+priv fn revised_config(row: std.json.Cursor, edit: std.json.Cursor, inherited_volumes: Vec<str> = []) -> str fails { Problem } {
+    standalone(row)?
+    let cfg = resource_fields(row.field("Config") ?? fail resource_bad())?
+    let before = row.field("HostConfig") ?? fail resource_bad()
+    let host = resource_fields(before)?
+    let delta: Map<str,str> = Map.new()
+    if (edit.opt_field("HostConfig") ?? fail resource_bad()) is .Some(h) { delta = resource_fields(h)? }
+    apply_fields(mut cfg,resource_fields(edit)?)
+    apply_fields(mut host,delta)
+    if !delta.contains_str("NetworkMode") {
+        let settings = row.field("NetworkSettings") ?? fail resource_bad()
+        if (settings.opt_field("Networks") ?? fail resource_bad()) is .Some(nets) {
+            let endpoints: Map<str,str> = Map.new()
+            let data = resource_fields(nets)?
+            for net in data.keys() {
+                let ep = resource_fields(nets.field(net) ?? fail resource_bad())?
+                let keep: Map<str,str> = Map.new()
+                for k in ["IPAMConfig","Aliases","Links","DriverOpts","GwPriority","MacAddress"] {
+                    if ep.lookup_str(k) is .Some(v) { keep.insert(k.clone(),v.clone()) }
+                }
+                endpoints.insert(net.clone(),resource_json(keep))
+            }
+            cfg.insert("NetworkingConfig","{\"EndpointsConfig\":${resource_json(endpoints)}}")
+        }
+    }
+    // Docker generates a new anonymous volume unless we explicitly reuse the mounted one.
+    if !delta.contains_str("Mounts") && !delta.contains_str("Binds") {
+        let binds = strings(before,"Binds") ?? fail resource_bad()
+        if (row.opt_field("Mounts") ?? fail resource_bad()) is .Some(cursor) {
+            let ms = cursor
+            while (ms.next_elem() ?? fail resource_bad()) is .Some(m) {
+                if (m.str_or("Type","") ?? fail resource_bad()) != "volume" { continue }
+                let name = m.str_or("Name","") ?? fail resource_bad()
+                let dest = m.str_or("Destination","") ?? fail resource_bad()
+                let found = false
+                for b in binds { if b.starts_with("$name:") && (b == "$name:$dest" || b.starts_with("$name:$dest:")) { found = true } }
+                if (before.opt_field("Mounts") ?? fail resource_bad()) is .Some(cursor) {
+                    let items = cursor
+                    while (items.next_elem() ?? fail resource_bad()) is .Some(item) {
+                        if (item.str_or("Target","") ?? fail resource_bad()) == dest {
+                            if (item.str_or("Source","") ?? fail resource_bad()).is_empty() { fail Problem { message:"Name the anonymous mount before replacing this container." } }
+                            found = true
+                        }
+                    }
+                }
+                if !found && !inherited_volumes.contains(dest) {
+                    let mode = if m.bool_or("RW",false) ?? fail resource_bad() { "rw" } else { "ro" }
+                    binds.push("$name:$dest:$mode")
+                    host.insert("Binds",std.json.encode(binds))
+                }
+            }
+        }
+    }
+    cfg.insert("HostConfig",resource_json(host))
+    resource_json(cfg)
+}
+// Docker merges image defaults into Config. Remove the inherited entries, not the user's overrides.
+priv fn strip_defaults(mut fields: Map<str,str>, defaults: std.json.Cursor) fails { Problem } {
+    let old = resource_fields(defaults)?
+    for key in ["Cmd","Entrypoint","User","WorkingDir","Healthcheck","Labels","ExposedPorts","Volumes","Env"] {
+        let value = fields.lookup_str(key) ?? continue
+        let base = old.lookup_str(key) ?? continue
+        if value == base { let _ = fields.remove(key.clone()); continue }
+        if base == "null" || value == "null" { continue }
+        if key == "Env" {
+            let inherited = std.json.decode<Vec<str>>(base) ?? fail resource_bad()
+            let keep: Vec<str> = []
+            for env in std.json.decode<Vec<str>>(value) ?? fail resource_bad() {
+                if !inherited.contains(env) { keep.push(env.clone()) }
+            }
+            fields.insert(key.clone(),std.json.encode(keep))
+        } else if key == "Labels" || key == "ExposedPorts" || key == "Volumes" || key == "Healthcheck" {
+            let inherited = resource_fields(std.json.Cursor.new(std.bytes.of_str(base)))?
+            let keep = resource_fields(std.json.Cursor.new(std.bytes.of_str(value)))?
+            for k in inherited.keys() {
+                if inherited.lookup_str(k) == keep.lookup_str(k) { let _ = keep.remove(k.clone()) }
+            }
+            if keep.is_empty() { let _ = fields.remove(key.clone()) } else { fields.insert(key.clone(),resource_json(keep)) }
+        }
+    }
+}
+
+priv fn replacement_body(s: Settings, row: std.json.Cursor, edit: std.json.Cursor, id: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    standalone(row)?
+    let original = row.field("Config") ?? fail resource_bad()
+    let was = original.str_or("Image","") ?? fail resource_bad()
+    let image = row.str_or("Image","") ?? fail resource_bad()
+    let ref = edit.str_or("Image",was) ?? fail resource_bad()
+    if !image_id(image) || !image_ref(ref) { fail resource_bad() }
+    let inherited_volumes: Vec<str> = []
+    let defaults = ""
+    let reply = try engine(s.socket,"/images/$image/json",false)
+    if reply is .Ok(data) {
+        if ref != was || (local_image(s.socket,ref) ?? "") != image {
+            let config = std.json.Cursor.new(data).field("Config") ?? fail resource_bad()
+            defaults = resource_json(resource_fields(config)?)
+            if (config.opt_field("Volumes") ?? fail resource_bad()) is .Some(volumes) {
+                for dest in resource_fields(volumes)?.keys() { inherited_volumes.push(dest.clone()) }
+            }
+        }
+    } else if !s.rest.contains("--keep-defaults") {
+        fail Problem { message:"The original image is unavailable locally. Confirm keeping its merged settings with --keep-defaults." }
+    }
+    let text = revised_config(row,edit,inherited_volumes)?
+    let config = std.json.Cursor.new(std.bytes.of_str(text))
+    let fields = resource_fields(config)?
+    if (config.str_or("Hostname","") ?? fail resource_bad()) == id[0..12] { let _ = fields.remove("Hostname") }
+    if !defaults.is_empty() { strip_defaults(mut fields,std.json.Cursor.new(std.bytes.of_str(defaults)))? }
+    resource_json(fields)
+}

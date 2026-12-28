@@ -1,0 +1,127 @@
+namespace hemodock
+
+priv fn remote_action(socket: str, state: str, name: str, action: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if !valid_name(name,true) || !is_action(action,false) { fail Problem { code: 409, message: SSH_DEPLOY } }
+    let turn = begin_turn(state,"remote-stack",name,action)?
+    let result = try {
+        let found = false
+        for c in records(socket)? {
+            if !belongs(c,name) { continue }
+            found = true
+            let _ = engine(socket,"/containers/${c.id}/$action",true)?
+        }
+        if !found { fail Problem { code: 404, message: "No such stack." } }
+    }
+    end_turn(state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn remote_cli(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, std.json.Bad } {
+    if s.cmd == "deploy" { fail Problem { code: 409, message: SSH_DEPLOY } }
+    let test_only = s.cmd == "server" && s.rest.len() == 2 && s.rest[0] == "test" && s.rest[1] == s.server
+    if !test_only && !(is_list(s.cmd) && s.cmd != "history") && s.cmd != "logs" && !is_action(s.cmd,false) { fail Problem { message: "This command works only on this machine." } }
+    for r in remotes(s.state)? {
+        if r.name != s.server { continue }
+        if !r.enabled && !test_only { fail Problem { message: "Server is turned off." } }
+        let socket = "${s.state}/run/.${random_hex()?[0..12]}.sock"
+        let spec = ssh_spec(s.state,r,socket)?
+        defer forget_socket(socket)
+        let bad = Problem { message: SSH_FAILED }
+        let cmd = task_command(spec)?
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: false }
+        let .Ok(child) = try std.sys.spawn_io(cmd,options) else { fail bad }
+        let c = move child
+        defer std.sys.IoChild.abort(move c)
+        let until = std.sys.Clock.now() + 11000000000
+        while !(std.sys.Fs.exists(socket) ?? fail bad) {
+            if std.sys.Clock.now() >= until { fail bad }
+            let exit = c.wait_within(20000000) ?? fail bad
+            if exit.is_some() {
+                let out = std.bytes.Bytes.new()
+                let _ = try c.read_stdout_within(mut out,0)
+                fail Problem { message: ssh_problem(std.text.from_utf8_lossy(out.view_of())) }
+            }
+        }
+        if test_only {
+            let version = engine(socket,"/version",false)?
+            emit(std.json.encode(std.json.Cursor.new(version).field("Version")?.as_str()?))
+        } else if is_list(s.cmd) {
+            let text = if s.cmd == "stacks" { std.json.encode(remote_stacks(records(socket)?)) } else { listing(socket,s.state,s.cmd)? }
+            if s.json { emit("$text\n") } else { emit(table(s.cmd,text)?) }
+        } else if s.cmd == "logs" { emit(inspect(socket,s.name,true,s.tail,false)?) }
+        else if s.stack { remote_action(socket,s.state,s.name,s.cmd)? }
+        else {
+            let turn = begin_turn(s.state,"remote-container",s.name,s.cmd)?
+            let result = try perform(socket,s.cmd,false,s.name)
+            end_turn(s.state,turn,result.is_ok())?
+            if result is .Err(e) { fail e.clone() }
+        }
+        return
+    }
+    fail Problem { code: 404, message: "No such server." }
+}
+
+priv fn remote_args(args: Vec<str>) -> Remote fails { Usage } {
+    let bad = Usage { message: "server add NAME USER HOST [--port N] [--key PATH] [--socket PATH] [--off] [--fingerprint SHA256:...]" }
+    if args.len() < 4 { fail bad }
+    let r = Remote { name: args[1].clone(), user: args[2].clone(), host: args[3].clone() }
+    let i: u64 = 4
+    while i < args.len() {
+        let opt = args[i].clone()
+        i += 1
+        if opt == "--off" { r.enabled = false; continue }
+        if i == args.len() { fail bad }
+        let v = args[i].clone()
+        i += 1
+        if opt == "--port" { r.port = number(v) }
+        else if opt == "--key" { r.key = v }
+        else if opt == "--socket" { r.socket = v }
+        else if opt == "--fingerprint" { r.fingerprint = v }
+        else { fail bad }
+    }
+    r
+}
+
+priv fn command_servers(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
+    let args = s.rest.clone()
+    let bad = Usage { message: "server list [--json] | add NAME USER HOST | edit NAME USER HOST | remove NAME | test NAME" }
+    if args.is_empty() { fail bad }
+    let action = args[0].clone()
+    if action == "collect" { emit(std.json.encode(collect_server(s.socket)?)); return }
+    if action == "read" && args.len() >= 4 { read_command(s); return }
+    if action == "stack" && args.len() == 3 { remote_action(s.socket,s.state,args[2],args[1])?; return }
+    if action == "list" {
+        let rows = remotes(s.state)?
+        if s.json || args.contains("--json") { emit("${std.json.encode(rows)}\n"); return }
+        for r in rows {
+            let status = if r.enabled { "on" } else { "off" }
+            emit("${r.name}\t${r.user}@${r.host}:${r.port}\t$status\t${r.fingerprint}\n")
+        }
+        return
+    }
+    if args.len() < 2 || !valid_name(args[1],true) { fail bad }
+    let name = args[1].clone()
+    if action == "test" && args.len() == 2 {
+        let cfg = s.clone()
+        cfg.server = name
+        remote_cli(cfg)?
+        return
+    }
+    let r = Remote { name: name.clone(), user: "", host: "" }
+    if action == "add" || action == "edit" || action == "scan" {
+        if args.len() == 3 && args[2] == "--stdin" {
+            let data = std.sys.Stdio.read_all_bytes(8192) ?? fail bad
+            r = std.json.decode<Remote>(data.to_str() ?? fail bad) ?? fail bad
+            if r.name != name { fail bad }
+        } else { r = remote_args(args)? }
+        r.pin = ssh_scan(r)?
+        let digest = ssh_digest(r.pin)?
+        if action == "scan" { emit(std.json.encode(digest)); return }
+        if digest != r.fingerprint { fail Problem { message: "Verify this SSH host key, then repeat with --fingerprint $digest" } }
+    } else if action != "remove" || args.len() != 2 { fail bad }
+    let turn = begin_turn(s.state,"server",name,action)?
+    let result = try save_remote(s.state,action,r)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+    emit("$name: $action succeeded\n")
+}

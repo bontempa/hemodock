@@ -1,0 +1,189 @@
+/// Only server-discovered paths enter the editor. Keep the logical name for Compose and
+/// resolve again just before reading or replacing a file.
+namespace hemodock
+
+const FILE_LIMIT: u64 = 1048576
+
+@derive(std.Json)
+pub struct FileProject {
+    pub name: str
+    pub dir: str
+    pub configs: Vec<str>
+    // Relative entries are editable. Absolute entries belong to Compose alone.
+    pub environment: Option<Vec<str>> = .None
+    pub managed: bool
+    pub active: bool = false
+    pub files: Vec<str> = []
+}
+
+priv fn file_bad() -> Problem { Problem { code: 400, message: "Choose a file from this stack." } }
+priv fn file_io() -> Problem { Problem { message: "Cannot access the stack files. Check the folder and permissions." } }
+priv fn file_changed() -> Problem { Problem { code: 409, message: "This file changed. Copy your edits and reload before saving." } }
+priv fn file_large() -> Problem { Problem { code: 413, message: "Files must be at most 1 MB." } }
+priv fn file_digest(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+priv fn file_root(s: Settings) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = if s.stacks.is_empty() { "${s.state}/stacks" } else { s.stacks.clone() }
+    let dir = std.sys.Fs.resolve(path) ?? fail file_io()
+    if dir == "/" || dir.contains(",") { fail file_bad() }
+    dir
+}
+
+priv fn file_relative(dir: str, path: str) -> str fails { Problem } {
+    let name = path.clone()
+    if path.starts_with("$dir/") { name = path[dir.len()+1..].clone() }
+    while name.starts_with("./") { name = name[2..].clone() }
+    if !valid_target(name) || name.contains("$") || name.contains(",") { fail file_bad() }
+    for part in name.split("/") { if part.is_empty() || part == "." || part == ".." { fail file_bad() } }
+    name
+}
+
+priv fn file_path(dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if file_relative(dir,name)? != name { fail file_bad() }
+    let p = std.sys.Fs.resolve("$dir/$name") ?? fail file_bad()
+    if !p.starts_with("$dir/") { fail Problem { code: 409, message: "A file points outside this stack." } }
+    p
+}
+
+priv fn file_text(bytes: std.bytes.Bytes) -> str fails { Problem } {
+    if bytes.len() > FILE_LIMIT { fail file_large() }
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { fail Problem { code: 422, message: "Expected UTF-8 text." } }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn file_read(dir: str, name: str, optional: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = file_path(dir,name)?
+    if optional && !(std.sys.Fs.exists("$dir/$name") ?? fail file_io()) { return "" }
+    let bad = Problem { code: 409, message: "Expected a readable, regular file in this stack." }
+    let st = std.sys.Fs.stat(path) ?? fail bad
+    if st.kind != .File || st.nlink > 1 { fail bad }
+    if st.len > FILE_LIMIT { fail file_large() }
+    let fd = std.sys.Fs.open(path,.ReadNonBlock) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail bad) != st || (std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}") ?? fail bad) != path { fail bad }
+    file_text(std.sys.Fs.read_regular_bounded_fd(fd,FILE_LIMIT) ?? fail bad)?
+}
+
+priv fn file_index(name: str) -> str { "files-${file_digest(name)[0..48]}" }
+
+priv fn file_remember(s: Settings, p: FileProject) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let saved = p.clone()
+    saved.active = false
+    saved.files = []
+    conf_write(s.state,file_index(p.name),std.json.encode(saved))?
+}
+
+priv fn file_project(s: Settings, name: str, create: bool) -> FileProject needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    if !valid_name(name,true) { fail file_bad() }
+    let rows = records(s.socket)?
+    let root = file_root(s)?
+    let dir = "$root/$name"
+    let p = FileProject { name: name.clone(), dir: dir.clone(), configs: ["compose.yaml"], managed: true }
+    let saved = conf_read(s.state,file_index(name))?
+    let exists = Problem { code: 409, message: "That stack or folder already exists." }
+    if create {
+        for c in rows { if (c.summary.stack ?? "") == name { fail exists } }
+        if !saved.is_empty() || (std.sys.Fs.exists(dir) ?? fail file_io()) { fail exists }
+        return p
+    }
+    if !saved.is_empty() {
+        p = std.json.decode<FileProject>(saved) ?? fail file_io()
+        if p.name != name || (p.managed && p.dir != dir) { fail file_io() }
+    }
+    for c in rows {
+        if (c.summary.stack ?? "") != name { continue }
+        let info = stack_info(rows,name)?
+        if info.deploy_blocked is .Some(_) || c.directory == "/" || c.directory.contains(",") { fail Problem { code: 409, message: "Check this stack’s working folder, file labels and permissions." } }
+        let env: Vec<str> = []
+        for f in env_files(c) {
+            if !valid_target(f) || env.len() >= 32 { fail file_bad() }
+            if f.starts_with("/") && !f.starts_with("${c.directory}/") {
+                if f.contains("/../") || f.contains("/./") || f.contains("//") { fail file_bad() }
+                env.push(f.clone())
+            } else { env.push(file_relative(c.directory,f)?) }
+        }
+        p.environment = .Some(env)
+        p.dir = std.sys.Fs.resolve(c.directory) ?? fail file_io()
+        p.configs = []
+        for f in info.files { p.configs.push(file_relative(c.directory,f)?) }
+        p.active = true
+        p.managed = !saved.is_empty() && p.managed && p.dir == dir
+        break
+    }
+    if !p.active && saved.is_empty() { fail Problem { code: 404, message: "Stack not found." } }
+    if (std.sys.Fs.resolve(p.dir) ?? fail file_io()) != p.dir || p.dir == "/" || p.configs.is_empty() || p.configs.len() > 32 { fail file_bad() }
+    p.files = p.configs.clone()
+    if !p.files.contains(".env") { p.files.push(".env") }
+    for f in p.environment ?? [] {
+        if !f.starts_with("/") && !p.files.contains(f) { p.files.push(f.clone()) }
+    }
+    for f in p.configs {
+        let text = file_read(p.dir,f,false)?
+        let _ = try file_envs(p.dir,text,mut p.files,false)
+    }
+    p
+}
+
+priv fn file_versions_dir(s: Settings, p: FileProject, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let state = std.sys.Fs.resolve(s.state) ?? fail file_io()
+    let dir = "$state/versions/${p.name}/${file_digest("${p.dir}/$name")}"
+    if (std.sys.Fs.resolve(dir) ?? fail file_io()) != dir { fail file_io() }
+    dir
+}
+
+priv fn file_versions(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let ids: Vec<str> = []
+    if std.sys.Fs.exists(dir) ?? fail file_io() {
+        for e in std.sys.Fs.list(dir) ?? fail file_io() {
+            if e.name.len() == 19 && number(e.name) != std.u64.MAX { ids.push(e.name.clone()) }
+        }
+    }
+    ids.sort_by { a,b => b.cmp(a) }
+    ids
+}
+
+priv fn file_backup(dir: str, old: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    private_dir(dir)?
+    let id = "${std.sys.Clock.wall().ns}"
+    let ids = file_versions(dir)?
+    if ids.contains(id) { fail file_io() }
+    write_private("$dir/$id",old)?
+    for i in 0..ids.len() { if i >= 49 { std.sys.Fs.remove("$dir/${ids[i]}") ?? fail file_io() } }
+}
+
+priv fn file_cleanup(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn file_replace(p: FileProject, name: str, old: str, text: str, versions: str) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let path = file_path(p.dir,name)?
+    let parent = std.path.parent(path) ?? fail file_io()
+    let directory = std.sys.Fs.open(parent,.ReadNonBlock) ?? fail file_io()
+    defer std.sys.Fs.close_quiet(move directory)
+    let pinned = "/proc/self/fd/${directory.borrow().raw_fd()}"
+    if (std.sys.Fs.read_link(pinned) ?? fail file_io()) != parent { fail file_changed() }
+    let leaf = path[parent.len()+1..].clone()
+    let scratch = ".save-${random_hex()?}"
+    std.sys.Fs.create_dir_mode("$pinned/$scratch",448) ?? fail file_io()
+    defer file_cleanup("$pinned/$scratch")
+    let temp = "$pinned/$scratch/data"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384) ?? fail file_io()
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str(text)) ?? fail file_io()
+    if std.sys.Fs.exists(path) ?? fail file_io() {
+        let st = std.sys.Fs.stat(path) ?? fail file_io()
+        if (st.mode & 3584) != 0 { fail file_io() }
+        for tool in ["/usr/bin/chown","/usr/bin/chmod"] {
+            let cmd = std.sys.Command { program: tool.clone(), args: ["--reference=$path","--","$parent/$scratch/data"], cwd: "", env: .Some([]), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 5000000000 }
+            if (std.sys.Process.run_status(cmd) ?? fail file_io()).status != .Code(0) { fail Problem { message: "Cannot keep this file’s owner and permissions." } }
+        }
+    }
+    std.sys.Fs.sync(fd,.Stable) ?? fail file_io()
+    if file_read(p.dir,name,true)? != old { fail file_changed() }
+    file_backup(versions,old)?
+    if file_path(p.dir,name)? != path || file_read(p.dir,name,true)? != old { fail file_changed() }
+    if (std.sys.Fs.read_link(pinned) ?? fail file_io()) != parent { fail file_changed() }
+    std.sys.Fs.rename(temp,"$pinned/$leaf") ?? fail file_io()
+}
+priv fn file_external(p: FileProject) -> bool {
+    for f in p.environment ?? [] { if f.starts_with("/") { return true } }
+    false
+}

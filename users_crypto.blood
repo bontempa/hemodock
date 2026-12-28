@@ -1,0 +1,45 @@
+namespace hemodock
+
+priv fn password_hash(password: str, salt: str) -> str fails { Problem } {
+    let hash = std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt), 65536, 3, 1, 32) ?? fail Problem { message: "password hashing failed" }
+    std.enc.hex_str(hash)
+}
+
+priv fn user_stdin() -> str needs { std.sys.Stdio } fails { Problem } {
+    let bad = Problem { message: "pipe a password on standard input" }
+    if std.sys.Stdio.is_tty(0) { fail bad }
+    let input = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut input) ?? fail bad) > 0 { if input.len() > 8192 { fail bad } }
+    let text = input.to_str() ?? fail bad
+    if text.ends_with("\n") { return text[0..text.len()-1].clone() }
+    text
+}
+
+priv fn totp(secret: str, step: u64, digits: u64) -> str {
+    let key = std.enc.base32_decode_vec(std.bytes.of_str(secret), .Standard) ?? return ""
+    let counter: [u8; 8] = [0; 8]
+    let n = step
+    for i in 0..8 { counter[7-i] = (n % 256).to_u8(); n = n / 256 }
+    let tag = std.crypto.hmac_sha1(key, counter)
+    let start = (tag[19] & 15).to_u64()
+    let value = (tag[start] & 127).to_u64()
+    for i in 1..4 { value = 256*value + tag[start+i].to_u64() }
+    let padded = "00000000$value"
+    padded[padded.len()-digits..].clone()
+}
+
+priv fn user_code(mut u: Person, code: str, now: u64) -> bool {
+    if u.secret.is_empty() { return true }
+    if code.len() == 6 {
+        let current = now / 30
+        for step in current-1..current+2 {
+            if step > u.used && same(code, totp(u.secret, step, 6)) { u.used = step; return true }
+        }
+    } else {
+        let hash = fingerprint(code)
+        for i in 0..u.recovery.len() {
+            if same(u.recovery[i], hash) { let _ = u.recovery.try_remove(i); return true }
+        }
+    }
+    false
+}

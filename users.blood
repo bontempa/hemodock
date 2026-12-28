@@ -1,0 +1,225 @@
+namespace hemodock
+
+pub struct UserSession { pub id: str, pub name: str, pub revision: str, pub until: u64, pub peer: str }
+pub struct UserDelay { pub key: str, pub count: u64, pub until: u64 }
+pub struct UserPending {
+    pub id: str
+    pub action: str
+    pub name: str
+    pub peer: str
+    pub until: u64
+    pub revision: str
+    pub salt: str
+    pub key: str = ""
+    pub form: UserForm
+    pub result: str = ""
+    pub ready: bool = false
+}
+
+pub struct UsersState {
+    pub sessions: Vec<UserSession> = []
+    pub pending: Vec<UserPending> = []
+    pub delays: Vec<UserDelay> = []
+    pub job_stacks: Map<str,str> = Map.new()
+}
+
+@derive(std.Json)
+pub struct UserForm {
+    pub name: str = ""
+    pub role: str = "viewer"
+    pub password: str = ""
+    pub current: str = ""
+    pub code: str = ""
+    pub id: str = ""
+    pub stacks: Vec<str> = []
+    pub expires: u64 = 0
+    pub disabled: bool = false
+}
+
+priv fn sees(_s: Server, who: Who, stack: str) -> bool { who.stacks.is_empty() || who.stacks.contains(stack) }
+
+priv fn account(s: Server, req: Request, now: u64) -> Who needs { std.sys.Fs } {
+    if req.bearer.is_empty() && req.cookie.is_empty() { return Who {} }
+    let db = accounts(s.settings.state) ?? return Who {}
+    if !req.bearer.is_empty() {
+        let hash = fingerprint(req.bearer)
+        for k in db.keys {
+            if !same(k.hash,hash) || (k.info.expires != 0 && now >= k.info.expires) { continue }
+            let level = user_level(k.info.role)
+            if k.owner == "admin" { return Who { name: "admin", level, key: true } }
+            let i = user_slot(db,k.owner) ?? continue
+            let p = db.people[i].info
+            if !p.disabled && level <= user_level(p.role) { return Who { name: p.name.clone(), level, stacks: p.stacks.clone(), key: true } }
+        }
+        return Who {}
+    }
+    for x in s.areas.users.sessions {
+        if now >= x.until || !same(x.id,req.cookie) { continue }
+        let i = user_slot(db,x.name) ?? continue
+        let u = db.people[i]
+        if !u.info.disabled && x.revision == u.revision { return Who { name: x.name.clone(), level: user_level(u.info.role), stacks: u.info.stacks.clone() } }
+    }
+    Who {}
+}
+
+priv fn user_touch(s: Server, req: Request, now: u64) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = s.settings.state
+    // "Last used" needs minutes, not seconds. This keeps disk writes out of busy scripts' requests.
+    for k in accounts(dir)?.keys { if same(k.hash,fingerprint(req.bearer)) && now < k.info.last + 300 { return } }
+    let lock = account_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = accounts(dir)?
+    for i in 0..db.keys.len() {
+        if same(db.keys[i].hash,fingerprint(req.bearer)) {
+            if db.keys[i].info.last != now { db.keys[i].info.last = now; save_accounts(dir,db)? }
+            return
+        }
+    }
+    fail Problem { code: 401, message: "sign in" }
+}
+
+priv fn tick_users(mut s: Server, now: u64) {
+    let i = s.areas.users.pending.len()
+    while i > 0 { i -= 1; if s.areas.users.pending[i].until <= now { let _ = s.areas.users.pending.try_remove(i) } }
+    i = s.areas.users.sessions.len()
+    while i > 0 { i -= 1; if s.areas.users.sessions[i].until <= now { let _ = s.areas.users.sessions.try_remove(i) } }
+    i = s.areas.users.delays.len()
+    while i > 0 { i -= 1; if s.areas.users.delays[i].until + 600 <= now { let _ = s.areas.users.delays.try_remove(i) } }
+}
+
+priv fn user_delay(mut state: UsersState, key: str, now: u64, success: bool) {
+    let count: u64 = 1
+    for i in 0..state.delays.len() {
+        if state.delays[i].key != key { continue }
+        count = std.num.min(state.delays[i].count + 1, 8)
+        let _ = state.delays.try_remove(i)
+        break
+    }
+    if success { return }
+    if state.delays.len() >= 4096 { let _ = state.delays.try_remove(0) }
+    // The clock counts whole seconds, so a delay of 1 could end at once. Start at 2, end at 64.
+    let delay: u64 = if count < 3 { 0 } else { 1u64 << (count-2) }
+    state.delays.push(UserDelay { key: key.clone(), count, until: now + delay })
+}
+
+priv fn user_wait(id: str) -> Reply { Reply { status: "202 Accepted", body: "{\"id\":\"$id\"}" } }
+
+priv fn user_proof(action: str) -> bool { action == "login" || action == "password" || action == "confirm" }
+
+priv fn user_hash(mut s: Server, req: Request, db: Accounts, action: str, form: UserForm, now: u64) -> Reply needs { std.sys.Random } fails { Problem } {
+    let name = form.name.clone()
+    let login = action == "login"
+    if user_proof(action) {
+        for d in s.areas.users.delays {
+            if (d.key == "user:$name" || d.key == "ip:${req.peer}") && d.until > now { return refuse(429,"wait a little before trying again") }
+        }
+    }
+    if !login && action != "confirm" && (form.password.len() < 12 || form.password.len() > 512) { return refuse(400,"use a password of 12 to 512 bytes") }
+    let count: u64 = 0
+    for p in s.areas.users.pending {
+        if !p.ready { count += 1 }
+        if user_proof(action) && !p.ready && user_proof(p.action) && (p.name == name || p.peer == req.peer) { return refuse(429,"a sign-in is already in progress") }
+    }
+    if count >= 4 || s.areas.users.pending.len() >= 128 { return refuse(429,"please try again soon") }
+    let id = random_hex()?
+    let salt = random_hex()?
+    let revision = ""
+    if user_slot(db,name) is .Some(i) {
+        revision = db.people[i].revision.clone()
+        if login { salt = db.people[i].salt.clone() }
+    }
+    let pair: Vec<str> = [form.password.clone(),salt.clone()]
+    if action == "password" || action == "confirm" {
+        let i = user_slot(db,name) ?? return refuse(401,"sign in")
+        if form.current.len() > 512 { return refuse(401,"sign in") }
+        pair.push(form.current.clone())
+        pair.push(db.people[i].salt.clone())
+        pair.push(db.people[i].hash.clone())
+        pair.push(action.clone())
+    }
+    let input = std.json.encode(pair)
+    let copy = form.clone()
+    copy.password = ""
+    copy.current = ""
+    let key = if login { "" } else { fingerprint("${req.bearer}:${req.cookie}") }
+    s.areas.users.pending.push(UserPending { id: id.clone(), action: action.clone(), name, peer: req.peer.clone(), until: now+90, revision, salt, form: copy, key })
+    want(mut s,TaskSpec { kind: "users", key: id.clone(), args: ["--state",s.settings.state.clone(),"user","derive"], input, seconds: 45, limit: 256 })
+    user_wait(id)
+}
+
+priv fn done_users(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Clock } {
+    for i in 0..s.areas.users.pending.len() {
+        let p = s.areas.users.pending[i].clone()
+        if !same(p.id,spec.key) { continue }
+        s.areas.users.pending[i].ready = true
+        if ok && (is_container_id(output.trim()) || output == "denied" || output == "verified") { s.areas.users.pending[i].result = output.trim().clone() }
+        if user_proof(p.action) {
+            let now = wall_seconds()
+            user_delay(mut s.areas.users,"user:${p.name}",now,false)
+            user_delay(mut s.areas.users,"ip:${p.peer}",now,false)
+        }
+        return
+    }
+}
+
+priv fn user_finish(mut s: Server, req: Request, mut db: Accounts, id: str, login: bool, now: u64) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let denied = refuse(401,"sign in")
+    for i in 0..s.areas.users.pending.len() {
+        let p = s.areas.users.pending[i].clone()
+        if !same(p.id,id) || p.until <= now || p.peer != req.peer || login != (p.action == "login") { continue }
+        if !login && !same(p.key,fingerprint("${req.bearer}:${req.cookie}")) { continue }
+        if !p.ready { return user_wait(id) }
+        let _ = s.areas.users.pending.try_remove(i)
+        if p.result.is_empty() { return refuse(503,"could not check the password") }
+        let slot = user_slot(db,p.name)
+        if !login {
+            if slot is .Some(j) { if db.people[j].revision != p.revision { return refuse(409,"account changed; try again") } }
+            if user_proof(p.action) {
+                let j = slot ?? return denied
+                if req.who.name != p.name || p.result == "denied" || !user_code(mut db.people[j],p.form.code,now) {
+                    user_audit(s.settings.state,req.who.name,req.peer,p.action,p.name,"failed")
+                    return denied
+                }
+                if p.action == "confirm" {
+                    let reply = user_enroll(mut s,mut db,j,p.form,req,now)?
+                    if reply.status != "200 OK" { return reply }
+                    user_delay(mut s.areas.users,"user:${p.name}",now,true)
+                    user_delay(mut s.areas.users,"ip:${p.peer}",now,true)
+                    return reply
+                }
+                user_delay(mut s.areas.users,"user:${p.name}",now,true)
+                user_delay(mut s.areas.users,"ip:${p.peer}",now,true)
+            } else if !may(s,req,ADMIN) || !req.who.stacks.is_empty() { return refuse(403,"administrator required") }
+            return user_change(s.settings.state,mut db,p.action,p.form,p.salt,p.result,req.who.name,req.peer)?
+        }
+        if slot is .Some(j) {
+            if same(p.result,db.people[j].hash) && !db.people[j].info.disabled && p.revision == db.people[j].revision && user_code(mut db.people[j],p.form.code,now) {
+                let cookie = random_hex()?
+                db.people[j].info.last = now
+                save_accounts(s.settings.state,db)?
+                if s.areas.users.sessions.len() >= 128 { let _ = s.areas.users.sessions.try_remove(0) }
+                s.areas.users.sessions.push(UserSession { id: cookie.clone(), name: p.name.clone(), revision: p.revision.clone(), peer: p.peer.clone(), until: now+43200 })
+                user_delay(mut s.areas.users,"user:${p.name}",now,true)
+                user_delay(mut s.areas.users,"ip:${p.peer}",now,true)
+                user_audit(s.settings.state,p.name,p.peer,"sign-in","account","ok")
+                return set_cookie(cookie,s.settings.secure)
+            }
+        }
+        user_audit(s.settings.state,if user_name(p.name) { p.name.clone() } else { "unknown" },p.peer,"sign-in","account","failed")
+        return denied
+    }
+    denied
+}
+
+priv fn user_login(mut s: Server, req: Request, body: str, now: u64) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let form = std.json.decode<UserForm>(body) ?? return refuse(401,"sign in")
+    if !form.id.is_empty() {
+        let lock = account_lock(s.settings.state)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let db = accounts(s.settings.state)?
+        return user_finish(mut s,req,mut db,form.id,true,now)?
+    }
+    if form.name.is_empty() || form.name.len() > 128 || form.password.len() > 512 { return refuse(401,"sign in") }
+    let db = accounts(s.settings.state)?
+    user_hash(mut s,req,db,"login",form,now)?
+}

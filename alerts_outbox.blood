@@ -1,0 +1,112 @@
+/// The same private rename commits the incident transition and all deliveries.
+/// Keep only the destination fingerprint, never a second copy of credentials.
+namespace hemodock
+
+@derive(std.Json)
+pub struct AlertDelivery {
+    pub channel: str
+    pub destination: str
+    pub incident: str
+    pub message: str
+    pub created: u64
+    pub next: u64 = 0
+    pub delay: u64 = 2
+    pub opening: bool
+    pub closed: bool = false
+}
+
+@derive(std.Json)
+pub struct AlertLedger {
+    pub incidents: Vec<AlertIncident>
+    pub pending: Vec<AlertDelivery> = []
+    pub dropped: u64 = 0
+}
+
+priv fn alert_ledger(state: str) -> AlertLedger needs { std.sys.Fs } fails { Problem } {
+    let raw = conf_read(state,"alert-incidents")?
+    let bad = Problem { message: "Cannot read incident history and waiting messages." }
+    if raw.is_empty() { return AlertLedger { incidents: [] } }
+    if raw.trim().starts_with("[") { return AlertLedger { incidents: std.json.decode<Vec<AlertIncident>>(raw) ?? fail bad } }
+    std.json.decode<AlertLedger>(raw) ?? fail bad
+}
+
+priv fn alert_store(state: str, ledger: AlertLedger) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let text = std.json.encode(ledger)
+    if text.len() > 8388608 { fail Problem { message: "Alert history is full." } }
+    conf_write(state,"alert-incidents",text)?
+}
+
+priv fn alert_enqueue(mut ledger: AlertLedger, c: AlertChannel, x: AlertIncident, msg: str, now: u64) {
+    let incident = fingerprint("${x.rule}:${x.kind}:${x.target}:${x.since}")
+    let destination = fingerprint(std.json.encode(c))
+    let opening = x.ended == 0 && !msg.starts_with("Reminder")
+    for i in 0..ledger.pending.len() {
+        let p = ledger.pending[i].clone()
+        if p.destination != destination || p.incident != incident { continue }
+        // Collapse a pending opening and recovery. If the opening is in flight,
+        // its receipt will decide between the summary and an ordinary all-clear.
+        if x.ended != 0 { ledger.pending[i].closed = true }
+        return
+    }
+    if msg.is_empty() { return }
+    if ledger.pending.len() >= 4096 { ledger.dropped = now; return }
+    ledger.pending.push(AlertDelivery { channel: c.name.clone(), destination, incident, message: msg.clone(), created: now, opening })
+}
+
+priv fn alert_delivery_text(p: AlertDelivery) -> str {
+    if !p.closed { return p.message.clone() }
+    if p.opening { return "Occurred and cleared — ${p.message}" }
+    if p.message.starts_with("Reminder — ") { return "All clear — ${p.message[13..]}" }
+    p.message.clone()
+}
+
+priv fn alert_dispatch(mut s: Server, b: AlertBook, now: u64) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let ledger = alert_ledger(s.settings.state)?
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    let changed = false
+    while i < ledger.pending.len() {
+        let p = ledger.pending[i].clone()
+        let key = "send-${p.channel}"
+        if seen.contains(p.channel) || is_running(s,"alerts",key) { i += 1; continue }
+        let keep = false
+        for c in b.channels {
+            if c.name != p.channel || p.destination != fingerprint(std.json.encode(c)) || now >= p.created+86400 { continue }
+            keep = true
+            seen.push(c.name.clone())
+            let recovering = false
+            for x in ledger.incidents {
+                if x.quiet != 0 && x.ended == 0 && p.incident == fingerprint("${x.rule}:${x.kind}:${x.target}:${x.since}") { recovering = true; break }
+            }
+            if !recovering && now >= p.next && now >= b.muted {
+                alert_queue(mut s,AlertMail { channel: c.clone(), message: alert_delivery_text(p), queued: true },key)
+            }
+            break
+        }
+        if keep { i += 1; continue }
+        if now >= p.created+86400 { ledger.dropped = now }
+        let _ = ledger.pending.try_remove(i)
+        changed = true
+    }
+    if changed { alert_store(s.settings.state,ledger)? }
+}
+
+priv fn alert_receipt(state: str, spec: TaskSpec, ok: bool, now: u64) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let ledger = alert_ledger(state)?
+    let sent = std.json.decode<AlertMail>(spec.input) ?? fail Problem { message: "Invalid delivery receipt." }
+    for i in 0..ledger.pending.len() {
+        let p = ledger.pending[i].clone()
+        if p.channel != sent.channel.name { continue }
+        if !ok {
+            ledger.pending[i].next = now+p.delay
+            ledger.pending[i].delay = std.num.min(3600,p.delay*2)
+        } else if p.closed && sent.message == p.message {
+            ledger.pending[i].message = if p.opening { "All clear — ${p.message}" } else { alert_delivery_text(p) }
+            ledger.pending[i].opening = false
+            ledger.pending[i].closed = false
+            ledger.pending[i].next = 0
+        } else { let _ = ledger.pending.try_remove(i) }
+        alert_store(state,ledger)?
+        return
+    }
+}

@@ -1,0 +1,120 @@
+/// Only remove an exact tag we created, and only while it still refers to
+/// the recorded image. Unknown tags (including older installations) stay put.
+namespace hemodock
+
+@derive(std.Json)
+pub struct UpdateBackup {
+    pub name: str
+    pub tag: str
+    pub id: str
+}
+
+priv fn update_tag_id(s: Settings, tag: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let id = update_run(s,["image","ls","--quiet","--no-trunc",tag.clone()],15)?
+    id.trim().clone()
+}
+
+priv fn update_keep(s: Settings, mut b: UpdateBook, r: UpdateRow) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let prefix = "${update_repo(r.image)}:hemodock-previous-"
+    for x in b.backups {
+        if x.name == r.name && x.id == r.id && x.tag.starts_with(prefix) && update_tag_id(s,x.tag)? == x.id { return }
+    }
+    let tag = "$prefix${random_hex()?}"
+    let bad = Problem { message: "Could not verify the backup image tag." }
+    if !update_tag_id(s,tag)?.is_empty() { fail bad }
+    let _ = update_run(s,["tag",r.id.clone(),tag.clone()],20)?
+    if update_tag_id(s,tag)? != r.id { fail bad }
+    b.backups.push(UpdateBackup { name: r.name.clone(), tag, id: r.id.clone() })
+    update_save(s.state,b)?
+}
+
+priv fn update_trim(s: Settings, mut b: UpdateBook, r: UpdateRow) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let i = b.backups.len()
+    while i > 0 {
+        i -= 1
+        let x = b.backups[i].clone()
+        if x.name != r.name || x.id == r.id || !update_digest(x.id) { continue }
+        let parts = x.tag.split(":hemodock-previous-")
+        if parts.len() != 2 || !update_ref(parts[0]) || !is_container_id(parts[1]) { continue }
+        let id = update_tag_id(s,x.tag) ?? continue
+        if id == x.id {
+            let rows = records(s.socket) ?? return
+            let used = false
+            for c in rows { if c.image_id == id || c.summary.image == x.tag { used = true; break } }
+            if used { continue }
+            if (update_tag_id(s,x.tag) ?? continue) != id { continue }
+            let _ = update_run(s,["image","rm",x.tag.clone()],30) ?? continue
+        }
+        // A missing or repointed tag is no longer ours.
+        let _ = b.backups.try_remove(i)
+    }
+}
+
+priv fn update_resolve_pending(s: Settings, mut b: UpdateBook, expected: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    if b.pending.is_empty() || b.history.is_empty() { fail Problem { message: "No interrupted update to resolve." } }
+    let n = b.history.len()-1
+    let h = b.history[n].clone()
+    if !expected.is_empty() && expected != fingerprint(std.json.encode(h)) { fail Problem { message: "The interrupted update changed. Review it again." } }
+    let before = h.before.clone()
+    if b.pending != before.name || !valid_name(before.name,false) || !update_ref(before.image) || !update_digest(before.id) { fail Problem { message: "Invalid recovery record." } }
+    if !before.stack && (std.sys.Fs.exists(swap_path(s.state,before.name)) ?? fail swap_error()) {
+        fail Problem { message:"Run container recover ${before.name} first, then update resolve." }
+    }
+    let rows = records(s.socket)?
+    let observed = "Container missing"
+    let result = "Needs attention"
+    let current = before.clone()
+    for c in rows {
+        if c.summary.name != before.name { continue }
+        let actual = update_local(s.socket,c) ?? fail Problem { message: "Cannot inspect the interrupted container and image." }
+        observed = "${actual.id} · ${clean(c.summary.health ?? c.summary.state,false)}"
+        if actual.image != before.image || actual.target != before.target || actual.service != before.service || c.oneoff || c.summary.state != "running" { break }
+        let old = actual.id == before.id
+        if !old && actual.id != h.after.id { break }
+        current = if old { before.clone() } else { h.after.clone() }
+        current.container = actual.container.clone()
+        let tagged = update_tag_id(s,before.image)?
+        if tagged != actual.id {
+            if !tagged.is_empty() && tagged != before.id && tagged != h.after.id {
+                // A pull may have finished just before the receipt was flushed.
+                let data = update_run(s,["image","inspect","--format","{{json .}}",before.image.clone()],20)?
+                let r = UpdateRow { name: before.name.clone(), target: before.target.clone(), image: before.image.clone() }
+                update_image(mut r,std.bytes.of_str(data)) ?? break
+                if !update_digest(before.digest) || r.old != before.digest { break }
+            }
+            let _ = update_run(s,["tag",actual.id.clone(),before.image.clone()],20)?
+            if update_tag_id(s,before.image)? != actual.id { fail Problem { message: "Cannot verify the restored image tag." } }
+        }
+        let expected_group = current.clone()
+        expected_group.container = before.container.clone()
+        if (update_ready(s,expected_group,rows,!old && h.result == "Checking health") ?? .None) is .Some(healthy) {
+            current.dependents = healthy.dependents.clone()
+            if old { result = "Still on the old image" } else {
+                current.state = "current"; current.digest = actual.old.clone()
+                result = "Updated"
+                b.history[n].after = current.clone()
+            }
+        }
+        break
+    }
+    if result != "Updated" {
+        current.blocked = true
+        current.reason = "Interrupted update. Review the container and check again."
+        if result == "Needs attention" { current.state = "unknown" }
+        if update_digest(before.digest) && !b.bad.contains(before.digest) { b.bad.push(before.digest.clone()) }
+    }
+    // Close only this worker's abandoned claim. Never guess by stack or time.
+    if !b.claim.is_empty() {
+        for line in audit(s.state,false)?.lines() {
+            let fields = line.split(" ")
+            if fields.len() == 7 && fields[1] == "claimed=1" && fields[5] == "update" && fingerprint(fields[0]) == b.claim {
+                complete(s.state,fields[0],result == "Updated" && fields[4] != "rollback",1)?
+            }
+        }
+    }
+    b.history[n].observed = observed.clone()
+    update_point(mut b,current,result)
+    if result == "Updated" { update_trim(s,mut b,before) }
+    update_save(s.state,b)?
+    emit("${before.name}: $result · $observed. No containers restarted.\n")
+}

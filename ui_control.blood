@@ -1,0 +1,101 @@
+namespace hemodock
+
+const UI_CONTROL: str = r##"<style>
+.hd-tools{display:flex;flex-wrap:wrap;align-items:center;gap:9px}
+.hd-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+.hd-grid .card,.hd-block{padding:18px;display:grid;gap:12px;justify-items:start;align-content:start;overflow-wrap:anywhere}
+.hd-form form{grid-template-columns:repeat(auto-fit,minmax(min(342px,100%),1fr))}
+.hd-form :is(h2,p,.buttons){grid-column:1/-1}
+.hd-form .field{align-content:start;min-width:0}
+.hd-form .field textarea{min-height:72px}
+.hd-block small,.kit p,.kit .field span{overflow-wrap:anywhere}
+.hd-block{min-width:0}
+</style><script>
+(() => {
+  const {el,button,api,job,dialog,can,toast} = HD;
+  const change = (action,name,values={}) => job('/api/control/'+action,{name,...values});
+  const lines = s => s ? s.split('\n') : [];
+  function edit(name,config={},id='',running=false,missing=false) {
+    const host = config.HostConfig || {}, values = {...config,...host}, fields = [], read = {}, original = {};
+    function field(key,label,type='text',help='',value=values[key],parse=x=>x,extra={}) {
+      original[key] = type==='checkbox' ? !!value : String(value ?? '');
+      fields.push({name:key,label,type,help,value:original[key],...extra});
+      read[key]=parse;
+    }
+    if(!id) field('name','Container name','text','',name,undefined,{required:true});
+    field('Image','Image','text','Use a local image, or pull it first.',values.Image,undefined,{required:true});
+    field('NetworkMode','Network','text','Network name, bridge, none or host. Changing it replaces all connections.');
+    field('RestartPolicy','Restart','select','',host.RestartPolicy?.Name || 'no',Name=>({Name}),{options:['no','always','unless-stopped','on-failure']});
+    for(const [k,l,h] of [['Cmd','Command','One argument per line, starting with the program.'],['Entrypoint','Entrypoint','One argument per line.'],['Env','Environment','One NAME=value per line. Values are private.'],['Binds','Volumes and bind mounts','One per line: volume:/data or /host/path:/data:ro.'],['CapAdd','Add capabilities','One per line.'],['CapDrop','Drop capabilities','One per line.']])
+      field(k,l,'textarea',h,(values[k]||[]).join('\n'),lines);
+    function json(k,l,h,empty={}) {field(k,l,'textarea',h,values[k]?JSON.stringify(values[k],null,2):'',s=>{
+      try{return s?JSON.parse(s):empty}catch{throw Error('Check the JSON in '+l+'.')}
+    });}
+    json('Labels','Labels','Example: {"team":"home"}');
+    json('PortBindings','Published ports','Example: {"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}');
+    json('Mounts','Additional mounts','Example: [{"Type":"volume","Source":"photos","Target":"/data"}]',[]);
+    json('Devices','Devices','Example: [{"PathOnHost":"/dev/video0","PathInContainer":"/dev/video0","CgroupPermissions":"rwm"}]',[]);
+    json('Healthcheck','Health check','Example: {"Test":["CMD","true"],"Interval":30000000000}. Times are in nanoseconds.',{Test:['NONE']});
+    field('User','User');field('WorkingDir','Working folder');
+    for(const [key,label,scale] of [['Memory','Memory limit (MiB)',1048576],['NanoCpus','CPU limit (cores)',1e9]])
+      field(key,label,'text','0 means no limit.',(values[key]||0)/scale,s=>{
+        const n=Math.round(Number(s)*scale);if(!Number.isSafeInteger(n)||n<0)throw Error('Check '+label);return n;
+      });
+    field('Privileged','Privileged','checkbox','Grants broad access to this machine.');
+    if(id&&!running)fields.unshift({name:'start',type:'checkbox',label:'Start after saving'});
+    if(id&&missing)fields.unshift({name:'keepDefaults',type:'checkbox',required:true,label:'Keep the current settings, including old image defaults',help:'The original image is no longer available locally. Check the command, environment and other settings before continuing.'});
+    const form=dialog({title:id?'Edit and recreate '+name:'New container',wide:true,fields,
+      note:id?(running?'The replacement must pass its health check or stay running for 10 seconds. ':'The replacement stays stopped unless you choose to start it. ')+'Files outside mounts are lost. Changing the image replaces its inherited defaults.':'The container will start immediately.',
+      accept:id?'Replace container':'Create and start',danger:!!id,run(v){
+        const config={}, host={};
+        for(const k of Object.keys(read)) if(k!=='name' && v[k]!==original[k]) {
+          const dst=['Image','Cmd','Entrypoint','Env','Labels','Healthcheck','User','WorkingDir'].includes(k)?config:host;
+          dst[k]=read[k](v[k]);
+        }
+        if(host.PortBindings) config.ExposedPorts=Object.fromEntries(Object.keys(host.PortBindings).map(k=>[k,{}]));
+        if(Object.keys(host).length)config.HostConfig=host;
+        if(!Object.keys(config).length)throw Error('Change a setting first.');
+        return change(id?'recreate':'create',name||v.name,{config,id,start:!!v.start,keepDefaults:!!v.keepDefaults});
+      }});
+    form.dialog.classList.add('hd-form');
+  }
+  function controls(root,c) {
+    if(!c)return;
+    const name=c.name, box=el('div','','hd-block'), actions=el('div','','hd-tools');root.append(box);box.append(el('h3',name),actions);
+    if(can('act')) {
+      const pause=c.state==='paused'?'unpause':'pause';
+      if(['paused','running'].includes(c.state))actions.append(button(HD.cap(pause),()=>change(pause,name).catch(e=>toast(e.message,true))));
+      if(c.state==='running')actions.append(button('Send signal',()=>dialog({title:'Send signal to '+name,fields:[{name:'value',label:'Signal',value:'SIGTERM',required:true}],note:'Some signals immediately stop the container.',danger:true,accept:'Send',run:v=>change('kill',name,v)})));
+    }
+    if(!can('manage')) {box.append(el('p','Editing requires management access.'));return;}
+    if(c.stack)box.append(el('p','Use the stack editor for '+c.stack+'.'));
+    else actions.append(button('Edit and recreate',async()=>{
+      try{const x=await api('/api/control/config/'+encodeURIComponent(name)); edit(name,x.config,x.id,x.running,x.missing)}catch(e){toast(e.message,true)}
+    },'primary'));
+    actions.append(button('Rename',()=>dialog({title:'Rename '+name,fields:[{name:'value',label:'New name',required:true}],run:v=>change('rename',name,v)})),
+      button('Remove',()=>dialog({title:'Remove '+name+'?',danger:true,accept:'Remove',note:'Files inside the container will be lost. Named volumes are kept.',fields:[{name:'force',label:'Force removal even if running',type:'checkbox'},{name:'volumes',label:'Also delete anonymous volumes and their data',type:'checkbox'}],run:v=>change('rm',name,v)}),'danger'));
+  }
+  function bulk(){
+    const names=(HD.data.containers||[]).map(c=>c.name), options=['start','stop','restart'];if(can('manage')) options.push('rm');
+    dialog({title:'Manage several containers',fields:[{name:'action',type:'select',label:'Action',options:options.map(a=>[a,a==='rm'?'Remove stopped containers':HD.cap(a)])},...names.map((label,i)=>({label,name:'n'+i,type:'checkbox'}))],accept:'Review',run(v){
+      const selected=names.filter((_,i)=>v['n'+i]);if(!selected.length)throw Error('Choose at least one container.');
+      const label=v.action==='rm'?'Remove':HD.cap(v.action);
+      HD.confirm(label+' selected containers?',selected.join(', ')+(v.action==='rm'?'. Files outside mounts will be lost. Volumes are kept.':''),label,()=>change(v.action,selected[0],{others:selected.slice(1)}));
+    }});
+  }
+  HD.addTab({title:'Configure',render:controls});
+  HD.hooks.containerAction.push({title:'Configure',icon:'more',run(c){
+    const body=el('div');controls(body,c);body.append(button('Manage several',bulk));
+    const d=dialog({title:'Container actions',body,accept:'Done',run(){}});for(const b of body.querySelectorAll('button'))b.type='button';
+  }});
+  HD.recoveryButtons=async root=>{
+    try{
+      const names=await api('/api/control/pending');
+      for(const name of names)root.append(button('Recover '+name,()=>HD.confirm('Recover '+name+'?',
+        'Restore the original container and remove the unfinished replacement. A completed replacement is kept if the original was already removed.',
+        'Recover',()=>change('recover',name))));
+    }catch(e){root.append(el('p',e.message))}
+  };
+  HD.newContainer=()=>edit('');HD.bulkContainers=bulk;
+})();
+</script>"##

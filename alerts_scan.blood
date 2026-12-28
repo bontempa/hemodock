@@ -1,0 +1,82 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct AlertRow {
+    pub id: str
+    pub name: str
+    pub stack: str
+    pub unhealthy: bool
+    pub running: bool
+    pub off: bool
+    pub exited: bool
+    pub stopped: bool = false
+    pub crash: bool = false
+    pub death: u64 = 0
+    pub counter: Option<u64> = .None
+    pub starts: Vec<u64> = []
+    pub confirmed: Vec<u64> = []
+}
+
+@derive(std.Json)
+pub struct AlertSample {
+    pub rows: Vec<AlertRow> = []
+    pub disk: Option<u64> = .None
+    pub history: Option<Vec<Event>> = .None
+    pub events: bool = false
+    pub online: bool = false
+}
+
+priv fn alert_rows(body: [u8]) -> Vec<AlertRow> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(body)
+    let rows: Vec<AlertRow> = []
+    while list.next_elem()? is .Some(c) {
+        let id = c.field("Id")?.as_str()?
+        let name = own_name(c,id)?
+        if !is_container_id(id) || !valid_name(name,false) { continue }
+        let off = false
+        if c.opt_field("Labels")? is .Some(labels) { off = labels.str_or("hemodock.alerts","")? == "off" }
+        let stack = label(c,"project")? ?? ""
+        let state = c.field("State")?.as_str()?
+        let status = c.str_or("Status","")?
+        rows.push(AlertRow { id, name, stack: if valid_name(stack,true) { stack } else { "" }, off, running: state == "running", exited: state == "exited" || state == "dead", unhealthy: health(c,status) == .Some("unhealthy") })
+    }
+    rows
+}
+
+priv fn alert_disk(socket: str) -> Option<u64> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let info = engine(socket,"/info",false) ?? return .None
+    let dir = std.json.Cursor.new(info).str_or("DockerRootDir","") ?? return .None
+    if !dir.starts_with("/") || !valid_target(dir) { return .None }
+    let result = std.sys.Process.run_status(command("df",["-P","--",dir],socket,3000000000,"")) ?? return .None
+    if result.status != .Code(0) { return .None }
+    for field in std.text.split_whitespace(result.stdout) {
+        if field.ends_with("%") && field.len() > 1 {
+            let used = number(field[0..field.len()-1])
+            if used <= 100 { return .Some(used) }
+        }
+    }
+    .None
+}
+
+priv fn alert_scan(s: Settings, events: bool, disk: bool) -> AlertSample needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, Journal } {
+    let sample = AlertSample {}
+    if (try read_history(s.state,"")) is .Ok(raw) { sample.history = .Some(std.json.decode<Vec<Event>>(raw) ?? return sample) }
+    let data = engine(s.socket,"/containers/json?all=1",false) ?? return sample
+    sample.rows = alert_rows(data) ?? return sample
+    sample.online = true
+    if disk { sample.disk = alert_disk(s.socket) }
+    if events {
+        let b = alert_decode(conf_read(s.state,"alert") ?? return sample) ?? return sample
+        for i in 0..sample.rows.len() {
+            let row = sample.rows[i].clone()
+            if row.off { continue }
+            for rule in b.rules {
+                if !rule.enabled || rule.kind != "restart" || !alert_scope(rule,row.name,row.stack) { continue }
+                let info = engine(s.socket,"/containers/${row.id}/json",false) ?? break
+                sample.rows[i].counter = .Some(std.json.Cursor.new(info).u64_or("RestartCount",0) ?? break)
+                break
+            }
+        }
+    }
+    sample
+}

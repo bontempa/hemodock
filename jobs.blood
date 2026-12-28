@@ -1,0 +1,187 @@
+/// Recorded actions started by the server. Each is a detached child running the matching command,
+/// so the page, schedules and the terminal share one code path.
+namespace hemodock
+
+const JOB_LIMIT: u64 = 4
+
+@derive(std.Json)
+pub struct Job {
+    pub id: u64
+    pub action: str
+    pub kind: str
+    pub target: str
+    pub state: str
+    pub started: u64
+    pub seconds: u64
+    pub output: str
+    pub server: str = ""
+    pub source: str = "web"
+    pub by: str = ""
+}
+
+/// `args` is the exact command line after the global options. Put secrets in `input`.
+pub struct JobSpec {
+    pub kind: str
+    pub target: str
+    pub action: str
+    pub args: Vec<str>
+    pub input: str = ""
+    pub server: str = ""
+    pub source: str = "web"
+    pub by: str = ""
+    pub peer: str = ""
+    pub container_id: str = ""
+    pub stack: str = ""
+}
+
+pub struct Server {
+    pub settings: Settings
+    pub host: str
+    pub token: str
+    pub samples: Map<str, History> = Map.new()
+    pub feed: FeedCache = FeedCache {}
+    pub telemetry: Telemetry = Telemetry {}
+    pub cores: u64 = 1
+    pub memory: u64 = 0
+    pub sessions: Vec<Session> = []
+    pub jobs: Vec<Job> = []
+    pub next_job: u64 = 1
+    pub wants: Vec<TaskSpec> = []
+    pub running: Vec<str> = []
+    pub inputs: Vec<Input> = []
+    pub kills: Vec<str> = []
+    pub outbox: Vec<Frame> = []
+    pub topics: Vec<Topic> = []
+    pub areas: Areas = Areas {}
+}
+
+priv fn detach(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move slot {
+        .None => ()
+        .Some(c) => {
+            let result = std.sys.IoChild.detach(move c)
+            match move result {
+                .Ok(_) => ()
+                .Err(std.sys.IoDetachError { child, error: _ }) => { let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown }
+            }
+        }
+    }
+}
+
+/// Records the action, queues the child and answers 202 with the job. Follow it at `/api/jobs`,
+/// or live on the stream topic `job-ID`.
+priv fn start_job(mut s: Server, j: JobSpec) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    let active: u64 = 0
+    for x in s.jobs {
+        if x.state != "running" { continue }
+        if !timed_waiting(x) { active += 1 }
+        if x.kind == j.kind && x.target == j.target && x.server == j.server { return refuse(409, "an action on ${j.target} is already running") }
+    }
+    if active >= JOB_LIMIT { return refuse(409, "too many actions are running; wait for one to finish") }
+    let socket = if j.server.is_empty() { s.settings.socket.clone() } else { server_socket(s, j.server)? }
+    let ticket = random_hex()?
+    let kind = if j.server.is_empty() { j.kind.clone() } else { remote_kind(j.kind) }
+    reserve(s.settings.state, ticket, attempt(j.action, kind, j.target, j.source), false)?
+    let args: Vec<str> = ["--socket", socket.clone(), "--state", s.settings.state.clone()]
+    for a in j.args { args.push(a.clone()) }
+    let id = s.next_job
+    s.next_job += 1
+    let job = Job { id, action: j.action.clone(), kind: j.kind.clone(), target: j.target.clone(), state: "running", started: wall_seconds(), seconds: 0, output: ""
+        server: j.server.clone(), source: j.source.clone(), by: j.by.clone() }
+    s.jobs.push(job.clone())
+    if !j.stack.is_empty() { s.areas.users.job_stacks.insert("$id",j.stack.clone()) }
+    if s.jobs.len() > 50 {
+        for i in 0..s.jobs.len() {
+            if s.jobs[i].state == "running" { continue }
+            let _ = s.areas.users.job_stacks.remove("${s.jobs[i].id}")
+            let _ = s.jobs.try_remove(i)
+            break
+        }
+    }
+    user_audit(s.settings.state,j.by,j.peer,j.action,j.target,"started")
+    want(mut s, TaskSpec { kind: "job", key: "$id", args, input: j.input.clone(), socket, seconds: 0, topic: "job-$id", env: ["HEMODOCK_TICKET=$ticket", "HEMODOCK_CONTAINER_ID=${j.container_id}", "HEMODOCK_REMOTE=${j.server}"] })
+    publish(mut s, "events", "job", std.json.encode(job))
+    Reply { status: "202 Accepted", body: std.json.encode(job) }
+}
+
+priv fn job_at(s: Server, key: str) -> Option<u64> {
+    for i in 0..s.jobs.len() { if "${s.jobs[i].id}" == key { return .Some(i) } }
+    .None
+}
+
+priv fn job_output(mut s: Server, key: str, text: str) {
+    let .Some(i) = job_at(s, key) else { return }
+    let output = s.jobs[i].output.clone()
+    output.push(clean(text, true))
+    s.jobs[i].output = tail_output(output)
+}
+
+priv fn job_done(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Clock, std.sys.Fs, Journal } {
+    let .Some(i) = job_at(s, spec.key) else { return }
+    s.jobs[i].state = if ok { "ok" } else { "failed" }
+    s.jobs[i].seconds = elapsed(s.jobs[i].started)
+    if s.jobs[i].output.is_empty() { s.jobs[i].output = clean(output, true) }
+    // A child that never claimed its ticket did nothing, so the attempt is closed as failed.
+    if !ok && !spec.env.is_empty() { let _ = try complete(s.settings.state, spec.env[0][16..], false, 0) }
+    let job = s.jobs[i].clone()
+    user_audit(s.settings.state,job.by,"",job.action,job.target,job.state)
+    publish(mut s, "events", "job", std.json.encode(job))
+}
+
+/// The newest job, with its running time brought up to date.
+priv fn latest_job(s: Server, who: Who) -> Option<Job> needs { std.sys.Clock } {
+    let all = job_list(s,who)
+    for j in all { if j.state == "running" { return .Some(j.clone()) } }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Newest first.
+priv fn job_list(s: Server, who: Who) -> Vec<Job> needs { std.sys.Clock } {
+    let out: Vec<Job> = []
+    let i = s.jobs.len()
+    while i > 0 {
+        i -= 1
+        if !user_job(s,who,s.jobs[i]) { continue }
+        let j = s.jobs[i].clone()
+        if j.state == "running" { j.seconds = elapsed(j.started) }
+        out.push(j)
+    }
+    out
+}
+
+/// Start, stop, restart or deploy something that exists now.
+priv fn launch(mut s: Server, req: Request, stack: bool, name: str, action: str) -> Reply needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    if gate(s, req, ACT) is .Some(no) { return no.clone() }
+    if stack && !sees(s,req.who,name) { return refuse(404,"no such stack") }
+    let kind = if stack { "stack" } else { "container" }
+    // A limited account must not learn about actions on containers it cannot see.
+    let open = stack || req.who.stacks.is_empty()
+    for x in s.jobs {
+        if open && x.state == "running" && x.kind == kind && x.target == name && x.server == req.server { return refuse(409,"an action on $name is already running") }
+    }
+    for key in s.areas.servers.pending.keys() {
+        let p = s.areas.servers.pending.get(key) ?? continue
+        if p.job is .Some(x) && open && x.kind == kind && x.target == name && x.server == req.server { return refuse(409,"an action on $name is already running") }
+    }
+    let remote = stack && !req.server.is_empty()
+    if remote && action == "deploy" { return refuse(409,SSH_DEPLOY) }
+    let args: Vec<str> = []
+    if remote { args.push("server") }
+    if stack { args.push("stack") }
+    args.push(action.clone())
+    args.push(name.clone())
+    let job = JobSpec { kind: kind.clone(), target: name.clone(), action: action.clone(), args, server: req.server.clone(), by: req.who.name.clone(), peer: req.peer.clone() }
+    park_read(mut s,req,if remote { "remote-stack" } else { kind.clone() },name,action,"",.Some(job))?
+}
+
+priv fn tail_output(text: str) -> str {
+    if text.len() <= 65536 { return text.clone() }
+    let start = text.len()-65536
+    while start < text.len() && (text.byte(start) & 192) == 128 { start += 1 }
+    text[start..].clone()
+}
+
+priv fn unregister(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    // A closed pipe may have already disappeared from epoll.
+    std.sys.Poll.deregister(mut poll, fd) ?? return
+}

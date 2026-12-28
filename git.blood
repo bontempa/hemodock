@@ -1,0 +1,233 @@
+/// Git source API, CLI, signed push notifications and scheduled checks.
+namespace hemodock
+
+pub struct GitState {
+    pub next: Map<str,u64> = Map.new()
+    pub last: Map<str,u64> = Map.new()
+    pub seen: Map<str,str> = Map.new()
+    pub scan: u64 = 0
+}
+
+priv fn git_list(state: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let out: Vec<GitSource> = []
+    for r in git_catalog(state)? { out.push(r.source.clone()) }
+    std.json.encode(out)
+}
+
+priv fn git_input() -> str needs { std.sys.Stdio } fails { Problem } {
+    let bytes = std.sys.Stdio.read_all_bytes(16384) ?? fail git_bad()
+    bytes.to_str() ?? fail git_bad()
+}
+
+priv fn git_apply(s: Settings, action: str, name: str, body: str, revision: str, version: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let state = s.state.clone()
+    let lock = std.sys.Fs.lock_path_within("$state/git-source-$name",std.time.nanos(0)) ?? fail Problem { message: "Another operation is using this source." }
+    defer std.sys.Fs.Lock.release(move lock)
+    let r = git_find(state,name)?
+    if (action == "add") != r.id.is_empty() || (!version.is_empty() && version != r.secret) { fail Problem { message: "The source changed. Refresh and try again." } }
+    let old = r.secret.clone()
+    if action == "add" || action == "edit" || action == "remove" {
+        if action != "remove" {
+            let keys = git_keys(state,r)?
+            git_edit(mut r,mut keys,body,true) ?? fail git_bad()
+            if action == "add" { git_attach(state,mut r)? }
+            r.secret = random_hex()?[0..40].clone()
+            conf_write(state,"git-key-${r.secret}",std.json.encode(keys))?
+        }
+        if action == "remove" { git_remember(state,r)? }
+        git_save(state,r,action == "remove")?
+        if !old.is_empty() { conf_write(state,"git-key-$old","{}")? }
+        emit("$name: $action succeeded\n")
+        return
+    }
+    if action == "hook" {
+        if r.deliveries.contains(body) { return }
+        r.deliveries.push(body.clone())
+        while r.deliveries.len() > 128 { let _ = r.deliveries.try_remove(0) }
+        git_save(state,r,false)?
+    }
+    let repo = git_repo(state,r,git_keys(state,r)?)?
+    repo.confirm = (action == "deploy" || action == "rollback") && body == "confirm"
+    let id = revision.clone()
+    if action == "rollback" && id.is_empty() {
+        let at: u64 = if r.source.failed { 0 } else { 1 }
+        id = r.source.history.get_cloned(at) ?? fail Problem { message: "No earlier deployment to restore." }
+    }
+    let config = r.source.clone()
+    if action == "rollback" {
+        for saved in r.releases {
+            if saved.id != id { continue }
+            r.source.folder = saved.folder.clone(); r.source.file = saved.file.clone(); r.source.env = saved.env.clone()
+            break
+        }
+    }
+    if action == "deploy" { r.source.failed = true }
+    let result = try git_work(repo,s.socket,mut r.source,action,id)
+    if result.is_ok() && (action == "deploy" || action == "rollback" || config.deployed != r.source.deployed) {
+        let releases: Vec<GitRelease> = [GitRelease { id: r.source.deployed.clone(), folder: r.source.folder.clone(), file: r.source.file.clone(), env: r.source.env.clone() }]
+        for saved in r.releases { if saved.id != r.source.deployed && releases.len() < 20 { releases.push(saved.clone()) } }
+        r.releases = releases
+    }
+    r.source.file = config.file.clone(); r.source.folder = config.folder.clone(); r.source.env = config.env.clone()
+    if result is .Err(e) { r.source.error = e.message.clone() }
+    else { r.source.error = "" }
+    git_save(state,r,false)?
+    if result is .Err(e) { fail e.clone() }
+}
+
+const GIT_HELP: str = """
+    git list | diff NAME | check NAME | remove NAME | deploy NAME [FULL_COMMIT] | rollback NAME [FULL_COMMIT]
+    Append --confirm-replace to deploy or rollback only to take over an existing Compose project.
+    git add|edit NAME URL [BRANCH [FOLDER [FILE]]] or git add|edit NAME < settings.json
+    JSON: url, branch, folder, file, env (absolute path), minutes (0 disables polling), auto (boolean).
+    Send token (HTTPS), key (SSH key path) or secret (webhook, 32+ characters) only via stdin.
+    Use clear:true to forget credentials or disable:true to turn off the webhook.
+    """
+
+priv fn command_git(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, Journal } fails { Problem, Usage } {
+    if !s.server.is_empty() { fail Problem { message: "Git runs on this machine only." } }
+    let a = s.rest.clone()
+    let bad = Usage { message: GIT_HELP }
+    if a.is_empty() || a[0] == "--help" { emit(GIT_HELP); return }
+    let action = a[0].clone()
+    if action == "list" && (a.len() == 1 || (a.len() == 2 && a[1] == "--json")) { emit("${git_list(s.state)?}\n"); return }
+    if a.len() < 2 || !valid_name(a[1],true) { fail bad }
+    let name = a[1].clone()
+    if action == "diff" && a.len() == 2 {
+        let r = git_find(s.state,name)?
+        if r.source.head.is_empty() { fail Problem { message: "Run git check first." } }
+        emit(clean("${r.source.head}\n${r.source.commits}${r.source.files}",true))
+        return
+    }
+    let body = ""
+    let revision = ""
+    let version = ""
+    if std.sys.Env.var_non_empty("HEMODOCK_TICKET") is .Some(_) {
+        if a.len() != 4 { fail bad }
+        version = a[2].clone(); revision = a[3].clone()
+        if action == "add" || action == "edit" || action == "hook" || action == "deploy" || action == "rollback" { body = git_input()? }
+    } else if action == "add" || action == "edit" {
+        if a.len() == 2 { body = git_input()? }
+        else {
+            if a.len() > 6 { fail bad }
+            body = "{\"url\":${std.json.encode(a[2])}"
+            let fields: Vec<str> = ["branch","folder","file"]
+            for i in 3..a.len() { body.push(",\"${fields[i-3]}\":${std.json.encode(a[i])}") }
+            body.push("}")
+        }
+    } else if action == "deploy" || action == "rollback" {
+        let size = a.len()
+        if a[size-1] == "--confirm-replace" { size -= 1; body = "confirm" }
+        if size > 3 { fail bad }
+        if size == 3 { revision = a[2].clone() }
+    } else if (action != "check" && action != "remove") || a.len() != 2 { fail bad }
+    if !revision.is_empty() && !git_sha(revision) { fail git_bad() }
+    let turn = begin_turn(s.state,"git",name,action)?
+    let result = try git_apply(s,action,name,body,revision,version)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn git_job(mut s: Server, r: GitRecord, action: str, input: str, revision: str, by: str, peer: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    let name = r.source.name.clone()
+    let source = if action == "hook" { "webhook" } else if action == "poll" { "poll" } else { "web" }
+    start_job(mut s,JobSpec { kind: "git", target: name.clone(), action: action.clone(), source, by: by.clone(), peer: peer.clone(), input: input.clone(),
+        args: ["git",action.clone(),name,r.secret.clone(),revision.clone()] })?
+}
+
+priv fn route_git(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, Journal } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Git runs on this machine only.") }
+    if parts.len() == 3 && !req.post { return Reply { body: git_list(s.settings.state)? } }
+    if parts.len() != 5 { return refuse(404,"not found") }
+    let action = parts[4].clone()
+    let edit = action == "add" || action == "edit"
+    if gate(s,req,if edit || action == "remove" { MANAGE } else if action == "diff" { SEE } else { ACT }) is .Some(no) { return no.clone() }
+    let name = segment(parts[3],true)?
+    let r = git_find(s.settings.state,name)?
+    if action == "add" && !r.id.is_empty() { return refuse(409,"That source already exists.") }
+    if action != "add" && r.id.is_empty() { return refuse(404,"Unknown source.") }
+    if !req.post && action == "diff" { return Reply { body: std.json.encode(r.source) } }
+    if !req.post { return refuse(405,"Use POST.") }
+    if body.len() > 16384 { return refuse(413,"Settings too large.") }
+    let id = ""
+    let input = ""
+    if edit {
+        input = body.clone()
+        let check = r.clone()
+        let k = git_keys(s.settings.state,r)?
+        git_edit(mut check,mut k,body,may(s,req,ADMIN)) catch {
+            std.json.Bad { .. } => return refuse(400,"Invalid Git settings.")
+            _ => ?
+        }
+    } else if action == "deploy" || action == "rollback" {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+        cursor.skip_value() ?? return refuse(400,"Invalid deployment request.")
+        if !cursor.at_end() || !body.trim().starts_with("{") { return refuse(400,"Invalid deployment request.") }
+        id = std.json.Cursor.new(std.bytes.of_str(body)).str_or("commit","") ?? return refuse(400,"Use the full commit ID.")
+        if std.json.Cursor.new(std.bytes.of_str(body)).bool_or("confirm_replace",false) ?? return refuse(400,"Invalid confirmation.") {
+            if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+            input = "confirm"
+        }
+        if !id.is_empty() && !git_sha(id) { return refuse(400,"Use the full commit ID.") }
+        if action == "rollback" && !id.is_empty() && !r.source.history.contains(id) { return refuse(400,"Choose a deployed commit.") }
+    } else if action != "check" && action != "remove" { return refuse(404,"not found") }
+    git_job(mut s,r,action,input,id,req.who.name,req.peer)?
+}
+
+priv fn git_signed(req: Request, secret: str, body: str) -> bool {
+    let mac = std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret),std.bytes.of_str(body)))
+    let github = same(req.headers.lookup_str("x-hub-signature-256") ?? "","sha256=$mac")
+    let gitea = same(req.headers.lookup_str("x-gitea-signature") ?? "",mac)
+    let forge = same(req.headers.lookup_str("x-forgejo-signature") ?? "",mac)
+    let lab = same(req.headers.lookup_str("x-gitlab-token") ?? "",secret)
+    !secret.is_empty() && (github || gitea || forge || lab)
+}
+
+priv fn hook(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, Journal } fails { Problem } {
+    let no = refuse(403,"Invalid webhook.")
+    if !req.post || parts.len() != 4 || parts[2] != "git" || !valid_name(parts[3],true) || !req.server.is_empty() { return no }
+    let name = parts[3].clone()
+    let r = git_find(s.settings.state,name) ?? return no
+    let k = git_keys(s.settings.state,r) ?? return no
+    if !git_signed(req,k.hook,body) || !permitted(s.settings,ACT) { return no }
+    let ignored = Reply { status: "202 Accepted", body: "{}" }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    cursor.skip_value() ?? return refuse(400,"Invalid push.")
+    if !cursor.at_end() { return refuse(400,"Invalid push.") }
+    let branch = std.json.Cursor.new(std.bytes.of_str(body)).str_or("ref","") ?? return refuse(400,"Invalid push.")
+    if branch != "refs/heads/${r.source.branch}" { return ignored }
+    // Delivery headers are not signed. Deduplicate the signed bytes, including across restarts.
+    let digest = fingerprint(body)
+    if r.deliveries.contains(digest) || (s.areas.git.seen.lookup_str(name) ?? "") == digest { return ignored }
+    let now = wall_seconds()
+    if now < (s.areas.git.last.lookup_str(name) ?? 0) + 10 { return refuse(429,"Wait before sending another push.") }
+    let reply = git_job(mut s,r,"hook",digest,"","",req.peer)?
+    if reply.status != "202 Accepted" { return reply }
+    s.areas.git.seen.insert(name.clone(),digest)
+    s.areas.git.last.insert(name,now)
+    ignored
+}
+
+priv fn tick_git(mut s: Server, now: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, Journal } {
+    if !permitted(s.settings,ACT) || now < s.areas.git.scan { return }
+    s.areas.git.scan = now + 3
+    let rows = git_catalog(s.settings.state) ?? return
+    for r in rows {
+        let x = r.source.clone()
+        if x.minutes == 0 { continue }
+        let due = s.areas.git.next.lookup_str(r.secret) ?? 0
+        if due == 0 {
+            let jitter = (std.sys.Random.bytes(1) ?? return)[0].to_u64() % 13
+            let start = if x.checked == 0 { now } else { x.checked + x.minutes * 60 }
+            s.areas.git.next.insert(r.secret.clone(),std.num.max(start,now) + jitter)
+            continue
+        }
+        if now < due || now < x.checked + x.minutes * 60 { continue }
+        let reply = git_job(mut s,r,"poll","","","","") ?? continue
+        if reply.status == "202 Accepted" { s.areas.git.next.insert(r.secret.clone(),now + x.minutes * 60 + now % 13) }
+    }
+}
+
+// Polls, hooks and user actions all use the shared job completion handler.
+priv fn done_git(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) {}

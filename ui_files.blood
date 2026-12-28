@@ -1,0 +1,292 @@
+namespace hemodock
+
+const UI_FILES: str = r##"<style>
+.file-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.file-bar>*{max-width:100%}
+.file-bar .current{color:var(--blue);border-color:var(--blue)}
+.file-editor{position:relative;height:clamp(300px,53dvh,820px);overflow:hidden;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.file-editor:focus-within{border-color:var(--blue)}
+.file-editor :is(pre,textarea){position:absolute;inset:0;margin:0;border:0;border-radius:0;padding:14px 14px 14px 5em;white-space:pre;overflow:hidden;overflow-wrap:normal;font:14px/22px ui-monospace,monospace;tab-size:2;background:none;color:var(--text);font-variant-ligatures:none}
+.file-editor textarea{overflow:auto;color:transparent;caret-color:var(--text);resize:none;width:100%;height:100%;outline:none}
+.file-editor textarea::selection{background:color-mix(in srgb,var(--blue) 30%,transparent)}
+.file-editor pre.numbers{width:4em;padding:14px 9px;text-align:right;color:var(--dim);background:var(--raised);pointer-events:none}
+.file-editor .key{color:var(--cyan)}.file-editor .comment{color:var(--dim)}
+.file-diff{overflow:auto;max-height:50dvh;font:13px/1.6 ui-monospace,monospace;background:var(--bg);padding:12px}
+.file-diff .added{color:var(--green)}.file-diff .removed{color:var(--red)}
+@media(max-width:600px){.file-editor :is(pre,textarea){font-size:13px;padding-left:4em}.file-editor pre.numbers{width:3.4em}.file-bar button{padding-inline:10px}}
+</style><script>
+(() => {
+  'use strict';
+  const {el,button,api,label,dialog,head} = HD;
+  const sleep = () => new Promise(r => setTimeout(r,250));
+  const bar = (...nodes) => { const box = el('div','','file-bar'); box.append(...nodes); return box; };
+  let current, dirty = false;
+  const discard = () => !dirty || confirm('Discard unsaved changes?');
+  addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+  // The shell's handler removes the editor, so ask before forwarding the event.
+  const navigate = window.onhashchange;
+  window.onhashchange = function(e) {
+    if (current && !discard()) { history.replaceState(null,'',e.oldURL); return; }
+    dirty=false;
+    navigate.call(window,e);
+  };
+  function convert(line) {
+    const args = [];
+    let quote = '', part = '', active = false;
+    for (let i=0; i<line.length; i++) {
+      const c = line[i];
+      if (c==='\\' && quote!=="'") {
+        if (++i===line.length) throw Error('Complete the command first.');
+        if (line[i]!=='\n') { part+=line[i]; active=true; }
+      } else if (quote) { if (c===quote) quote=''; else part+=c; }
+      else if (c==='"' || c==="'") { quote=c; active=true; }
+      else if (/\s/.test(c)) { if (active) args.push(part); part=''; active=false; }
+      else { part+=c; active=true; }
+    }
+    if (quote) throw Error('Close the quotation marks first.');
+    if (active) args.push(part);
+    if (args.shift()!=='docker' || args.shift()!=='run') throw Error('Start with docker run.');
+    const flags = new Map(Object.entries({name:'container_name',p:'ports',publish:'ports',volume:'volumes',v:'volumes',e:'environment',env:'environment',restart:'restart',network:'networks',net:'networks',l:'labels',label:'labels',user:'user',u:'user',device:'devices','cap-add':'cap_add',memory:'mem_limit',m:'mem_limit',cpus:'cpus',entrypoint:'entrypoint',i:'stdin_open',interactive:'stdin_open',t:'tty',tty:'tty',privileged:'privileged'}));
+    const service = {image:''}, unknown = [], extra = [];
+    while (args[0]?.startsWith('-')) {
+      const opt=args.shift();
+      if (opt==='--') break;
+      if (/^-[dit]+$/.test(opt)) { if (opt.includes('i')) service.stdin_open=true; if (opt.includes('t')) service.tty=true; continue; }
+      if (opt==='--detach') continue;
+      const m=opt.match(/^--([^=]+)(?:=(.*))?$/) || opt.match(/^-([a-z])(?:=?(.+))?$/);
+      const key=m && flags.get(m[1]);
+      if (!key) { unknown.push(opt.split('=')[0]); continue; }
+      if (['privileged','stdin_open','tty'].includes(key)) { service[key]=m[2]!=='false'; continue; }
+      const value=m[2] ?? args.shift();
+      if (value==null) throw Error('Missing a value for '+opt);
+      if (key==='networks' && /^(none|host|container:)/.test(value)) service.network_mode=value;
+      else if (['ports','volumes','environment','labels','devices','cap_add','networks'].includes(key)) {
+        (service[key]??=[]).push(value);
+        if (key==='networks') extra.push(['networks',value]);
+        if (key==='volumes' && /^[\w.-]+:/.test(value)) extra.push(['volumes',value.split(':')[0]]);
+      } else service[key]=key==='entrypoint'?[value]:value;
+    }
+    if (!args.length) throw Error('Include an image name.');
+    service.image=args.shift();
+    if (args.length) service.command=args;
+    const yaml = ['services:','  app:'];
+    for (const [key,v] of Object.entries(service)) yaml.push(`    ${key}: ${JSON.stringify(v).replaceAll('$','$$$$')}`);
+    for (const kind of ['networks','volumes']) {
+      const keys = new Set(extra.filter(x=>x[0]===kind).map(x=>x[1]));
+      if (keys.size) yaml.push(kind+':',...[...keys].map(k=>'  '+JSON.stringify(k)+': {external: true}'));
+    }
+    return {text:yaml.join('\n')+'\n',unknown};
+  }
+  function editor(area) {
+    const wrap=el('div','','file-editor'), paint=el('pre'), nums=el('pre','','numbers');
+    for (const n of [paint,nums]) n.setAttribute('aria-hidden','true');
+    Object.assign(area,{wrap:'off',spellcheck:false,autocomplete:'off',autocapitalize:'off'});
+    wrap.append(paint,area,nums);
+    function scroll() { nums.scrollTop=paint.scrollTop=area.scrollTop; paint.scrollLeft=area.scrollLeft; }
+    area.onscroll=scroll;
+    function draw() {
+      const lines=area.value.split('\n'), frag=document.createDocumentFragment();
+      nums.textContent=lines.map((_,i)=>i+1).join('\n')+'\n\n';
+      if (lines.length>5000) frag.append(area.value+'\n\n');
+      else for (const line of lines) {
+        const m=line.match(/^(\s*[\w.-]+\s*[:=]|\s*#.*)/);
+        if (m) frag.append(el('span',m[0],m[0].includes('#')?'comment':'key'));
+        frag.append(line.slice(m?.[0].length||0)+'\n');
+      }
+      frag.append('\n'); paint.replaceChildren(frag); scroll();
+    }
+    return {wrap,draw};
+  }
+  function difference(now,then) {
+    const a=now.split('\n'), b=then.split('\n'), out=el('pre','','file-diff');
+    label(out,'Current file compared with the selected version'); out.tabIndex=0;
+    if (now===then) { out.append('No differences.'); return out; }
+    out.append('--- Current\n+++ Selected version\n');
+    // Cap both matrix memory and DOM size. Large inputs get one bounded-cost replacement.
+    const width=b.length+1, cells=(a.length+1)*width;
+    if (cells>2000000 || a.length+b.length>10000) {
+      let i=0,j=0;
+      while (i<a.length && i<b.length && a[i]===b[i]) i++;
+      while (j<a.length-i && j<b.length-i && a.at(-1-j)===b.at(-1-j)) j++;
+      out.append(`@@ -${i+1},${a.length-i-j} +${i+1},${b.length-i-j} @@\n`);
+      for (const [lines,sign,cls] of [[a,'-','removed'],[b,'+','added']]) {
+        const changed=lines.slice(i,lines.length-j);
+        if (changed.length) out.append(el('span',sign+changed.join('\n'+sign)+'\n',cls));
+      }
+      return out;
+    }
+    const lcs=new Uint16Array(cells), rows=[], hunks=[];
+    for (let i=a.length-1;i>=0;i--) for (let j=b.length-1;j>=0;j--) {
+      const k=i*width+j;
+      lcs[k]=a[i]===b[j]?1+lcs[k+width+1]:Math.max(lcs[k+width],lcs[k+1]);
+    }
+    let i=0,j=0;
+    while (i<a.length || j<b.length) {
+      const k=i*width+j, row={i,j};
+      if (a[i]===b[j]) { row.sign=' '; row.line=a[i++]; j++; }
+      else {
+        if (j===b.length || (i<a.length && lcs[k+width]>=lcs[k+1])) { row.sign='-';row.line=a[i++]; }
+        else { row.sign='+';row.line=b[j++]; }
+        const start=Math.max(0,rows.length-3), end=rows.length+4;
+        if (hunks.length && hunks.at(-1).end>=start) hunks.at(-1).end=end;
+        else hunks.push({start,end});
+      }
+      rows.push(row);
+    }
+    rows.push({i,j});
+    for (const {start,end} of hunks) {
+      const from=rows[start],to=rows[Math.min(end,rows.length-1)];
+      const minus=to.i-from.i,plus=to.j-from.j;
+      out.append(`@@ -${from.i+(minus?1:0)},${minus} +${from.j+(plus?1:0)},${plus} @@\n`);
+      for (const {sign,line} of rows.slice(start,Math.min(end,rows.length-1))) {
+        out.append(el('span',sign+line+'\n',sign==='+'?'added':sign==='-'?'removed':''));
+      }
+    }
+    return out;
+  }
+  let deployFailure=null;
+  async function render(root,parts,initial) {
+    dirty=false;
+    const token=current={}, live=()=>current===token && HD.signed && !HD.server;
+    root.replaceChildren();
+    if (HD.server) return head(root,'Compose','Choose this machine to edit files.');
+    if (!HD.data.stacks) return;
+    const manage=HD.can('manage'), stack=parts[0], fresh=stack==='+';
+    const open=n=>HD.go('files/'+n);
+    const tools=manage && !fresh?[button('New stack',()=>open('+'),'primary')]:[];
+    const status=el('p','','dim'); status.setAttribute('role','status');
+    const report=(s,bad=false)=>{ status.textContent=s; status.className=bad?'hot':'dim'; };
+    const safe=fn=>async()=>{ try { await fn(); } catch(e) {report(e.message,true);} };
+    if (!stack) {
+      head(root,'Compose','Open a stack to see its files.',...tools); root.append(status);
+      return safe(async()=>{
+        const saved=await api('/api/files'); if (!live()) return;
+        const names=[...new Set([...saved,...HD.data.stacks.map(x=>x.name)])].sort();
+        root.append(HD.table({columns:[{title:'Stack',get:n=>button(n,()=>open(n))},{title:'Status',get:n=>HD.data.stacks.find(x=>x.name===n)?.state||'Down'}],rows:names,key:n=>n,empty:'No stacks yet.'}));
+      })();
+    }
+    if (!fresh && !/^[a-z0-9][a-z0-9_-]*$/.test(stack)) return head(root,'Invalid stack name');
+    head(root,fresh?'New stack':stack,'Compose',button('All stacks',()=>HD.go('files')),...tools);
+    root.append(status);
+    if (!manage && fresh) return report('You need permission to manage stacks.',true);
+    const name=el('input'); label(name,'Stack name'); name.placeholder='Stack name'; name.maxLength=128;
+    const prefix='/api/files/'+stack, tabs=bar(), area=el('textarea'), {wrap,draw}=editor(area);
+    let info, file, baseline='', sha='', busy=false;
+    const url=(op,v='')=>`${prefix}/${op}?id=${file.id}`+(v?'&version='+v:'');
+    const refresh=()=>render(root,parts,file?.id);
+    const lock=v=>{busy=v;area.readOnly=v;name.disabled=v;for(const b of root.querySelectorAll('button'))b.disabled=v;};
+    async function select(item) {
+      if (busy || !discard()) return;
+      lock(true);
+      try {
+        const data=await api(`${prefix}/show?id=${item.id}`); if (!live()) return;
+        file=item; sha=data.sha; label(area,file.name); area.value=data.text; baseline=area.value; dirty=false;
+        for(const b of tabs.children) { b.classList.toggle('current',b.textContent===item.name); b.setAttribute('aria-pressed',String(b.textContent===item.name)); }
+        draw();report('Tab inserts two spaces. Ctrl or ⌘ + S saves.');
+      } finally {lock(false);}
+    }
+    async function action(op,body,version) {
+      if (busy || !live()) return;
+      const target=fresh?name.value.trim():stack;
+      if (!/^[a-z0-9][a-z0-9_-]{0,127}$/.test(target)) throw Error('Use lowercase letters, numbers, underscores or dashes. Start with a letter or number.');
+      const path=fresh?`/api/files/${target}/${op}`:url(op,version);
+      lock(true);
+      try {
+        report('Checking…');
+        if (op.startsWith('check')) {
+          const {key}=await api(path,body);
+          while (live()) {
+            await sleep(); const res=await api(`/api/files/${target}/result?key=${key}`);
+            if (res.ok) {report('Compose check passed.');break;}
+          }
+          return;
+        }
+        const task=await HD.job(path,body); report('Waiting for the action to finish…');
+        while (live()) {
+          await sleep(); const job=(await api('/api/jobs')).find(x=>x.id===task.id);
+          if (!job) throw Error('Check the action history.');
+          if (job.state==='running') continue;
+          if (!live()) return;
+          if (job.state!=='ok') {
+            if (!job.output.startsWith('Saved.')) throw Error(job.output||'Action failed.');
+            const cause=job.output.replace(/^Saved\.\s*(hemodock:\s*)?/,'').trim();
+            deployFailure={target,message:'Saved, but the deployment failed. '+cause};
+          }
+          dirty=false;
+          if (fresh) open(target);
+          else if (op==='delete') HD.go('files');
+          else await refresh();
+          return;
+        }
+      } finally {lock(false);}
+    }
+    const save=safe(()=>action(fresh?'create':'save',{text:area.value,sha}));
+    area.oninput=()=>{dirty=area.value!==baseline; draw(); report(dirty?'Unsaved changes':'No changes');};
+    area.onkeydown=e=>{
+      if (busy) return;
+      if (e.key==='Tab' && !e.shiftKey) { e.preventDefault();area.setRangeText('  ',area.selectionStart,area.selectionEnd,'end');area.oninput(); }
+      if ((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='s') {e.preventDefault();save();}
+    };
+    const versions=safe(async()=>{
+      if (dirty) throw Error('Save or discard your changes before restoring a version.');
+      const list=await api(url('versions')); if (!live()) return;
+      if (!list.length) return report('No previous versions yet.');
+      const body=el('div'); let request=0;
+      const {inputs,dialog:d}=dialog({title:'Versions · '+file.name,wide:true,body,fields:[{type:'select',name:'version',label:'Saved before',options:list.map(id=>[id,new Date(Number(id)/1e6).toLocaleString()])}],accept:'Restore version',run:({version})=>action('restore',{sha},version)});
+      const go=d.querySelector('button.primary');
+      inputs.version.onchange=async()=>{
+        const id=++request; go.disabled=true;
+        try {
+          const past=await api(url('show',inputs.version.value)); if (id!==request) return;
+          body.replaceChildren(difference(baseline,past.text));go.disabled=false;
+        } catch(e) { body.textContent=e.message; }
+      };inputs.version.onchange();
+    });
+    const convertRun=()=>dialog({title:'Convert a docker run command',note:'This replaces the editor text. It does not run the command.',fields:[{name:'line',label:'Command',type:'textarea',required:true}],accept:'Convert',run:({line})=>{
+      const result=convert(line); area.value=result.text;area.oninput();
+      if(result.unknown.length) report('Not converted: '+result.unknown.join(', ')+'. Review the image and options.',true);
+    }});
+    await safe(async()=>{
+      if (fresh) {
+        const box=el('label','','field');box.append(el('span','Stack name'),name);root.append(box);
+        label(area,'compose.yaml');area.value=baseline='services:\n  web:\n    image: nginx:alpine\n    ports:\n      - "8080:80"\n';draw(); report('Write your Compose file or convert a docker run command.');
+      } else {
+        info=await api(prefix); if (!live()) return;
+        if (deployFailure?.target===stack) {
+          const alert=el('p',deployFailure.message,'hot');alert.setAttribute('role','alert');
+          root.append(alert);deployFailure=null;
+        }
+        if (info.external_env) root.append(el('p','Compose also uses an environment file outside this folder. It cannot be opened here.','dim'));
+        for (const item of info.files) tabs.append(manage?button(item.name,safe(()=>select(item))):el('span',item.name));
+        root.append(tabs);
+        if (!manage) return report('You need permission to manage stacks to open these files.');
+        await select(info.files.find(x=>x.id===initial)||info.files[0]); if (!live()) return;
+      }
+      const actions=bar(button('Check',safe(()=>action(fresh?'check-new':'check',{text:area.value,sha}))),button(fresh?'Create stack':'Save',save,'primary'),button('Save and deploy',()=>HD.dialog({title:'Save and deploy?',note:'Docker will start or replace containers using these files.',accept:'Deploy',run:()=>action(fresh?'create-deploy':'deploy',{text:area.value,sha})})));
+      if (!fresh) actions.append(button('Versions',versions));
+      if(fresh || file===info?.files[0]) actions.append(button('Convert docker run',convertRun));
+      root.append(wrap,actions,status);
+      if (info?.active) actions.append(button('Take down',safe(async()=>{
+        if (dirty) throw Error('Save your changes first.');
+        let invalid=false;
+        try {await action('check',{text:baseline,sha});}
+        catch (e) { invalid=true;report(e.message,true); }
+        const names=await api(prefix+'/volumes');if(!live())return;
+        const note=invalid?'The files did not pass validation. Remove every container with this project label using Docker instead? The files will be kept.':'Remove containers and the stack network. Keep the files.';
+        dialog({title:'Take down '+stack+'?',note,danger:true,fields:names.length?[{type:'checkbox',name:'remove',label:'Also delete volumes: '+names.join(', ')},{name:'confirm',label:'To delete volumes, type delete'}]:[],accept:invalid?'Take down anyway':'Take down',run:v=>{if(v.remove&&v.confirm!=='delete')throw Error('Type delete to confirm.');return action('down',{volumes:v.remove?names:undefined,confirm:v.remove?'delete':undefined,confirm_invalid:invalid?stack:''})}});
+      })));
+      else if (info?.managed) actions.append(button('Delete folder',()=>HD.confirm('Delete '+stack+'?',`Remove the managed folder and its files: ${info.files.map(x=>x.name).join(', ')}. Saved versions are kept.`,'Delete folder',()=>action('delete',{confirm:stack}))));
+    })();
+  }
+  HD.hooks.stackAction.push({icon:'files',title:'Edit',when:()=>HD.can('manage')&&!HD.server,run:x=>HD.go('files/'+x.name)});
+  let rootNode,route,access;
+  function mount(root,parts) { rootNode=root;route=parts;access=HD.data.manage_allowed;render(root,parts); }
+  HD.addView({id:'files',title:'Compose',path:'M4 4h9M4 4v16h16v-9M9 15l1-4 9-9 3 3-9 9-4 1z',render:mount,
+    update(){ if (access!==HD.data.manage_allowed) mount(rootNode,route); },
+    leave(){ current=null;dirty=false;rootNode=null; }
+  });
+  new MutationObserver(()=>{
+    if (!HD.signed && rootNode) {current=null;dirty=false;access=undefined;rootNode.replaceChildren();document.querySelectorAll('dialog.kit').forEach(d=>d.close());}
+  }).observe(HD.$('app'),{attributes:true,attributeFilter:['hidden']});
+})();
+</script>"##

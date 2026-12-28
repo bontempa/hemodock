@@ -1,0 +1,57 @@
+/// Small private settings files, one JSON document each, under `<state>/conf`.
+/// They are readable by people, easy to back up and replaced in one step.
+namespace hemodock
+
+priv fn conf_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+/// The stored text, or "" when nothing was saved yet. Any other fault is an error, so a damaged or
+/// unreadable file is never mistaken for an empty one.
+priv fn conf_read(state: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "could not read the $name settings" }
+    if !conf_name(name) { fail bad }
+    let path = "$state/conf/$name.json"
+    if !(std.sys.Fs.exists(path) ?? fail bad) { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 8388608) ?? fail bad
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { fail bad }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn conf_write(state: str, name: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let bad = Problem { message: "could not save the $name settings" }
+    if !conf_name(name) { fail bad }
+    private_dir("$state/conf")?
+    write_private("$state/conf/$name.json", text) ?? fail bad
+}
+
+/// Creates a folder only this account can open.
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "could not create $path" }
+    if std.sys.Fs.exists(path) ?? fail bad { return }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail bad }
+    std.sys.Fs.create_dir_mode(path, 448) ?? fail bad
+}
+
+/// Replaces a file in one step with mode 0600 and flushes it first.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let bad = Problem { message: "could not write $path" }
+    let temp = "$path.${random_hex()?[0..12]}.tmp"
+    let done = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.rename(temp, path)?
+    }
+    if !done.is_ok() {
+        std.sys.Fs.remove(temp) ?? fail bad
+        fail bad
+    }
+}

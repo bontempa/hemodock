@@ -1,0 +1,261 @@
+/// Background children. The poll loop never waits for Docker, git or the network: it starts this
+/// same binary (or a named program), reads its output as it arrives and hands the result back.
+namespace hemodock
+
+const TASK_LIMIT: u64 = 48
+const TASK_TOKEN: u64 = 4611686018427387904
+const TOPIC_BYTES: u64 = 262144
+
+pub struct TaskSpec {
+    /// The area that owns the result. `task_done` in areas.blood dispatches on it.
+    pub kind: str
+    /// Unique with `kind`: while one is waiting or running, another request for the same pair is dropped.
+    pub key: str = ""
+    /// Empty runs this binary.
+    pub program: str = ""
+    pub args: Vec<str> = []
+    /// Extra `NAME=value` pairs. Put secrets here or in `input`, never in `args`.
+    pub env: Vec<str> = []
+    pub input: str = ""
+    /// Keeps stdin open for `send_input`.
+    pub interactive: bool = false
+    /// Deadline in seconds; 0 means none.
+    pub seconds: u64 = 60
+    /// The last bytes of output kept for `task_done`.
+    pub limit: u64 = 1048576
+    /// Forward output to `/api/stream` readers of this topic.
+    pub topic: str = ""
+    /// End the child once nobody has read its topic for ten seconds.
+    pub ephemeral: bool = false
+    /// Docker socket passed to the child as DOCKER_HOST.
+    pub socket: str = ""
+}
+
+pub linear struct Task {
+    pub spec: TaskSpec
+    pub child: std.sys.IoChild
+    pub fd: i32
+    pub out: std.bytes.Bytes
+    pub until: u64
+    pub feed: std.bytes.Bytes
+    pub closed: bool
+}
+
+/// A live output channel. Frames already sent are kept so a late reader sees the beginning.
+pub struct Topic {
+    pub name: str
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub ended: Option<i64> = .None
+    pub seen: u64
+}
+
+pub struct Frame { pub topic: str, pub text: str }
+pub struct Input { pub kind: str, pub key: str, pub bytes: std.bytes.Bytes }
+
+/// Asks the loop to start a child on its next pass.
+priv fn want(mut s: Server, spec: TaskSpec) {
+    let id = "${spec.kind}:${spec.key}"
+    if s.running.contains(id) { return }
+    for w in s.wants { if w.kind == spec.kind && w.key == spec.key { return } }
+    s.wants.push(spec.clone())
+}
+
+priv fn is_running(s: Server, kind: str, key: str) -> bool {
+    if s.running.contains("$kind:$key") { return true }
+    for w in s.wants { if w.kind == kind && w.key == key { return true } }
+    false
+}
+
+priv fn send_input(mut s: Server, kind: str, key: str, bytes: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    s.inputs.push(Input { kind: kind.clone(), key: key.clone(), bytes: b })
+}
+
+priv fn stop_task(mut s: Server, kind: str, key: str) { s.kills.push("$kind:$key") }
+
+/// Sends one event to every reader of a topic. `events` is the page-wide channel.
+priv fn publish(mut s: Server, topic: str, event: str, json: str) {
+    s.outbox.push(Frame { topic: topic.clone(), text: "event: $event\ndata: $json\n\n" })
+}
+
+priv fn topic_at(s: Server, name: str) -> Option<u64> {
+    for i in 0..s.topics.len() { if s.topics[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn output_frame(bytes: [u8]) -> str { "event: out\ndata: ${std.enc.base64_str(bytes, .Standard)}\n\n" }
+
+/// Everything a new reader of `name` needs first.
+priv fn topic_start(s: Server, name: str) -> str {
+    let text = "retry: 2000\n\n"
+    if topic_at(s, name) is .Some(i) {
+        if s.topics[i].bytes.len() > 0 { text.push(output_frame(s.topics[i].bytes.view_of())) }
+        if s.topics[i].ended is .Some(code) { text.push("event: end\ndata: {\"code\":$code}\n\n") }
+    }
+    text
+}
+
+priv fn keep_tail(mut b: std.bytes.Bytes, limit: u64) {
+    if b.len() <= limit + limit / 4 { return }
+    let extra = b.len() - limit
+    b.consume(extra)
+}
+
+// Blood keeps IoChild's capture descriptor private. In this single-threaded process the only new
+// readable pipe across spawn_io is that one. Its number is borrowed for Poll only.
+priv fn readable_pipes() -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    let entries = std.sys.Fs.list("/proc/self/fd") ?? return out
+    for entry in entries {
+        let link = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? continue
+        if !link.starts_with("pipe:[") { continue }
+        let info = std.sys.Fs.read_text("/proc/self/fdinfo/${entry.name}") ?? continue
+        for line in info.lines() {
+            if !line.starts_with("flags:") { continue }
+            let flags = line[6..].trim()
+            let last = flags.byte(flags.len()-1)
+            if last == '0' || last == '4' { out.push(std.num.parse_i32(entry.name) ?? continue) }
+        }
+    }
+    out
+}
+
+priv fn task_command(spec: TaskSpec) -> std.sys.Command needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let bad = Problem { message: "could not start a background task" }
+    let program = if spec.program.is_empty() { std.sys.Process.self_path() ?? fail bad } else { spec.program.clone() }
+    let env: Vec<str> = ["COMPOSE_ANSI=never"]
+    if !spec.socket.is_empty() { env.push("DOCKER_HOST=unix://${spec.socket}") }
+    let names: Vec<str> = ["DOCKER_HOST", "DOCKER_CONTEXT", "HEMODOCK_SOURCE", "HEMODOCK_TICKET", "COMPOSE_ANSI"]
+    for pair in spec.env {
+        names.push(pair[0..pair.find("=") ?? pair.len()].clone())
+        env.push(pair.clone())
+    }
+    for (k, v) in std.sys.Env.vars() { if !names.contains(k) { env.push("$k=$v") } }
+    std.sys.Command { program, args: spec.args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
+}
+
+priv fn start_task(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>, spec: TaskSpec) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll } fails { Problem } {
+    let bad = Problem { message: "could not start a background task" }
+    if tasks.len() >= TASK_LIMIT { fail Problem { message: "too many background tasks" } }
+    let cmd = task_command(spec)?
+    let piped = spec.interactive || !spec.input.is_empty()
+    let options = std.sys.SpawnOptions { stdin: if piped { .Pipe } else { .Null }, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: spec.kind == "job" }
+    let before = readable_pipes()
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else { fail bad }
+    let task = Task { spec: spec.clone(), child: move child, fd: -1, out: std.bytes.Bytes.new(), feed: std.bytes.Bytes.from_vec(std.bytes.of_str(spec.input)), closed: !piped
+        until: if spec.seconds == 0 { std.u64.MAX } else { std.sys.Clock.now() + spec.seconds * 1000000000 } }
+    for fd in readable_pipes() {
+        if before.contains(fd) { continue }
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: TASK_TOKEN + fd.to_u64() }, std.sys.Interest.of(.Readable))).is_ok() { task.fd = fd }
+        break
+    }
+    if !spec.topic.is_empty() {
+        if topic_at(s, spec.topic) is .Some(i) { let _ = s.topics.try_remove(i) }
+        s.topics.push(Topic { name: spec.topic.clone(), seen: std.sys.Clock.now() })
+    }
+    s.running.push("${spec.kind}:${spec.key}")
+    tasks.push(move task)
+}
+
+/// Starts what the areas asked for. A refusal is reported like any other failed task.
+priv fn start_wants(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    let wants = std.mem.replace(mut s.wants, [])
+    for spec in wants {
+        if (try start_task(mut s, mut poll, mut tasks, spec)) is .Err(e) { finish_task(mut s, spec, -1, e.message) }
+    }
+}
+
+priv fn finish_task(mut s: Server, spec: TaskSpec, code: i64, output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    let id = "${spec.kind}:${spec.key}"
+    for i in 0..s.running.len() { if s.running[i] == id { let _ = s.running.try_remove(i); break } }
+    if !spec.topic.is_empty() {
+        if topic_at(s, spec.topic) is .Some(i) { s.topics[i].ended = .Some(code) }
+        publish(mut s, spec.topic, "end", "{\"code\":$code}")
+    }
+    task_done(mut s, spec, code == 0, output)
+}
+
+priv fn feed_task(mut t: Task) {
+    if t.closed { return }
+    while t.feed.len() > 0 {
+        let n = t.child.write_some(t.feed.view_of()) ?? break
+        if n == 0 { break }
+        t.feed.consume(n)
+    }
+}
+
+/// Moves every child along without waiting, then reports the ones that ended.
+priv fn step_tasks(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    let now = std.sys.Clock.now()
+    let inputs = std.mem.replace(mut s.inputs, [])
+    for x in inputs {
+        for i in 0..tasks.len() { if tasks[i].spec.kind == x.kind && tasks[i].spec.key == x.key { tasks[i].feed.push_bytes(x.bytes.view_of()) } }
+    }
+    let kills = std.mem.replace(mut s.kills, [])
+    let i: u64 = 0
+    while i < tasks.len() {
+        let spec = tasks[i].spec.clone()
+        if !tasks[i].closed {
+            feed_task(mut tasks[i])
+            if !spec.interactive && tasks[i].feed.len() == 0 {
+                std.sys.IoChild.close_stdin(mut tasks[i].child)
+                tasks[i].closed = true
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let ended = false
+        while chunk.len() < 131072 {
+            let n = tasks[i].child.read_stdout_within(mut chunk, 0) ?? break
+            if n == 0 { ended = true; break }
+        }
+        if chunk.len() > 0 {
+            tasks[i].out.push_bytes(chunk.view_of())
+            keep_tail(mut tasks[i].out, spec.limit)
+            if !spec.topic.is_empty() {
+                s.outbox.push(Frame { topic: spec.topic.clone(), text: output_frame(chunk.view_of()) })
+                if topic_at(s, spec.topic) is .Some(at) {
+                    s.topics[at].bytes.push_bytes(chunk.view_of())
+                    keep_tail(mut s.topics[at].bytes, TOPIC_BYTES)
+                }
+            }
+            if spec.kind == "alerts" && spec.key == "events" { alert_output(mut s,std.text.from_utf8_lossy(chunk.view_of())) }
+            if spec.kind == "job" { job_output(mut s, spec.key, std.text.from_utf8_lossy(chunk.view_of())) }
+        }
+        let idle = false
+        if spec.ephemeral {
+            if topic_at(s, spec.topic) is .Some(at) { idle = now > s.topics[at].seen + 10000000000 }
+        }
+        let late = now >= tasks[i].until || idle || kills.contains("${spec.kind}:${spec.key}")
+        if !ended && late && spec.topic.starts_with("term-") && !tasks[i].closed {
+            // EOF lets the bridge stop the in-container process before we reap it.
+            std.sys.IoChild.close_stdin(mut tasks[i].child)
+            tasks[i].closed = true
+            tasks[i].spec.ephemeral = false
+            tasks[i].until = now + 15000000000
+            i += 1
+            continue
+        }
+        if !ended && !late { i += 1; continue }
+        if tasks.try_remove(i) is .Some(done) {
+            let Task { child, fd, out, .. } = move done
+            if fd >= 0 { unregister(mut poll, fd) }
+            let c = move child
+            let exit: Option<std.sys.Exit> = if late { Option.None } else { c.wait_within(1000000000) ?? Option.None }
+            let code: i64 = -1
+            if exit is .Some(status) {
+                if status is .Code(n) { code = n.to_i64() }
+                let _ = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+            } else { std.sys.IoChild.abort(move c) }
+            finish_task(mut s, spec, code, std.text.from_utf8_lossy(out.view_of()))
+        }
+    }
+}
+
+/// Jobs outlive the server; every other child ends with it.
+priv fn close_tasks(move tasks: Vec<Task>) needs { std.sys.Process } {
+    for t in move tasks {
+        let Task { spec, child, .. } = move t
+        if spec.kind == "job" || spec.topic.starts_with("term-") { detach(.Some(move child)) } else { std.sys.IoChild.abort(move child) }
+    }
+}

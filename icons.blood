@@ -1,0 +1,33 @@
+/// Build the authenticated icon dictionary on demand, without retaining paths or bytes.
+namespace hemodock
+
+priv fn icons(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "{}" }
+    let files = std.sys.Fs.list(dir) ?? return "{}"
+    files.sort_by { a, b => a.name.cmp(b.name) }
+    let seen: Set<str> = Set.new()
+    let out = "{"
+    let total: u64 = 0
+    for f in files {
+        if seen.len() == 200 { break }
+        let name = f.name.clone()
+        let mime = if name.ends_with(".svg") { "svg+xml" }
+            else if name.ends_with(".png") { "png" }
+            else if name.ends_with(".webp") { "webp" }
+            else { continue }
+        let end = name.len() - (if mime == "webp" { 5 } else { 4 })
+        let key = std.text.lower(name[..end])
+        if key.is_empty() || seen.contains(key) { continue }
+        let bytes = std.sys.Fs.read_regular_bounded("$dir/$name", 131072) ?? continue
+        if bytes.len() == 0 { continue }
+        total += bytes.len()
+        if total > 4194304 { break }
+        if !seen.is_empty() { out.push(",") }
+        out.push("${std.json.encode(key)}:\"data:image/$mime;base64,")
+        std.enc.push_base64(mut out, bytes.view_of(), bytes.len(), .Standard)
+        out.push("\"")
+        seen.insert(key)
+    }
+    out.push("}")
+    out
+}

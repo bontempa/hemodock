@@ -1,0 +1,202 @@
+namespace hemodock
+
+priv fn user_change(dir: str, mut db: Accounts, action: str, form: UserForm, salt: str, hash: str, who: str, peer: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let name = form.name.clone()
+    if !user_name(name) { return refuse(400,"choose a short lowercase account name other than admin or lan") }
+    if action == "add" || action == "role" {
+        if user_level(form.role) == 0 || form.stacks.len() > 100 { return refuse(400,"invalid role or too many stacks") }
+        for stack in form.stacks { if !valid_name(stack,true) { return refuse(400,"invalid stack name") } }
+    }
+    if action == "add" {
+        if user_slot(db,name).is_some() { return refuse(409,"name already taken") }
+        db.people.push(Person { info: Profile { name: name.clone(), created: wall_seconds() } })
+    }
+    let i = user_slot(db,name) ?? return refuse(404,"account not found")
+    db.people[i].revision = random_hex()?
+    if action == "add" || action == "role" {
+        db.people[i].info.role = std.text.lower(form.role)
+        db.people[i].info.stacks = form.stacks.clone()
+    }
+    if action == "add" || action == "password" || action == "reset-password" {
+        if !is_container_id(hash) { return refuse(400,"missing password hash") }
+        db.people[i].salt = salt.clone()
+        db.people[i].hash = hash.clone()
+    } else if action == "disable" { db.people[i].info.disabled = form.disabled }
+    else if action == "reset-two-step" {
+        db.people[i].secret = ""
+        db.people[i].used = 0
+        db.people[i].recovery = []
+        db.people[i].info.two_step = false
+    } else if action == "remove" { let _ = db.people.try_remove(i) }
+    else if action != "role" { return refuse(404,"not found") }
+    let j = db.keys.len()
+    while j > 0 { j -= 1; if db.keys[j].owner == name { let _ = db.keys.try_remove(j) } }
+    save_accounts(dir,db)?
+    user_audit(dir,who,peer,action,name,"ok")
+    Reply { body: "{}" }
+}
+
+priv fn command_users(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, Usage } {
+    let args = s.rest
+    let bad = Usage { message: "user list | add NAME ROLE [STACK...] | role NAME ROLE [STACK...] | remove|disable|enable|password|reset-two-step NAME; pipe passwords on standard input" }
+    if args.is_empty() { fail bad }
+    let action = args[0].clone()
+    if action == "derive" {
+        let pair = std.json.decode<Vec<str>>(user_stdin()?) ?? fail bad
+        if pair.len() == 6 {
+            let valid = same(password_hash(pair[2],pair[3])?,pair[4])
+            // Do the same work on a mismatch, and never send either password back.
+            let result = if pair[5] == "confirm" { "verified" } else { password_hash(pair[0],pair[1])? }
+            emit(if valid { result.clone() } else { "denied" })
+            return
+        }
+        if pair.len() != 2 { fail bad }
+        emit(password_hash(pair[0],pair[1])?)
+        return
+    }
+    if action == "list" && args.len() == 1 { emit("${user_profiles(accounts(s.state)?)}\n"); return }
+    if args.len() < 2 { fail bad }
+    let form = UserForm { name: args[1].clone(), disabled: action == "disable" }
+    if action == "add" || action == "role" {
+        if args.len() < 3 { fail bad }
+        form.role = args[2].clone()
+        form.stacks = args[3..].to_vec()
+    } else if args.len() != 2 { fail bad }
+    let salt = random_hex()?
+    let hash = ""
+    if action == "add" || action == "password" {
+        let password = user_stdin()?
+        if password.len() < 12 || password.len() > 512 { fail Problem { message: "use a password of 12 to 512 bytes" } }
+        hash = password_hash(password,salt)?
+    }
+    let lock = account_lock(s.state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = accounts(s.state)?
+    let reply = user_change(s.state,mut db,if action == "enable" { "disable" } else { action.clone() },form,salt,hash,"terminal","")?
+    if reply.status != "200 OK" { fail Problem { message: reply.body.clone() } }
+    emit("Account updated.\n")
+}
+
+@derive(std.Json)
+pub struct SessionView { pub id: str, pub address: str, pub until: u64, pub current: bool }
+
+@derive(std.Json)
+pub struct AccountView { pub info: Profile, pub keys: Vec<KeyInfo>, pub sessions: Vec<SessionView> }
+
+priv fn user_view(s: Server, db: Accounts, req: Request, now: u64) -> Reply {
+    let name = req.who.name
+    let view = AccountView { info: Profile { name: name.clone(), role: "administrator" }, keys: [], sessions: [] }
+    if name == "admin" {
+        for x in s.sessions {
+            if x.until > now { view.sessions.push(SessionView { id: fingerprint(x.id), address: "Access token", until: x.until, current: same(x.id,req.cookie) }) }
+        }
+    } else {
+        let i = user_slot(db,name) ?? return refuse(401,"sign in")
+        view.info = db.people[i].info.clone()
+        for x in s.areas.users.sessions {
+            if x.until > now && x.name == name && x.revision == db.people[i].revision {
+                view.sessions.push(SessionView { id: fingerprint(x.id), address: x.peer.clone(), until: x.until, current: same(x.id,req.cookie) })
+            }
+        }
+    }
+    for k in db.keys { if k.owner == name { view.keys.push(k.info.clone()) } }
+    Reply { body: std.json.encode(view) }
+}
+
+priv fn user_end(mut s: Server, who: str, id: str) -> bool {
+    if who == "admin" {
+        for i in 0..s.sessions.len() {
+            if same(fingerprint(s.sessions[i].id),id) { let _ = s.sessions.try_remove(i); return true }
+        }
+    } else {
+        for i in 0..s.areas.users.sessions.len() {
+            if s.areas.users.sessions[i].name == who && same(fingerprint(s.areas.users.sessions[i].id),id) { let _ = s.areas.users.sessions.try_remove(i); return true }
+        }
+    }
+    false
+}
+
+priv fn route_users(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    let missing = refuse(404,"not found")
+    if !s.settings.lan.is_empty() || parts.len() != 4 { return missing }
+    if req.who.key { return refuse(403,"sign in personally to manage accounts") }
+    let action = parts[3].clone()
+    let who = req.who.name.clone()
+    let dir = s.settings.state.clone()
+    let now = wall_seconds()
+    let personal = action == "me" || action == "end" || action == "key" || action == "revoke" || action == "setup" || action == "confirm" || action == "finish" || action == "password"
+    if !personal {
+        if !req.who.stacks.is_empty() { return missing }
+        if gate(s,req,ADMIN) is .Some(no) { return no.clone() }
+    }
+    if !req.post {
+        if action == "list" { return Reply { body: user_profiles(accounts(dir)?) } }
+        if action == "me" { return user_view(s,accounts(dir)?,req,now) }
+        if action == "audit" { return user_audits(dir)? }
+        return missing
+    }
+    let form = std.json.decode<UserForm>(body) ?? return refuse(400,"invalid account details")
+    let lock = account_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = accounts(dir)?
+    if action == "finish" { return user_finish(mut s,req,mut db,form.id,false,now)? }
+    if action == "password" || action == "confirm" { form.name = who.clone() }
+    if action == "reset-password" && form.name == who { return refuse(403,"use My account to change your own password") }
+    if action == "password" || action == "confirm" || action == "add" || action == "reset-password" {
+        if action == "reset-password" && user_slot(db,form.name) is .None { return missing }
+        if !user_name(form.name) { return refuse(400,"invalid account name") }
+        return user_hash(mut s,req,db,action,form,now)?
+    }
+    if !personal { return user_change(dir,mut db,action,form,"","",who,req.peer)? }
+    let reply = Reply { body: "{}" }
+    if action == "end" {
+        if !user_end(mut s,who,form.id) { return missing }
+    } else if action == "key" || action == "revoke" {
+        if !valid_name(form.name,false) { return refuse(400,"invalid key name") }
+        let found = false
+        for i in 0..db.keys.len() {
+            if db.keys[i].owner != who || db.keys[i].info.name != form.name { continue }
+            if action == "key" { return refuse(409,"choose a different key name") }
+            let _ = db.keys.try_remove(i); found = true; break
+        }
+        if action == "key" {
+            let level = user_level(form.role)
+            if level == 0 || level > req.who.level { return refuse(403,"choose your role or lower") }
+            if form.expires != 0 && form.expires <= now { return refuse(400,"choose a future expiry") }
+            let secret = random_hex()?
+            db.keys.push(UserKey { owner: who.clone(), info: KeyInfo { name: form.name.clone(), role: std.text.lower(form.role), expires: form.expires }, hash: fingerprint(secret) })
+            reply.body = std.json.encode(secret)
+        } else if !found { return missing }
+        save_accounts(dir,db)?
+    } else if action == "setup" {
+        let i = user_slot(db,who) ?? return missing
+        if !db.people[i].secret.is_empty() { return refuse(409,"two-step sign-in is already on") }
+        let secret = std.sys.Random.bytes(20) ?? fail Problem { message: "no random bytes" }
+        return Reply { body: std.json.encode(std.enc.base32_str(secret,.Standard)) }
+    } else { return missing }
+    user_audit(dir,who,req.peer,action,who,"ok")
+    reply
+}
+
+priv fn user_enroll(mut s: Server, mut db: Accounts, i: u64, form: UserForm, req: Request, now: u64) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = s.settings.state.clone()
+    if !db.people[i].secret.is_empty() { return refuse(409,"two-step sign-in is already on") }
+    if form.id.len() != 32 || (std.enc.base32_decode_vec(std.bytes.of_str(form.id),.Standard) ?? return refuse(400,"invalid secret")).len() != 20 { return refuse(400,"invalid secret") }
+    db.people[i].secret = form.id.clone()
+    if !user_code(mut db.people[i],form.code,now) { return refuse(400,"check your code and the clock") }
+    let codes: Vec<str> = []
+    for _ in 0..10 {
+        let code = random_hex()?[0..24].clone()
+        db.people[i].recovery.push(fingerprint(code))
+        codes.push(code)
+    }
+    db.people[i].info.two_step = true
+    db.people[i].revision = random_hex()?
+    save_accounts(dir,db)?
+    for j in 0..s.areas.users.sessions.len() {
+        if same(s.areas.users.sessions[j].id,req.cookie) { s.areas.users.sessions[j].revision = db.people[i].revision.clone() }
+    }
+    user_audit(dir,req.who.name,req.peer,"confirm",req.who.name,"ok")
+    Reply { body: std.json.encode(codes) }
+}

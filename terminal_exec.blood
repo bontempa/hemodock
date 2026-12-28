@@ -1,0 +1,236 @@
+namespace hemodock
+
+/// HTTP/1.0 for close-delimited replies, HTTP/1.1 only for the hijacked pty.
+priv fn term_http(fd: std.os.Fd, path: str, payload: str, upgrade: bool, mut buf: std.bytes.Bytes) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message: "Docker stream unavailable" }
+    let until = std.sys.Clock.now()+5000000000
+    let method = if payload.is_empty() { "GET" } else { "POST" }
+    let version = if upgrade { "1.1\r\nConnection: Upgrade\r\nUpgrade: tcp" } else { "1.0" }
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("$method $path HTTP/$version\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\n\r\n$payload")
+    std.sys.Net.set_nonblocking(fd,true) ?? fail bad
+    if !(send_by(fd,ask,until) ?? false) { fail bad }
+    while buf.len() < 16384 {
+        if !(ready_by(fd,.Readable,until) ?? false) || (std.sys.Net.recv_upto(fd,mut buf,32768) ?? 0) == 0 { fail bad }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let cut = text.find("\r\n\r\n") ?? continue
+        let status = text[0..cut].clone().split(" ")
+        if status.len() < 2 { fail bad }
+        if upgrade {
+            if status[1] != "101" { fail bad }
+        } else if status[1] != "200" && status[1] != "201" && status[1] != "204" { fail bad }
+        if std.text.lower(text[0..cut]).contains("transfer-encoding:") { fail bad }
+        buf.consume(cut+4)
+        return
+    }
+    fail bad
+}
+
+priv fn term_post(socket: str, path: str, body: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message: "could not open or resize this terminal" }
+    let fd = std.sys.Unix.connect(socket) ?? fail bad
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    term_http(fd,path,body,false,mut buf)?
+    let until = std.sys.Clock.now()+5000000000
+    while buf.len() < 65536 {
+        if !(ready_by(fd,.Readable,until) ?? false) { fail bad }
+        if (std.sys.Net.recv_upto(fd,mut buf,4096) ?? fail bad) == 0 { return buf.to_str() ?? fail bad }
+    }
+    fail bad
+}
+
+priv fn term_resize(socket: str, id: str, cols: u64, rows: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if !term_size(cols,rows) { fail Problem { message: "invalid terminal size" } }
+    let _ = term_post(socket,"/exec/$id/resize?w=$cols&h=$rows","{}")?
+}
+
+priv fn term_create(socket: str, container: str, user: str, args: Vec<str>, marker: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let tty = !marker.is_empty()
+    let env: Vec<str> = ["TERM=xterm-256color","HD_SESSION=$marker"]
+    let data = "{\"Cmd\":${std.json.encode(args)},\"User\":${std.json.encode(user)},\"Env\":${std.json.encode(env)},\"Tty\":$tty,\"AttachStdin\":$tty,\"AttachStdout\":$tty,\"AttachStderr\":$tty}"
+    let reply = term_post(socket,"/containers/$container/exec",data)?
+    let bad = Problem { message: "could not create the terminal" }
+    let id = std.json.Cursor.new(std.bytes.of_str(reply)).str_or("Id","") ?? fail bad
+    if !is_container_id(id) { fail bad }
+    id
+}
+
+// Docker exposes no signal operation for an exec. A separate, same-user exec checks the
+// random session marker before signalling. Never use the Engine's host PID as a target.
+priv fn term_stop(socket: str, container: str, user: str, marker: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let script = r##"for f in /proc/[0-9]*/environ; do
+        p=${f#/proc/}; p=${p%/*}; [ "$p" -gt 1 ] || continue
+        if tr '\000' '\n' 2>/dev/null <"$f" | grep -Fxq "HD_SESSION=$1"; then kill -KILL "$p" 2>/dev/null; fi
+    done"##
+    let id = term_create(socket,container,user,["/bin/sh","-c",script,"cleanup",marker.clone()],"") ?? return
+    let _ = try term_post(socket,"/exec/$id/start","{\"Detach\":true}")
+}
+
+priv fn term_send(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let tx = std.bytes.Bytes.from_vec(bytes.to_vec())
+    if !(send_by(fd,tx,std.sys.Clock.now()+5000000000) ?? false) { fail Problem { message: "terminal disconnected" } }
+}
+
+// BusyBox reads ahead for ~50ms after Esc and a cursor report, consuming even
+// ordinary text as part of the sequence. These are whole, isolated input frames.
+priv fn term_gap(bytes: [u8]) -> bool {
+    if bytes.len() == 0 || bytes[0] != 27 { return false }
+    if bytes.len() == 1 { return true }
+    bytes.len() >= 6 && bytes.len() <= 11 && bytes[1] == 91 && bytes[bytes.len()-1] == 82
+}
+
+priv fn term_frames(fd: std.os.Fd, socket: str, id: str, mut pending: std.bytes.Bytes, mut resume: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message: "invalid input frame" }
+    while pending.len() > 0 {
+        let raw = pending.to_str() ?? fail bad
+        let n = raw.find("\n") ?? break
+        let line = raw[0..n].clone()
+        if line.starts_with("K") {
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(line[1..]),.Standard) ?? fail bad
+            term_send(fd,data)?
+            if term_gap(data) {
+                resume = std.sys.Clock.now()+120000000
+                pending.consume(n+1)
+                return
+            }
+        } else if line.starts_with("R") {
+            let pair = line[1..].clone().split(" ")
+            if pair.len() != 2 { fail bad }
+            term_resize(socket,id,number(pair[0]),number(pair[1]))?
+        } else { fail bad }
+        pending.consume(n+1)
+    }
+    if pending.len() > 87386 { fail bad }
+}
+
+priv fn term_pump(fd: std.os.Fd, socket: str, id: str, bridge: bool, tty: std.os.Fd, watcher: std.sys.SignalWatcher, mut got: std.bytes.Bytes) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem } {
+    let bad = Problem { message: "terminal disconnected" }
+    let poll = std.sys.Poll.open() ?? fail bad
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll,fd.borrow().raw_fd(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) ?? fail bad
+    let input = (try std.sys.Poll.register(mut poll,0,std.sys.Token { raw: 2 },std.sys.Interest.of(.Readable))).is_ok()
+    let pending = std.bytes.Bytes.new()
+    let resume: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    let width: u64 = 0
+    let height: u64 = 0
+    while true {
+        if got.len() > 0 {
+            std.sys.Stdio.write_out(got.view_of()) ?? fail bad
+            got = std.bytes.Bytes.new()
+        }
+        if (std.sys.Signals.try_recv(watcher) ?? fail bad).is_some() { return false }
+        if !bridge && std.sys.Stdio.is_tty(0) {
+            let size = std.sys.Tty.winsize(tty) ?? fail bad
+            if size.cols > 0 && size.rows > 0 && (size.cols.to_u64() != width || size.rows.to_u64() != height) {
+                width = size.cols.to_u64()
+                height = size.rows.to_u64()
+                term_resize(socket,id,width,height)?
+            }
+        }
+        // Pause only the input pipe. Keep draining output and handling signals.
+        let now = std.sys.Clock.now()
+        if resume != 0 && now >= resume {
+            resume = 0
+            term_frames(fd,socket,id,mut pending,mut resume)?
+            if resume == 0 {
+                std.sys.Poll.register(mut poll,0,std.sys.Token { raw: 2 },std.sys.Interest.of(.Readable)) ?? fail bad
+            }
+        }
+        let wait = if resume > now { resume-now } else { 100000000 }
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(wait)) ?? fail bad
+        for e in events {
+            if e.token.raw == 1 {
+                if (std.sys.Net.recv_upto(fd,mut got,65536) ?? fail bad) == 0 { return true }
+            } else if input {
+                if (std.sys.Stdio.read_in_max(mut pending,32768) ?? fail bad) == 0 {
+                    if bridge { return false }
+                    unregister(mut poll,0)
+                    input = false
+                    term_send(fd,[4])?
+                } else if bridge {
+                    term_frames(fd,socket,id,mut pending,mut resume)?
+                    if resume != 0 { unregister(mut poll,0) }
+                }
+                else { term_send(fd,pending.view_of())?; pending = std.bytes.Bytes.new() }
+            }
+        }
+    }
+    false
+}
+
+priv fn term_restore(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty } { std.sys.Tty.restore(fd,mode) ?? return }
+
+priv fn term_connect(fd: std.os.Fd, socket: str, container: str, opt: TermOpen, marker: str, mut got: std.bytes.Bytes) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let args = opt.command.clone()
+    if args.is_empty() {
+        if opt.shell.is_empty() { args = ["/bin/sh","-c",r#"if command -v bash >/dev/null; then exec bash; else exec sh; fi"#] }
+        else { args.push(opt.shell.clone()) }
+    }
+    let id = term_create(socket,container,opt.user,args,marker)?
+    term_http(fd,"/exec/$id/start","{\"Detach\":false,\"Tty\":true,\"ConsoleSize\":[${opt.rows},${opt.cols}]}",true,mut got)?
+    id
+}
+
+priv fn term_exec(s: Settings, opt: TermOpen, bridge: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem } {
+    let bad = Problem { message: "could not open terminal" }
+    let watcher = std.sys.Signals.open([.Int,.Hup,.Term,.Quit]) ?? fail bad
+    defer close_signals(move watcher)
+    let live = !bridge && std.sys.Stdio.is_tty(0)
+    let tty = std.sys.Fs.open(if live { "/proc/self/fd/0" } else { "/dev/null" },.Read) ?? fail bad
+    defer std.sys.Fs.close_quiet(move tty)
+    let container = resolve(records(s.socket)?,opt.container)?
+    let marker = random_hex()?
+    let fd = std.sys.Unix.connect(s.socket) ?? fail bad
+    defer std.sys.Net.close_quiet(move fd)
+    let turn = begin_turn(s.state,"container",opt.container,"open-shell")?
+    let got = std.bytes.Bytes.new()
+    let opened = try term_connect(fd,s.socket,container,opt,marker,mut got)
+    let recorded = try end_turn(s.state,turn,opened.is_ok())
+    let .Ok(id) = opened else { fail bad }
+    let result = try {
+        if recorded is .Err(e) { fail e.clone() }
+        if live {
+            let mode = std.sys.Tty.raw_mode(tty) ?? fail bad
+            defer term_restore(tty,mode)
+            term_pump(fd,s.socket,id,bridge,tty,watcher,mut got)?
+        } else { term_pump(fd,s.socket,id,bridge,tty,watcher,mut got)? }
+    }
+    if result is .Ok(true) {
+        for _ in 0..30 {
+            let raw = engine(s.socket,"/exec/$id/json",false) ?? break
+            let info = std.json.Cursor.new(raw)
+            if !((info.field("Running") ?? break).as_bool() ?? true) { return (info.u64_or("ExitCode",1) ?? 1).to_u8() }
+            std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
+        }
+    }
+    term_stop(s.socket,container,opt.user,marker)
+    if result is .Err(e) { fail e.clone() }
+    143
+}
+
+priv fn command_terminal(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem, Usage, std.json.Bad } {
+    let bad = Usage { message: "use exec NAME [--user USER] [COMMAND...] or follow NAME... [--tail N]" }
+    if s.rest.is_empty() { fail bad }
+    if !s.server.is_empty() { fail Usage { message: "only available on this machine" } }
+    if s.cmd == "follow" { term_follow(s)?; return }
+    let opt = TermOpen { container: s.rest[0].clone() }
+    let bridge = s.rest.len() == 2 && s.rest[1] == "--bridge"
+    if bridge {
+        opt = std.json.decode<TermOpen>(std.sys.Env.var("HEMODOCK_EXEC") ?? "") ?? fail bad
+        if opt.container != s.rest[0] { fail bad }
+    } else {
+        let i: u64 = 1
+        if s.rest.len() > 1 && s.rest[1] == "--user" {
+            if s.rest.len() < 3 { fail bad }
+            opt.user = s.rest[2].clone()
+            i = 3
+        }
+        if i < s.rest.len() && s.rest[i] == "--" { i += 1 }
+        opt.command = s.rest[i..].to_vec()
+    }
+    if !term_valid(opt) { fail bad }
+    let code = term_exec(s,opt,bridge)?
+    if code != 0 { std.sys.Process.exit(code) }
+}

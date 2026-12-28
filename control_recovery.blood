@@ -1,0 +1,186 @@
+/// A replacement has a single writer. The journal contains identity and intent, never Config.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Swap {
+    pub name: str
+    pub socket: str
+    pub old: str
+    pub saved: str
+    pub stage: str
+    pub running: bool
+    pub ticket: str
+    pub fresh: str = ""
+    pub step: str = ""
+}
+
+priv fn swap_error() -> Problem { Problem { message:"Check the container recovery record and Docker names before trying again." } }
+
+priv fn swap_path(state: str, name: str) -> str { "$state/replacements/$name.json" }
+
+priv fn read_swap(state: str, name: str) -> Swap needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(swap_path(state,name),16384) ?? fail swap_error()
+    let x = std.json.decode<Swap>(data.to_str() ?? fail swap_error()) ?? fail swap_error()
+    if x.name != name || !valid_name(name,false) || !is_container_id(x.old) || !is_container_id(x.ticket) ||
+        !x.saved.starts_with("$name-old-") || !x.stage.starts_with("$name-new-") || !valid_name(x.saved,false) || !valid_name(x.stage,false) ||
+        (!x.fresh.is_empty() && !is_container_id(x.fresh)) { fail swap_error() }
+    x
+}
+
+priv fn pending_swaps(state: str, socket: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = []
+    let dir = "$state/replacements"
+    if !(std.sys.Fs.exists(dir) ?? fail swap_error()) { return names }
+    for f in std.sys.Fs.list(dir) ?? fail swap_error() {
+        if !f.name.ends_with(".json") { continue }
+        let name = f.name[0..f.name.len()-5].clone()
+        if !valid_name(name,false) { fail swap_error() }
+        if read_swap(state,name)?.socket == socket { names.push(name) }
+    }
+    names
+}
+
+priv fn remember_step(state: str, mut x: Swap, step: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    x.step = step.clone()
+    write_private(swap_path(state,x.name),std.json.encode(x))?
+}
+
+priv fn discard_swap(state: str, x: Swap) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.remove(swap_path(state,x.name)) ?? fail swap_error()
+}
+
+priv fn restore_swap(state: str, mut x: Swap) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let rows = records(x.socket)?
+    let original = ""
+    let candidate = ""
+    let live = false
+    for c in rows {
+        let name = c.summary.name.clone()
+        if c.id == x.old {
+            if name != x.name && name != x.saved { fail swap_error() }
+            original = name.clone()
+            live = c.summary.state == "running"
+        } else if c.id == x.fresh || (x.fresh.is_empty() && x.step == "create" && name == x.stage) {
+            if (name != x.name && name != x.stage) || !is_container_id(c.id) { fail swap_error() }
+            candidate = c.id.clone()
+        } else if name == x.name { fail swap_error() }
+    }
+    if original.is_empty() {
+        if x.step == "commit" && !candidate.is_empty() && resolve(rows,x.name)? == candidate { return }
+        fail swap_error()
+    }
+    if !candidate.is_empty() {
+        x.fresh = candidate.clone()
+        remember_step(state,mut x,"discard-failed")?
+        docker_quiet(x.socket,["rm","--force","--",candidate])?
+    }
+    if original == x.saved {
+        remember_step(state,mut x,"restore-name")?
+        docker_quiet(x.socket,["rename","--",x.old.clone(),x.name.clone()])?
+    }
+    if x.running != live {
+        let action = if x.running { "start" } else { "stop" }
+        remember_step(state,mut x,"restore-state")?
+        docker_quiet(x.socket,[action,"--",x.old.clone()])?
+    }
+    let data = engine(x.socket,"/containers/${x.old}/json",false) ?? fail swap_error()
+    let row = std.json.Cursor.new(data)
+    let status = row.field("State") ?? fail swap_error()
+    if (row.str_or("Name","") ?? fail swap_error()) != "/${x.name}" || (status.bool_or("Running",!x.running) ?? fail swap_error()) != x.running { fail swap_error() }
+}
+
+priv fn run_swap(state: str, mut x: Swap, body: str, start: bool, update: Option<UpdateRow>) -> Option<UpdateRow> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    if x.running {
+        remember_step(state,mut x,"stop")?
+        docker_quiet(x.socket,["stop","--",x.old.clone()])?
+    }
+    remember_step(state,mut x,"rename")?
+    docker_quiet(x.socket,["rename","--",x.old.clone(),x.saved.clone()])?
+    // A random staging name also identifies the new container if the create reply was lost.
+    remember_step(state,mut x,"create")?
+    x.fresh = new_container(x.socket,x.stage,body)?
+    if update is .Some(expected) {
+        let created = engine(x.socket,"/containers/${x.fresh}/json",false)?
+        if (std.json.Cursor.new(created).str_or("Image","") ?? fail swap_error()) != expected.id {
+            fail Problem { message:"The image tag moved during the update." }
+        }
+    }
+    remember_step(state,mut x,"install")?
+    docker_quiet(x.socket,["rename","--",x.fresh.clone(),x.name.clone()])?
+    if start {
+        remember_step(state,mut x,"start")?
+        docker_quiet(x.socket,["start","--",x.fresh.clone()])?
+        remember_step(state,mut x,"verify")?
+        emit("Waiting for the replacement to stay running or pass its health check.\n")
+        prove_replacement(x.socket,x.fresh)?
+    }
+    // The updater must accept the actual running identity *before* losing the original.
+    let verified: Option<UpdateRow> = .None
+    if update is .Some(row) {
+        let bad = Problem { message:"The running container or image changed during the update." }
+        let s = Settings { socket:x.socket.clone() }
+        let .Some(now) = update_ready(s,row,records(x.socket)?,true)? else { fail bad }
+        if now.container != x.fresh || local_image(x.socket,row.image)? != row.id { fail bad }
+        verified = .Some(now.clone())
+    }
+    remember_step(state,mut x,"commit")?
+    docker_quiet(x.socket,["rm","--",x.old.clone()])?
+    verified
+}
+
+priv fn swap_command(s: Settings, ticket: str, update: Option<UpdateRow>) -> Option<UpdateRow> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let name = s.rest[1].clone()
+    let socket = s.socket.clone()
+    let path = swap_path(s.state,name)
+    private_dir("${s.state}/replacements")?
+    let .Some(lock) = (std.sys.Fs.try_lock_path(path) ?? fail swap_error()) else { fail Problem { message:"This container is being edited." } }
+    defer std.sys.Fs.Lock.release(move lock)
+    if s.rest[0] == "recover" {
+        let x = read_swap(s.state,name)?
+        if x.socket != socket { fail swap_error() }
+        restore_swap(s.state,mut x)?
+        let committed = x.step == "commit"
+        // A killed worker left a claimed reservation. Only settle the exact recorded edit.
+        for line in audit(s.state,false)?.lines() {
+            if line.starts_with("${x.ticket} claimed=1 ") && line.ends_with(" recreate container $name") { complete(s.state,x.ticket,committed,1)? }
+        }
+        discard_swap(s.state,x)?
+        emit("Recovery complete: $name\n")
+        return .None
+    }
+    if std.sys.Fs.exists(path) ?? fail swap_error() { fail Problem { message:"An interrupted edit needs recovery first." } }
+    if name.len() > 110 { fail Problem { message:"Shorten this name before editing the container." } }
+    let image_only = s.rest.len() >= 4 && s.rest[2] == "--image"
+    let input = if image_only { "{\"Image\":${std.json.encode(s.rest[3])}}" } else { resource_input()? }
+    let edit = std.json.Cursor.new(std.bytes.of_str(input))
+    let _ = config_text(edit)?
+    let rows = records(socket)?
+    let old = if update is .None { resource_id(rows,name)? } else { resolve(rows,name)? }
+    let index = if image_only { 4u64 } else { 2u64 }
+    if s.rest.len() > index && is_container_id(s.rest[index]) && s.rest[index] != old { fail Problem { message:"The container changed. Open it again." } }
+    let data = engine(socket,"/containers/$old/json",false)?
+    let inspect = std.json.Cursor.new(data)
+    let state = inspect.field("State") ?? fail resource_bad()
+    let status = state.str_or("Status","") ?? fail resource_bad()
+    if status != "running" && status != "exited" && status != "created" { fail Problem { message:"Unpause the container or wait until it is stable." } }
+    let running = status == "running"
+    if !running && update is .Some(_) { fail Problem { message:"The container stopped during the update." } }
+    let start = running || s.rest.contains("--start")
+    let body = replacement_body(s,inspect,edit,old)?
+    if socket == "/var/run/docker.sock" { preflight_binds(inspect)? }
+    check_dependents(socket,rows,old,name)?
+    let nonce = random_hex()?[0..14].clone()
+    let x = Swap { name:name.clone(),socket,old,saved:"$name-old-$nonce",stage:"$name-new-$nonce",running,ticket:ticket.clone() }
+    let result = try run_swap(s.state,mut x,body,start,update)
+    if result is .Err(e) {
+        if x.step == "commit" { fail Problem { message:"Check the replacement and run container recover $name." } }
+        restore_swap(s.state,mut x) ?? fail Problem { message:"Recovery interrupted. Run container recover $name." }
+        discard_swap(s.state,x)?
+        fail Problem { message:"${e.message} The original container was restored." }
+    }
+    discard_swap(s.state,x)?
+    let outcome = if start { "started" } else { "saved, still stopped" }
+    emit("$name $outcome: ${x.fresh}\n")
+    if result is .Ok(now) { return now.clone() }
+    fail swap_error()
+}

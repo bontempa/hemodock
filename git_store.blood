@@ -1,0 +1,217 @@
+/// The catalog never contains a token. A fresh secret file is published before switching the pointer.
+namespace hemodock
+
+@derive(std.Json)
+pub struct GitSource {
+    pub name: str
+    pub url: str = ""
+    pub branch: str = "main"
+    pub folder: str = "."
+    pub file: str = "compose.yaml"
+    pub env: str = ""
+    pub auto: bool = false
+    pub minutes: u64 = 0
+    pub webhook: bool = false
+    pub credential: bool = false
+    pub checked: u64 = 0
+    pub head: str = ""
+    pub deployed: str = ""
+    pub history: Vec<str> = []
+    pub behind: u64 = 0
+    pub commits: str = ""
+    pub files: str = ""
+    pub error: str = ""
+    pub failed: bool = false
+    pub conflict: bool = false
+}
+
+@derive(std.Json)
+pub struct GitRelease {
+    pub id: str
+    pub folder: str
+    pub file: str
+    pub env: str
+}
+
+@derive(std.Json)
+pub struct GitRecord {
+    pub releases: Vec<GitRelease> = []
+    pub source: GitSource
+    pub id: str
+    pub secret: str
+    pub deliveries: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct GitKeys {
+    pub token: str = ""
+    pub key: str = ""
+    pub hook: str = ""
+}
+
+priv fn git_bad() -> Problem { Problem { code: 400, message: "Check the project, repository address, branch, paths and interval." } }
+priv fn git_damage() -> Problem { Problem { message: "Cannot read Git settings. Check the state folder." } }
+
+priv fn git_part(text: str, extras: str) -> bool {
+    if text.is_empty() || text.len() > 1024 || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c > 126 || (!alnum(c,false) && !extras.contains(text[i..i+1])) { return false }
+    }
+    true
+}
+
+priv fn git_path(path: str) -> bool {
+    if !git_part(path,"_-./") { return false }
+    for p in path.split("/") {
+        if p.is_empty() || p == "." || p == ".." || std.text.lower(p) == ".git" { return false }
+    }
+    true
+}
+
+priv fn git_url(url: str, local: bool) -> bool {
+    if local && url.starts_with("file:///") { return git_path(url[8..]) }
+    let scp = url.starts_with("git@")
+    let ssh = url.starts_with("ssh://")
+    if !scp && !ssh && !url.starts_with("https://") { return false }
+    let rest = url[if scp { 4 } else if ssh { 6 } else { 8 }..].clone()
+    let cut = rest.find(if scp { ":" } else { "/" }) ?? return false
+    let host = rest[0..cut].clone()
+    if ssh && host.contains("@") {
+        let user = host.split("@")
+        if user.len() != 2 || !git_part(user[0],"-_.") { return false }
+        host = user[1].clone()
+    }
+    let h = host.split(":")
+    if h.len() > 2 || !git_part(h[0],"-.") || h[0].starts_with(".") { return false }
+    if h.len() == 2 && (number(h[1]) == 0 || number(h[1]) > 65535) { return false }
+    git_path(rest[cut+1..])
+}
+
+priv fn git_sha(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+// Test fixtures only: HEMODOCK_TEST_GIT_PROTOCOLS=file allows absolute file:/// URLs in addition to SSH and HTTPS.
+priv fn git_local() -> bool needs { std.sys.Env } { (std.sys.Env.var("HEMODOCK_TEST_GIT_PROTOCOLS") ?? "") == "file" }
+
+priv fn git_validate(x: GitSource) needs { std.sys.Env } fails { Problem } {
+    if !valid_name(x.name,true) || !git_url(x.url,git_local()) || !git_path(x.branch) || x.branch.contains("..") || x.branch.ends_with(".") { fail git_bad() }
+    for p in x.branch.split("/") { if p.starts_with(".") || p.ends_with(".lock") { fail git_bad() } }
+    if x.minutes > 525600 || (x.folder != "." && !git_path(x.folder)) || !git_path(x.file) { fail git_bad() }
+    if !x.env.is_empty() && (!x.env.starts_with("/") || !git_path(x.env[1..])) { fail git_bad() }
+}
+
+priv fn git_catalog(state: str) -> Vec<GitRecord> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = conf_read(state,"git")?
+    if raw.is_empty() {
+        if std.sys.Fs.exists("$state/conf/git.json") ?? fail git_damage() { fail git_damage() }
+        return []
+    }
+    let rows = std.json.decode<Vec<GitRecord>>(raw) ?? fail git_damage()
+    for r in rows {
+        git_validate(r.source) ?? fail git_damage()
+        if !git_sha(r.id) || !git_sha(r.secret) { fail git_damage() }
+        for id in r.source.history { if !git_sha(id) { fail git_damage() } }
+        for saved in r.releases {
+            if !git_sha(saved.id) || !git_path(saved.file) || (saved.folder != "." && !git_path(saved.folder)) { fail git_damage() }
+            if !saved.env.is_empty() && (!saved.env.starts_with("/") || !git_path(saved.env[1..])) { fail git_damage() }
+        }
+        if !r.source.deployed.is_empty() && !r.source.history.contains(r.source.deployed) { fail git_damage() }
+    }
+    rows
+}
+
+priv fn git_find(state: str, name: str) -> GitRecord needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    for r in git_catalog(state)? { if r.source.name == name { return r.clone() } }
+    GitRecord { source: GitSource { name: name.clone() }, id: "", secret: "" }
+}
+
+priv fn git_keys(state: str, r: GitRecord) -> GitKeys needs { std.sys.Fs } fails { Problem } {
+    if r.secret.is_empty() { return GitKeys {} }
+    std.json.decode<GitKeys>(conf_read(state,"git-key-${r.secret}")?) ?? fail git_damage()
+}
+
+// Removing a source does not remove its data. Keep a non-secret receipt by the checkout
+// so the same repository can reattach without guessing which folder belongs to it.
+@derive(std.Json)
+pub struct GitCheckout {
+    pub url: str
+    pub id: str
+    pub deployed: str
+    pub history: Vec<str>
+    pub releases: Vec<GitRelease>
+}
+
+priv fn git_remember(state: str, r: GitRecord) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let path = "$state/git/${r.source.name}"
+    if !(std.sys.Fs.exists(path) ?? fail git_damage()) { return }
+    conf_write(path,"checkout",std.json.encode(GitCheckout { url: r.source.url.clone(), id: r.id.clone(), deployed: r.source.deployed.clone(),
+        history: r.source.history.clone(), releases: r.releases.clone() }))?
+}
+
+priv fn git_attach(state: str, mut r: GitRecord) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let path = "$state/git/${r.source.name}"
+    if !(std.sys.Fs.exists(path) ?? fail git_damage()) { r.id = random_hex()?[0..40].clone(); return }
+    let bad = Problem { message: "Existing data in $path. Use the same repository or choose another stack name." }
+    if (std.sys.Fs.lstat(path) ?? fail bad).kind != .Dir { fail bad }
+    let saved = std.json.decode<GitCheckout>(conf_read(path,"checkout")?) ?? fail bad
+    if saved.url != r.source.url || !git_sha(saved.id) { fail bad }
+    if !saved.deployed.is_empty() && (!git_sha(saved.deployed) || !saved.history.contains(saved.deployed)) { fail bad }
+    for h in saved.history { if !git_sha(h) { fail bad } }
+    r.id = saved.id.clone()
+    r.source.deployed = saved.deployed.clone()
+    r.source.history = saved.history.clone()
+    r.releases = saved.releases.clone()
+}
+
+priv fn git_save(state: str, r: GitRecord, remove: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem } {
+    let lock = std.sys.Fs.lock_path_within("$state/git-catalog",std.time.nanos(2000000000)) ?? fail git_damage()
+    defer std.sys.Fs.Lock.release(move lock)
+    let rows: Vec<GitRecord> = []
+    for old in git_catalog(state)? {
+        if old.source.name != r.source.name { rows.push(old.clone()) }
+    }
+    if !remove { rows.push(r.clone()) }
+    let text = std.json.encode(rows)
+    if text.len() > 4194304 { fail Problem { message: "Git settings are full" } }
+    conf_write(state,"git",text)?
+}
+
+priv fn git_edit(mut r: GitRecord, mut k: GitKeys, body: str, admin: bool) needs { std.sys.Env } fails { Problem, std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    c.skip_value()?
+    if !c.at_end() || !body.trim().starts_with("{") { fail git_bad() }
+    let v = std.json.Cursor.new(std.bytes.of_str(body))
+    let x = r.source.clone()
+    x.url = v.str_or("url",x.url)?
+    x.branch = v.str_or("branch",x.branch)?
+    x.folder = v.str_or("folder",x.folder)?
+    x.file = v.str_or("file",x.file)?
+    x.env = v.str_or("env",x.env)?
+    x.auto = v.bool_or("auto",x.auto)?
+    x.minutes = v.u64_or("minutes",x.minutes)?
+    git_validate(x)?
+    let token = v.str_or("token","")?
+    let key = v.str_or("key","")?
+    let secret = v.str_or("secret","")?
+    let clear = v.bool_or("clear",false)?
+    let disable = v.bool_or("disable",false)?
+    if !admin && (clear || disable || !key.is_empty() || !secret.is_empty() || !token.is_empty() || x.url != r.source.url && (x.webhook || x.credential)) {
+        fail Problem { code: 403, message: "Only an administrator can change secrets." }
+    }
+    if clear || x.url != r.source.url || !key.is_empty() || !token.is_empty() { k.token = token.clone(); k.key = key.clone() }
+    if disable || x.url != r.source.url || !secret.is_empty() { k.hook = secret.clone() }
+    if !k.token.is_empty() && (!x.url.starts_with("https://") || !valid_target(k.token)) { fail git_bad() }
+    if !k.key.is_empty() && (!(x.url.starts_with("ssh://") || x.url.starts_with("git@")) || !k.key.starts_with("/") || !git_path(k.key[1..])) { fail git_bad() }
+    if !k.hook.is_empty() && (k.hook.len() < 32 || !valid_target(k.hook) || k.hook.trim() != k.hook) { fail git_bad() }
+    x.webhook = !k.hook.is_empty()
+    x.credential = !k.key.is_empty() || !k.token.is_empty()
+    x.head = ""; x.checked = 0; x.behind = 0; x.commits = ""; x.files = ""; x.error = ""
+    r.source = x
+}

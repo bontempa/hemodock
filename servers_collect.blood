@@ -1,0 +1,88 @@
+/// A collector is a short-lived child. It never opens local files named by remote labels.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Counter {
+    pub id: str
+    pub name: str
+    pub usec: u64
+    pub memory: u64
+    pub limit: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub docker: str
+    pub cores: u64
+    pub memory: u64
+    pub containers: Vec<Summary>
+    pub stacks: Vec<Stack>
+    pub images: str
+    pub networks: str
+    pub volumes: str
+    pub counters: Vec<Counter>
+}
+
+priv fn remote_stacks(rows: Vec<Record>) -> Vec<Stack> {
+    let groups: Vec<Stack> = []
+    let seen: Vec<str> = []
+    for row in rows {
+        let name = row.summary.stack ?? continue
+        if name.is_empty() || row.oneoff || seen.contains(name) { continue }
+        seen.push(name.clone())
+        let total: u64 = 0
+        let running: u64 = 0
+        for c in rows {
+            if !belongs(c,name) { continue }
+            total += 1
+            if c.summary.state == "running" { running += 1 }
+        }
+        groups.push(Stack { name: name.clone(), total, running, files: [], directory: .None, deploy_blocked: .Some(SSH_DEPLOY),
+            state: if running == total { "running" } else if running == 0 { "stopped" } else { "partial" } })
+    }
+    groups.sort_by { a,b => a.name.cmp(b.name) }
+    groups
+}
+
+priv fn counter(id: str, name: str, data: [u8]) -> Counter fails { std.json.Bad } {
+    let obj = std.json.Cursor.new(data)
+    let cpu = obj.field("cpu_stats")?.field("cpu_usage")?.field("total_usage")?.as_u64()?
+    let mem = obj.field("memory_stats")?
+    let used = mem.field("usage")?.as_u64()?
+    let stats = mem.field("stats")?
+    let cache = stats.u64_or("inactive_file",stats.u64_or("total_inactive_file",0)?)?
+    Counter { name: name.clone(), id: id.clone(), usec: cpu/1000, memory: (used - std.num.min(used,cache))/1000, limit: .Some(mem.field("limit")?.as_u64()?) }
+}
+
+priv fn collect_server(socket: str) -> Snapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let rows = records(socket)?
+    let info = engine(socket,"/info",false)?
+    let obj = std.json.Cursor.new(info)
+    let docker = obj.field("ServerVersion")?.as_str()?
+    let cores = obj.field("NCPU")?.as_u64()?
+    let memory = obj.field("MemTotal")?.as_u64()?
+    let images = resources("images",engine(socket,"/images/json",false)?,rows)?
+    let volumes = resources("volumes",engine(socket,"/volumes",false)?,rows)?
+    let networks = resources("networks",engine(socket,"/networks",false)?,rows)?
+    let counters: Vec<Counter> = []
+    for c in rows {
+        if c.summary.state != "running" { continue }
+        let bytes = engine(socket,"/containers/${c.id}/stats?stream=false&one-shot=true",false) ?? continue
+        counters.push(counter(c.id,c.summary.name,bytes) ?? continue)
+    }
+    Snapshot { docker, cores, memory, images, volumes, networks, counters, containers: summaries(rows), stacks: remote_stacks(rows) }
+}
+
+priv fn save_sample(mut link: LinkState, data: Snapshot) needs { std.sys.Clock } {
+    let next: Map<str, History> = Map.new()
+    let now = std.sys.Clock.now()
+    for c in data.counters {
+        let h = link.samples.remove(c.id) ?? History {}
+        record_sample(mut h,now,c.usec,c.memory,c.limit)
+        next.insert(c.id.clone(),h)
+    }
+    link.samples = next
+    link.snapshot = .Some(data.clone())
+    link.at = wall_seconds()
+    link.error = ""
+}

@@ -1,0 +1,195 @@
+namespace hemodock
+
+pub struct TemplatesState {}
+
+@derive(std.Json)
+pub struct AppTemplate {
+    pub name: str
+    pub text: str
+    pub category: str = "Custom"
+    pub description: str = "Saved Compose file"
+    pub site: str = ""
+    pub notes: str = "Review the file, especially permissions, ports and folders, before deploying."
+    pub port: str = ""
+}
+
+// One service per app unless the project requires a separate database, cache or worker.
+priv fn app_probe(command: str) -> str {
+    if command.is_empty() { return "" }
+    "    healthcheck:\n      test: [\"CMD-SHELL\", ${std.json.encode(command)}]\n      interval: 30s\n      timeout: 8s\n      retries: 5\n      start_period: 60s\n"
+}
+
+priv fn app_dependencies(mut text: str, mut volumes: str, kind: str) {
+    if kind.is_empty() { return }
+    let cache = kind == "cloud" || kind == "paperless" || kind == "immich"
+    text.push("    depends_on:\n      database: {condition: service_healthy}\n")
+    if cache { text.push("      redis: {condition: service_healthy}\n") }
+    volumes.push("  dbdata:\n")
+    text.push("  database:\n    restart: unless-stopped\n")
+    if kind == "maria" {
+        text.push("    image: mariadb:11\n    volumes: ['dbdata:/var/lib/mysql']\n    environment:\n      MARIADB_DATABASE: app\n      MARIADB_USER: app\n      MARIADB_PASSWORD: '{{PASSWORD}}'\n      MARIADB_RANDOM_ROOT_PASSWORD: '1'\n")
+        text.push(app_probe("healthcheck.sh --connect --innodb_initialized"))
+    } else {
+        let password = if kind == "cloud" || kind == "paperless" { "{{DBPASS}}" } else { "{{PASSWORD}}" }
+        if kind == "immich" {
+            text.push("    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0\n    volumes: ['dbdata:/var/lib/postgresql/data']\n    shm_size: 128mb\n")
+        } else { text.push("    image: postgres:18\n    volumes: ['dbdata:/var/lib/postgresql']\n") }
+        text.push("    environment:\n      POSTGRES_USER: app\n      POSTGRES_DB: app\n      POSTGRES_PASSWORD: '$password'\n")
+        if kind == "immich" { text.push("      POSTGRES_INITDB_ARGS: '--data-checksums'\n") }
+        text.push(app_probe("pg_isready -h 127.0.0.1 -U app -d app"))
+    }
+    if cache {
+        let image = if kind == "cloud" { "redis:8-alpine" } else { "valkey/valkey:9-alpine" }
+        text.push("  redis:\n    image: $image\n    restart: unless-stopped\n    volumes: ['redisdata:/data']\n")
+        text.push(app_probe(if kind == "cloud" { "redis-cli ping | grep -q PONG" } else { "valkey-cli ping | grep -q PONG" }))
+        volumes.push("  redisdata:\n")
+    }
+    if kind == "immich" {
+        text.push("  immich-machine-learning:\n    image: ghcr.io/immich-app/immich-machine-learning:v4\n    restart: unless-stopped\n    volumes: ['models:/cache']\n    healthcheck: {disable: false}\n")
+        volumes.push("  models:\n")
+    }
+}
+
+// Mount specs are either named volumes or bind mounts inside the chosen data folder.
+priv fn builtin_app(name: str, category: str, description: str, site: str, image: str, ports: str, mounts: str, notes: str, env: str = "", probe: str = "", options: str = "", deps: str = "") -> AppTemplate {
+    let pair = ports.split(":")
+    let text = "services:\n  app:\n    image: $image\n    restart: unless-stopped\n    ports:\n      - '127.0.0.1:{{PORT}}:${pair[1]}'\n"
+    if options == "dns" { text.push("      - '127.0.0.1:53:53/tcp'\n      - '127.0.0.1:53:53/udp'\n") }
+    else if !options.is_empty() { text.push("    $options\n") }
+    text.push("    environment:\n      TZ: '{{TZ}}'\n")
+    if !env.is_empty() {
+        for v in env.split(" ") {
+            let cut = v.find("=") ?? continue
+            text.push("      ${v[0..cut]}: '${v[cut+1..]}'\n")
+        }
+    }
+    let volumes = ""
+    if !mounts.is_empty() {
+        text.push("    volumes:\n")
+        for v in mounts.split(" ") {
+            text.push("      - '$v'\n")
+            if !v.starts_with("{{DATA}}") { volumes.push("  ${v.split(":")[0]}:\n") }
+        }
+    }
+    text.push(app_probe(probe))
+    app_dependencies(mut text,mut volumes,deps)
+    if !volumes.is_empty() { text.push("volumes:\n$volumes") }
+    AppTemplate { name: name.clone(), category: category.clone(), description: description.clone(), site: site.clone(), notes: notes.clone(), text, port: pair[0].clone() }
+}
+
+priv fn catalogue() -> Vec<AppTemplate> {
+    let out: Vec<AppTemplate> = []
+    out.push(builtin_app("Vaultwarden", "Security", "Keep a private password vault.", "https://github.com/dani-garcia/vaultwarden", "vaultwarden/server:1.38.0", "8080:80", "vault:/data", "Create your first account locally, then turn off sign-ups. Use HTTPS for network access.", "SIGNUPS_ALLOWED=true"))
+    out.push(builtin_app("Immich", "Photos", "Back up photos and search them by face or place.", "https://docs.immich.app/install/docker-compose/", "ghcr.io/immich-app/immich-server:v4", "2283:2283", "{{DATA}}/photos:/data cache:/cache", "Allow at least 6 GB of memory. Back up the photos and database together.", "DB_HOSTNAME=database DB_USERNAME=app DB_DATABASE_NAME=app DB_PASSWORD={{PASSWORD}} REDIS_HOSTNAME=redis IMMICH_MACHINE_LEARNING_URL=http://immich-machine-learning:3003", "", "", "immich"))
+    out.push(builtin_app("Home Assistant", "Home", "Automate lights, sensors and household routines.", "https://www.home-assistant.io/installation/linux/", "ghcr.io/home-assistant/home-assistant:2026.12", "8123:8123", "{{DATA}}/config:/config", "Manual device setup only. Automatic discovery can require host networking, which removes network isolation. No host devices are shared.", "", "python3 -c \"import socket;socket.create_connection(('127.0.0.1',8123),3)\"", "stop_grace_period: 60s"))
+    out.push(builtin_app("Uptime Kuma", "Monitoring", "Watch websites and get alerts when they go down.", "https://github.com/louislam/uptime-kuma", "louislam/uptime-kuma:2", "3001:3001", "monitor:/app/data", "Create the first administrator before sharing the site."))
+    out.push(builtin_app("Paperless-ngx", "Documents", "Scan, tag and search household paperwork.", "https://docs.paperless-ngx.com/setup/", "ghcr.io/paperless-ngx/paperless-ngx:3.6.3", "8000:8000", "index:/usr/src/paperless/data media:/usr/src/paperless/media {{DATA}}/export:/usr/src/paperless/export {{DATA}}/consume:/usr/src/paperless/consume", "Sign in as admin. Imported files leave the consume folder; keep a separate backup.", "PAPERLESS_ADMIN_USER=admin PAPERLESS_ADMIN_PASSWORD={{PASSWORD}} PAPERLESS_SECRET_KEY={{SECRET}} PAPERLESS_TIME_ZONE={{TZ}} PAPERLESS_REDIS=redis://redis:6379 PAPERLESS_DBENGINE=postgresql PAPERLESS_DBHOST=database PAPERLESS_DBNAME=app PAPERLESS_DBUSER=app PAPERLESS_DBPASS={{DBPASS}}", "python3 -c \"import socket;socket.create_connection(('127.0.0.1',8000),3)\"", "", "paperless"))
+    out.push(builtin_app("Nextcloud", "Files", "Sync files, calendars and contacts.", "https://github.com/nextcloud/docker", "nextcloud:35-apache", "8080:80", "cloud:/var/www/html", "Sign in as admin. Add your network address to trusted domains before sharing.", "NEXTCLOUD_ADMIN_USER=admin NEXTCLOUD_ADMIN_PASSWORD={{PASSWORD}} POSTGRES_HOST=database POSTGRES_DB=app POSTGRES_USER=app POSTGRES_PASSWORD={{DBPASS}} REDIS_HOST=redis", "php -r 'exit(@fsockopen(\"127.0.0.1\",80)?0:1);'", "", "cloud"))
+    out.push(builtin_app("Gitea", "Development", "Host Git repositories and review changes.", "https://docs.gitea.com/installation/install-with-docker", "gitea/gitea:1", "3000:3000", "git:/data", "Choose PostgreSQL on the setup page. Use HTTP for Git; the SSH port is not published.", "GITEA__database__DB_TYPE=postgres GITEA__database__HOST=database:5432 GITEA__database__NAME=app GITEA__database__USER=app GITEA__database__PASSWD={{PASSWORD}}", "wget -qO- http://127.0.0.1:3000/api/healthz", "", "postgres"))
+    out.push(builtin_app("Grafana", "Monitoring", "Build dashboards from metrics and logs.", "https://grafana.com/docs/grafana/latest/setup-grafana/installation/docker/", "grafana/grafana:13.4.1", "3000:3000", "dashboards:/var/lib/grafana", "Sign in as admin, then connect a data source.", "GF_SECURITY_ADMIN_PASSWORD={{PASSWORD}}", "wget -qO- http://127.0.0.1:3000/api/health"))
+    out.push(builtin_app("Prometheus", "Monitoring", "Collect time series and query recent measurements.", "https://prometheus.io/docs/prometheus/latest/installation/", "prom/prometheus:v3", "9090:9090", "metrics:/prometheus", "Starts with self-monitoring. No login by default; keep it private.", "", "wget -qO- http://127.0.0.1:9090/-/ready"))
+    out.push(builtin_app("n8n", "Automation", "Connect services with visual workflows.", "https://docs.n8n.io/deploy/host-n8n/install-options/install-with-docker/", "n8nio/n8n:2", "5678:5678", "workflows:/home/node/.n8n", "Save the encryption key with your backup. Use localhost or an HTTPS proxy for sign-in.", "GENERIC_TIMEZONE={{TZ}} N8N_ENCRYPTION_KEY={{PASSWORD}} N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true", "node -e \"fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1))\""))
+    out.push(builtin_app("AdGuard Home", "Network", "Filter unwanted domains on your home network.", "https://github.com/AdguardTeam/AdGuardHome/wiki/Docker", "adguard/adguardhome:v1.0.3", "3000:3000", "work:/opt/adguardhome/work config:/opt/adguardhome/conf", "Choose port 3000 for the web panel during setup. DNS also needs free TCP and UDP port 53. Never expose DNS to the internet.", "", "", "dns"))
+    out.push(builtin_app("Caddy", "Web", "Serve a local folder over HTTP.", "https://hub.docker.com/_/caddy", "caddy:2", "8080:80", "{{DATA}}/site:/usr/share/caddy:ro state:/data config:/config", "Put index.html in the site folder. Configure a domain and HTTPS before public use.", "", "wget -qO- http://127.0.0.1:2019/config/"))
+    out.push(builtin_app("Traefik", "Network", "Route requests to internal services.", "https://doc.traefik.io/traefik/reference/install-configuration/providers/others/file/", "traefik:v3", "8080:80", "{{DATA}}/routes:/routes:ro", "Add routing files to the routes folder. No Docker socket is needed; mounting it would give access to the whole server.", "", "traefik healthcheck --ping", "command: [\"--entrypoints.web.address=:80\", \"--providers.file.directory=/routes\", \"--ping=true\"]"))
+    out.push(builtin_app("Mealie", "Home", "Organize recipes and plan family meals.", "https://mealie.io/documentation/getting-started/installation/sqlite/", "ghcr.io/mealie-recipes/mealie:v3.33.0", "9925:9000", "recipes:/app/data", "Use local storage for this small-household SQLite setup. Change the default login before sharing.", "ALLOW_SIGNUP=false"))
+    out.push(builtin_app("Actual Budget", "Home", "Plan spending and reconcile personal accounts.", "https://actualbudget.org/docs/install/docker/", "actualbudget/actual-server:26.12.0", "5006:5006", "budget:/data", "Open on localhost or use an HTTPS proxy for browser storage support.", "", "node -e \"fetch('http://127.0.0.1:5006/').then(r=>process.exit(r.ok?0:1))\""))
+    out.push(builtin_app("Audiobookshelf", "Media", "Stream audiobooks and follow podcasts.", "https://www.audiobookshelf.org/docs/", "ghcr.io/advplyr/audiobookshelf:3.0.1", "13378:80", "config:/config metadata:/metadata {{DATA}}/books:/audiobooks {{DATA}}/podcasts:/podcasts", "Choose /audiobooks or /podcasts when adding your first library."))
+    out.push(builtin_app("Navidrome", "Media", "Stream a private music collection.", "https://www.navidrome.org/docs/installation/docker/", "navidrome/navidrome:0.66.0", "4533:4533", "library:/data {{DATA}}/music:/music:ro", "Place audio files in the music folder; the app has read-only access."))
+    out.push(builtin_app("FreshRSS", "Reading", "Follow blogs and news feeds in one inbox.", "https://github.com/FreshRSS/FreshRSS/blob/edge/Docker/README.md", "freshrss/freshrss:1", "8080:80", "feeds:/var/www/FreshRSS/data extensions:/var/www/FreshRSS/extensions", "Choose SQLite in the setup wizard. Feeds refresh every 20 minutes.", "CRON_MIN=*/20"))
+    out.push(builtin_app("Stirling PDF", "Documents", "Merge, split and transform PDFs in a browser.", "https://docs.stirlingpdf.com/Installation/Docker/", "stirlingtools/stirling-pdf:3.6.3", "8080:8080", "settings:/configs", "Keep this document processor local unless you have configured access controls."))
+    out.push(builtin_app("ntfy", "Notifications", "Send phone notifications over HTTP.", "https://docs.ntfy.sh/install/", "binwiederhier/ntfy:v2", "8080:80", "cache:/var/cache/ntfy", "Anyone who can reach the service can read or send messages by default. Configure access before sharing.", "", "wget -qO- http://127.0.0.1/v1/health", "command: [\"serve\", \"--cache-file\", \"/var/cache/ntfy/cache.db\"]"))
+    out.push(builtin_app("Jellyfin", "Media", "Watch your own movies and shows.", "https://jellyfin.org/docs/general/installation/container/", "jellyfin/jellyfin:10", "8096:8096", "config:/config cache:/cache {{DATA}}/media:/media:ro", "Choose /media as your library. Device discovery is off in this isolated setup."))
+    out.push(builtin_app("Syncthing", "Files", "Sync folders directly between devices.", "https://github.com/syncthing/syncthing/blob/main/README-Docker.md", "syncthing/syncthing:2", "8384:8384", "sync:/var/syncthing", "Set a web password immediately. Peer connections use outgoing traffic and relays; no discovery ports are exposed."))
+    out.push(builtin_app("Gotify", "Notifications", "Deliver private alerts from your apps.", "https://gotify.net/docs/install", "gotify/server:2", "8080:80", "alerts:/app/data", "Sign in as admin with the generated password.", "GOTIFY_DEFAULTUSER_PASS={{PASSWORD}}"))
+    out.push(builtin_app("WordPress", "Web", "Publish a blog with your own themes and plugins.", "https://hub.docker.com/_/wordpress", "wordpress:7-apache", "8080:80", "site:/var/www/html", "Finish installation locally before making the blog available to others.", "WORDPRESS_DB_HOST=database WORDPRESS_DB_USER=app WORDPRESS_DB_NAME=app WORDPRESS_DB_PASSWORD={{PASSWORD}}", "php -r 'exit(@fsockopen(\"127.0.0.1\",80)?0:1);'", "", "maria"))
+    out.push(builtin_app("Homepage", "Home", "Collect links to your home services.", "https://gethomepage.dev/installation/docker/", "ghcr.io/gethomepage/homepage:v1", "3000:3000", "{{DATA}}/config:/app/config", "Add your LAN address and port to HOMEPAGE_ALLOWED_HOSTS in the preview to share. No Docker socket is needed.", "HOMEPAGE_ALLOWED_HOSTS=localhost:{{PORT}},127.0.0.1:{{PORT}}"))
+    out.push(builtin_app("File Browser", "Files", "Browse and upload files through a web page.", "https://github.com/filebrowser/filebrowser/blob/master/docs/installation.md", "filebrowser/filebrowser:v2", "8080:80", "files:/srv database:/database config:/config", "Find the initial admin password in the first startup log and change it."))
+    out.push(builtin_app("PostgreSQL", "Data", "Store relational data for applications.", "https://hub.docker.com/_/postgres", "postgres:19", "5432:5432", "database:/var/lib/postgresql", "Connect as postgres. Do not reuse an older database folder.", "POSTGRES_PASSWORD={{PASSWORD}}", "pg_isready -U postgres"))
+    out.push(builtin_app("MariaDB", "Data", "Host a MySQL-compatible database.", "https://hub.docker.com/_/mariadb", "mariadb:11", "3306:3306", "database:/var/lib/mysql", "Create a separate database user for each app.", "MARIADB_ROOT_PASSWORD={{PASSWORD}}", "healthcheck.sh --connect --innodb_initialized"))
+    out.push(builtin_app("Adminer", "Data", "Browse and edit databases in a web page.", "https://hub.docker.com/_/adminer", "adminer:6", "8080:8080", "", "Connect to the database by its network address, not localhost.", "", "php -r 'exit(@fsockopen(\"127.0.0.1\",8080)?0:1);'"))
+    out.push(builtin_app("NGINX", "Web", "Publish a folder of static web pages.", "https://hub.docker.com/_/nginx", "nginx:1-alpine", "8080:80", "{{DATA}}/site:/usr/share/nginx/html:ro", "Add index.html to the site folder first.", "", "nginx -t"))
+    out
+}
+
+priv fn custom_apps(dir: str) -> Vec<AppTemplate> needs { std.sys.Fs } fails { Problem } {
+    let text = conf_read(dir,"templates")?
+    if text.is_empty() && !(std.sys.Fs.exists("$dir/conf/templates.json") ?? true) { return [] }
+    std.json.decode<Vec<AppTemplate>>(text) ?? fail Problem { message: "could not read saved apps" }
+}
+
+priv fn all_apps(dir: str) -> Vec<AppTemplate> needs { std.sys.Fs } fails { Problem } {
+    let list = catalogue()
+    for app in custom_apps(dir)? { list.push(app.clone()) }
+    list
+}
+
+priv fn app_input(text: str) -> Vec<AppTemplate> fails { Problem } {
+    let bad = Problem { code: 400, message: "provide names and Compose files for up to 100 apps" }
+    let apps = std.json.decode<Vec<AppTemplate>>(text) ?? fail bad
+    if apps.is_empty() || apps.len() > 100 { fail bad }
+    let list: Vec<AppTemplate> = []
+    let names: Vec<str> = []
+    for a in catalogue() { names.push(std.text.lower(a.name)) }
+    for a in apps {
+        if !valid_target(a.name) || a.name.len() > 80 || a.name.trim().is_empty() || a.text.trim().is_empty() || a.text.len() > 524288 { fail bad }
+        let key = std.text.lower(a.name)
+        if names.contains(key) { fail Problem { code: 409, message: "duplicate app name" } }
+        names.push(key)
+        list.push(AppTemplate { name: a.name.clone(), text: a.text.clone() })
+    }
+    list
+}
+
+priv fn route_templates(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"choose this machine to use apps") }
+    if !req.post && parts.len() == 3 {
+        if may(s,req,MANAGE) { return Reply { body: std.json.encode(all_apps(s.settings.state)?) } }
+        return Reply { body: std.json.encode(catalogue()) }
+    }
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    if parts.len() != 4 || parts[3] != "save" || !req.post { return refuse(404,"not found") }
+    let _ = app_input(body)?
+    start_job(mut s,JobSpec { kind: "template", target: "catalogue", action: "save", args: ["template","save"], input: body.clone(), by: req.who.name.clone(), peer: req.peer.clone() })?
+}
+
+priv fn save_apps(dir: str, apps: Vec<AppTemplate>) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let lock = std.sys.Fs.try_lock_path("$dir/templates.lock") ?? fail Problem { message: "cannot lock app settings" }
+    let .Some(held) = move lock else { fail Problem { message: "apps busy" } }
+    defer std.sys.Fs.Lock.release(move held)
+    let list = custom_apps(dir)?
+    for a in apps {
+        for b in list { if std.text.lower(a.name) == std.text.lower(b.name) { fail Problem { message: "an app already has that name" } } }
+        list.push(a.clone())
+    }
+    let text = std.json.encode(list)
+    if text.len() > 8388608 { fail Problem { message: "app storage full" } }
+    conf_write(dir,"templates",text)?
+}
+
+priv fn command_templates(s: Settings) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage } {
+    let args = s.rest
+    if args.len() == 1 && args[0] == "save" {
+        let input = std.bytes.Bytes.new()
+        let bad = Problem { message: "invalid app input" }
+        while (std.sys.Stdio.read_in(mut input) ?? fail bad) > 0 { if input.len() > BODY_LIMIT { fail bad } }
+        let list = app_input(input.to_str() ?? fail bad)?
+        let turn = begin_turn(s.state,"template","catalogue","save")?
+        let result = try save_apps(s.state,list)
+        end_turn(s.state,turn,result.is_ok())?
+        if result is .Err(e) { fail e.clone() }
+        emit("Saved ${list.len()} apps.\n")
+        return
+    }
+    let list = all_apps(s.state)?
+    if args.len() == 1 && args[0] == "list" { for a in list { emit("${clean(a.name,false)}\n") }; return }
+    if args.len() == 2 && args[0] == "show" {
+        for a in list { if std.text.lower(a.name) == std.text.lower(args[1]) { emit(clean(a.text,true)); return } }
+        fail Problem { message: "app not found" }
+    }
+    fail Usage { message: "template list | show NAME" }
+}
+
+priv fn tick_templates(mut _s: Server, _now: u64) {}
+priv fn done_templates(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) {}

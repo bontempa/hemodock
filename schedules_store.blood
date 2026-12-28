@@ -1,0 +1,43 @@
+namespace hemodock
+
+priv fn automation_input() -> str needs { std.sys.Stdio } fails { Problem } {
+    let bad = Problem { message: "Expected JSON on standard input." }
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut b) ?? fail bad) > 0 { if b.len() > 4194304 { fail bad } }
+    b.to_str() ?? fail bad
+}
+
+priv fn automation_pipe(cmd: std.sys.Command, input: str) -> str needs { std.sys.Process } fails { Problem } {
+    let bad = Problem { message: "The command failed or timed out." }
+    let child = std.sys.spawn_stdin(cmd) ?? fail bad
+    if !(try child.write_all(std.bytes.of_str(input))).is_ok() { std.sys.PipeChild.abort(move child); fail bad }
+    let result = std.sys.PipeChild.close(move child) ?? fail bad
+    if result.timed_out || result.status != .Code(0) { fail bad }
+    result.stdout
+}
+
+@derive(std.Json)
+pub struct AutomationEdit { pub before: str, pub after: str }
+
+priv fn automation_edit(mut s: Server, req: Request, area: str, action: str, before: str, after: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { Problem } {
+    let input = std.json.encode(AutomationEdit { before: fingerprint(before), after: after.clone() })
+    if input.len() > 4194304 { return refuse(413, "Too many settings.") }
+    start_job(mut s, JobSpec { kind: area.clone(), target: "settings", action: action.clone(), by: req.who.name.clone(), peer: req.peer.clone(), server: req.server.clone(), args: [area.clone(), "save", action.clone()], input })?
+}
+
+priv fn automation_save(state: str, area: str, change: AutomationEdit) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    private_dir("$state/conf")?
+    let bad = Problem { message: "Settings changed. Refresh and try again.", code: 409 }
+    let lock = std.sys.Fs.try_lock_path("$state/conf/$area.json") ?? fail bad
+    let .Some(held) = move lock else { fail bad }
+    defer std.sys.Fs.Lock.release(move held)
+    if fingerprint(conf_read(state, area)?) != change.before { fail bad }
+    conf_write(state, area, change.after)?
+}
+
+priv fn automation_turn(state: str, area: str, action: str, change: AutomationEdit) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, Journal } fails { Problem } {
+    let t = begin_turn(state, area, "settings", action)?
+    let result = try automation_save(state, area, change)
+    end_turn(state, t, result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}

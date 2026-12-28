@@ -1,0 +1,90 @@
+namespace hemodock
+
+test "alerts: debounce, group flaps, remind only when requested" {
+    let r = AlertRule { kind: "cpu", name: "busy", wait: 20 }
+    let x = AlertIncident { rule: "busy", kind: "cpu", target: "worker", since: 100 }
+    assert alert_transition(mut x,r,true,119,false).is_empty()
+    assert alert_transition(mut x,r,true,120,true).is_empty()
+    assert !alert_transition(mut x,r,true,121,false).is_empty()
+    assert alert_transition(mut x,r,false,122,false).is_empty()
+    assert alert_transition(mut x,r,true,125,false).is_empty()
+    assert alert_transition(mut x,r,true,200,false).is_empty()
+    r.reminder = 1
+    assert alert_transition(mut x,r,true,201,false).starts_with("Reminder")
+    assert alert_transition(mut x,r,false,205,false).is_empty()
+    assert alert_transition(mut x,r,false,215,false).starts_with("All clear")
+}
+
+test "alerts: transport settings reject config injection and unsupported protocols" {
+    for url in ["file:///etc/hosts","https://","https://example.org/\nurl=x","http://a/\"x"] {
+        assert !alert_channel(AlertChannel { name: "test", kind: "webhook", url: url.clone() })
+    }
+    for kind in ["webhook","discord","slack","ntfy","gotify","pushover","telegram"] {
+        let c = AlertChannel { name: "test", kind: kind.clone(), url: if kind == "pushover" || kind == "telegram" { "" } else { "https://example.org/" }, token: "abc", recipient: "123" }
+        assert alert_curl(AlertMail { channel: c, message: "message" })?.contains("data-raw")
+    }
+}
+test "alerts: counters close gaps, never count lifetime or overlapping events twice" {
+    let j = AlertJournal {}
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let row = AlertRow { id, name: "a", stack: "", unhealthy: false, off: false, exited: false, running: true, counter: .Some(40) }
+    assert alert_merge(mut j,mut row,100)
+    assert row.confirmed.is_empty()
+    row.counter = .Some(42)
+    assert alert_merge(mut j,mut row,110)
+    assert row.confirmed.len() == 2 && j.gap == 110
+    let s = Server { settings: Settings {}, token: "", host: "" }
+    let r = AlertRule { name: "r", kind: "restart", count: 2, minutes: 1 }
+    let sample = AlertSample { events: true }
+    assert alert_detect(s,r,row,sample,111) == .Some(true)
+    assert alert_detect(s,r,row,sample,165) == .Some(false)
+    row.starts = [101,105]
+    r.count = 3
+    assert alert_detect(s,r,row,sample,111) == .Some(false)
+}
+
+test "alerts: outbox preserves order and folds a pending incident" {
+    let ledger = AlertLedger { incidents: [] }
+    let channel = AlertChannel { name: "local", kind: "webhook", url: "http://127.0.0.1/" }
+    let incident = AlertIncident { rule: "down", target: "a", kind: "crash", since: 1 }
+    alert_enqueue(mut ledger,channel,incident,"Crash A",10)
+    incident.target = "b"
+    alert_enqueue(mut ledger,channel,incident,"Crash B",11)
+    incident.target = "a"
+    incident.ended = 20
+    alert_enqueue(mut ledger,channel,incident,"Clear A",20)
+    assert ledger.pending.len() == 2
+    assert alert_delivery_text(ledger.pending[0]) == "Occurred and cleared — Crash A"
+    assert alert_delivery_text(ledger.pending[1]) == "Crash B"
+}
+
+test "alerts: available updates follow the rule scope, remote actions never hide local ones" {
+    let s = Server { settings: Settings {}, token: "", host: "" }
+    s.areas.updates.available = ["web","db","quiet"]
+    let row = AlertRow { id: "", name: "web", stack: "shop", unhealthy: false, off: false, exited: false, running: true, counter: .None }
+    let db = row.clone()
+    db.name = "db"; db.stack = "other"
+    let quiet = row.clone()
+    quiet.name = "quiet"; quiet.off = true
+    let sample = AlertSample { online: true, rows: [row.clone(),db,quiet] }
+    let r = AlertRule { name: "u", kind: "update" }
+    assert alert_rule(r)
+    let unknown: Vec<str> = []
+    assert alert_bad(s,r,sample,100,mut unknown) == ["web","db"]
+    r.stacks = ["shop"]
+    assert alert_bad(s,r,sample,100,mut unknown) == ["web"]
+    sample.online = false
+    assert alert_bad(s,r,sample,100,mut unknown).is_empty() && unknown == ["*"]
+    sample.online = true
+    let far = Event { at: 99, action: "stop", kind: "remote-container", target: "web", ok: true, seconds: 0, source: "web" }
+    let near = far.clone()
+    near.kind = "container"; near.ok = false
+    sample.history = .Some([far,near])
+    r.kind = "failed"
+    assert alert_bad(s,r,sample,100,mut unknown) == ["web"]
+}
+
+test "history: actions on other servers have their own kind" {
+    assert remote_kind("stack") == "remote-stack" && remote_kind("remote-stack") == "remote-stack"
+    assert word(remote_kind("container")) && !is_remote("stack")
+}

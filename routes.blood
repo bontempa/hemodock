@@ -1,0 +1,145 @@
+/// Authenticated routes; published responses never serialize raw Engine objects.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Overview {
+    pub host: str
+    pub docker: str
+    pub version: str
+    pub passwordless_lan: bool
+    pub actions_allowed: bool
+    pub cores: u64
+    pub memory: u64
+    pub step: u64
+    pub usage: Vec<UsageRow>
+    pub age: u64 = 0
+    pub now: u64
+    pub containers: Vec<Summary>
+    pub stacks: Vec<Stack>
+    pub job: Option<Job>
+    pub manage_allowed: bool
+    pub shell_allowed: bool
+    pub server: str
+    pub user: str
+    pub level: u64
+    pub limited: bool
+    pub app_health: Feed
+    pub observations: Vec<Observation>
+}
+
+@derive(std.Json)
+pub struct Login {
+    pub token: str
+}
+
+/// `rows` holds everything, for the shared telemetry. The reader only gets what the account may see.
+priv fn overview(mut s: Server, req: Request, rows: Vec<Record>, docker: str, groups: Vec<Stack>) -> str needs { std.sys.Clock } {
+    let app_health = current_feed(s.feed.result,wall_seconds())
+    observe_apps(mut s.telemetry,app_health)
+    observe_rows(mut s.telemetry,rows,s.samples,wall_seconds(),std.sys.Clock.now())
+    let visible = user_rows(req.who.stacks,rows)
+    let shown: Vec<Stack> = []
+    for g in groups { if sees(s,req.who,g.name) { shown.push(g.clone()) } }
+    let limited = !req.who.stacks.is_empty()
+    if limited { app_health = Feed { state: "disabled" } }
+    std.json.encode(Overview { limited, app_health, observations: if limited { [] } else { s.telemetry.events.clone() }, host: s.host.clone(), docker: docker.clone(), version: VERSION, passwordless_lan: !s.settings.lan.is_empty(), actions_allowed: may(s, req, ACT), manage_allowed: may(s, req, MANAGE), shell_allowed: may(s, req, CONSOLE), server: req.server.clone(), user: req.who.name.clone(), level: req.who.level, now: wall_seconds(),
+        cores: s.cores, memory: s.memory, step: SAMPLE_SECONDS, usage: usage_rows(visible, s.samples),
+        containers: summaries(visible), stacks: shown, job: latest_job(s,req.who) })
+}
+
+priv fn set_cookie(id: str, secure: bool) -> Reply {
+    let age = if id.is_empty() { "0" } else { "43200" }
+    let cookie = "hemodock=$id; HttpOnly; SameSite=Strict; Path=/; Max-Age=$age"
+    if secure { cookie.push("; Secure") }
+    Reply { status: "204 No Content", body: "", cookie }
+}
+
+priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    let req = asked.clone()
+    let path = req.path.clone()
+    let lan = !s.settings.lan.is_empty()
+    if lan && (path == "/login" || path == "/logout") { return refuse(404,"not found") }
+    let now = wall_seconds()
+    if !req.post {
+        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
+        if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
+        if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
+    } else if path == "/login" {
+        let login = std.json.decode<Login>(body) ?? return user_login(mut s,req,body,now)?
+        let valid = same(login.token, s.token)
+        user_audit(s.settings.state,"admin",req.peer,"sign-in","token",if valid { "ok" } else { "failed" })
+        if !valid { return refuse(401,"sign in") }
+        let id = random_hex()?
+        remember(mut s.sessions, id, now)
+        return set_cookie(id, s.settings.secure)
+    }
+    if path.starts_with("/hooks/") { return hook(mut s, req, path.split("/"), body)? }
+    req.who = identify(s, req, now)
+    if req.who.level == 0 { return refuse(401,"sign in") }
+    if req.who.key { user_touch(s,req,now)? }
+    if path == "/logout" && req.post {
+        let _ = user_end(mut s,req.who.name,fingerprint(req.cookie))
+        return set_cookie("", s.settings.secure)
+    }
+    let parts = path.split("/")
+    let wrong = refuse(405,"method not allowed")
+    let missing = refuse(404,"not found")
+    if path == "/" || path == "/health" || path == "/version" || path == "/login" || path == "/logout" { return wrong }
+    if parts.len() < 3 || parts[1] != "api" { return missing }
+    let kind = parts[2].clone()
+    if !req.who.stacks.is_empty() {
+        if !req.server.is_empty() { return missing }
+        if kind == "history" && !req.post { return user_history(s,req.who,"")? }
+        if kind == "search" && req.post { return user_search(mut s,req,body)? }
+        if kind != "overview" && kind != "containers" && kind != "stacks" && kind != "job" && kind != "jobs" && kind != "stream" && kind != "users" { return missing }
+    }
+    if kind == "stream" {
+        if req.post { return wrong }
+        let topic = req.query.lookup_str("topic") ?? ""
+        if !user_topic(s,req.who,topic) { return missing }
+        if topic != "events" && topic_at(s, topic) is .None { return missing }
+        if topic.starts_with("term-") && !terminal_owner(s, req, topic) { return refuse(403, "not your terminal") }
+        return Reply { kind: "text/event-stream", body: topic_start(s, topic), stream: topic, reader: .Some(req.clone()) }
+    }
+    if kind == "jobs" && !req.post { return Reply { body: std.json.encode(job_list(s,req.who)) } }
+    if kind != "containers" && kind != "stacks" && parts.len() > 3 || is_area_path(kind) { return area_route(mut s, req, parts, body)? }
+    if !req.server.is_empty() && kind != "icons" && kind != "job" && kind != "history" {
+        return remote_route(mut s, req, parts, body)?
+    }
+    let socket = socket_for(s, req)?
+    if parts.len() == 3 {
+        if kind == "search" {
+            if !req.post { return wrong }
+            return park_read(mut s,req,kind,"","",body,.None)?
+        }
+        if req.post { return wrong }
+        if kind == "metrics" || kind == "overview" || kind == "images" || kind == "volumes" || kind == "networks" {
+            return park_read(mut s,req,kind,"","","",.None)?
+        }
+        if kind == "icons" { return Reply { body: icons(s.settings.icons) } }
+        if kind == "job" { return Reply { body: std.json.encode(latest_job(s,req.who)) } }
+        if kind == "history" {
+            return Reply { body: listing(socket, s.settings.state, kind)? }
+        }
+        return missing
+    }
+    let stack = kind == "stacks"
+    if !stack && kind != "containers" { return missing }
+    let name = segment(parts[3], stack)?
+    let logs = parts.len() == 5 && parts[4] == "logs"
+    if !stack && (parts.len() == 4 || logs) {
+        if req.post { return wrong }
+        let tail: u64 = 200
+        for key in req.query.keys() { if key != "tail" && key != "server" { return refuse(400,"invalid query") } }
+        if logs && req.query.lookup_str("tail") is .Some(text) {
+            tail = number(text)
+            if tail == 0 || tail > 5000 { return refuse(400,"invalid tail") }
+        }
+        return park_read(mut s,req,"detail",name,if logs { "$tail" } else { "0" },"",.None)?
+    }
+    if parts.len() == 5 && is_action(parts[4], stack) {
+        if !req.post { return wrong }
+        return launch(mut s, req, stack, name, parts[4])?
+    }
+    missing
+}

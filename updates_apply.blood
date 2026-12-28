@@ -1,0 +1,219 @@
+/// Re-resolve every container by immutable id before touching a tag. A receipt is
+/// durable before the first pull so an interrupted worker cannot silently retry.
+namespace hemodock
+
+priv fn update_compose(s: Settings, row: UpdateRow, rows: Vec<Record>) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let info = stack_info(rows,row.target)?
+    if info.deploy_blocked is .Some(_) { fail Problem { message: "Stack sources are missing, inconsistent or unreadable." } }
+    let args: Vec<str> = ["compose","-p",row.target.clone(),"--project-directory",info.directory ?? ""]
+    for f in info.files { args.push("-f"); args.push(f.clone()) }
+    let count: u64 = 0
+    for c in rows {
+        if belongs(c,row.target) && (c.summary.service ?? "") == row.service {
+            count += 1
+            for f in env_files(c) { args.push("--env-file"); args.push(f.clone()) }
+        }
+    }
+    if count != 1 { fail Problem { message: "Only single-container services can be updated safely." } }
+    args
+}
+
+priv fn update_current(s: Settings, row: UpdateRow) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let rows = records(s.socket)?
+    for c in rows {
+        if c.summary.name != row.name { continue }
+        let bad = Problem { message: "Container changed. Check again before updating." }
+        if c.oneoff || c.summary.state != "running" || c.id != row.container { fail bad }
+        let now = update_local(s.socket,c) ?? fail bad
+        if now.id != row.id || now.image != row.image || now.stack != row.stack || now.target != row.target || now.service != row.service || now.label != row.label || !update_ref(now.image) || !update_digest(row.id) { fail bad }
+        let args: Vec<str> = if row.stack { update_compose(s,row,rows)? } else { [] }
+        let members = update_plan(s,row,rows,args)?
+        if std.json.encode(members) != std.json.encode(row.dependents) { fail Problem { message: "Shared containers changed. Check again and confirm the restart list." } }
+        if row.stack {
+            for member in members {
+                if member.image == row.image { continue }
+                let tag = update_run(s,["image","inspect","--format","{{.Id}}",member.image.clone()],20)?
+                if tag.trim() != member.id { fail Problem { message: "The image of ${member.name} changed. Check again before updating." } }
+            }
+            return args
+        }
+        if std.sys.Fs.exists(swap_path(s.state,row.name)) ?? fail swap_error() {
+            fail Problem { message:"Run container recover ${row.name} before updating." }
+        }
+        return []
+    }
+    fail Problem { message: "Container no longer exists." }
+}
+
+/// Gate the entire restart group under one deadline. A healthy old dependent
+/// still in the previous namespace is not a successful replacement.
+priv fn update_ready(s: Settings, row: UpdateRow, rows: Vec<Record>, recreated: bool) -> Option<UpdateRow> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message: "Health check failed or the running image changed." }
+    let out = row.clone()
+    let expected: Vec<UpdateMember> = [update_member(row)]
+    for d in row.dependents { expected.push(d.clone()) }
+    for i in 0..expected.len() {
+        let member = expected[i]
+        let found = false
+        for c in rows {
+            if c.summary.name != member.name { continue }
+            if c.summary.state == "exited" || c.summary.state == "dead" { fail bad }
+            if c.summary.state != "running" || (recreated && c.id == member.container) { return .None }
+            let bytes = engine(s.socket,"/containers/${c.id}/json",false) ?? fail bad
+            let root = std.json.Cursor.new(bytes)
+            let state = root.field("State") ?? fail bad
+            if (state.str_or("Status","") ?? fail bad) != "running" { return .None }
+            if (state.opt_field("Health") ?? fail bad) is .Some(h) {
+                let status = h.str_or("Status","") ?? fail bad
+                if status == "unhealthy" { fail bad }
+                if status != "healthy" { return .None }
+            }
+            let now = update_local(s.socket,c) ?? fail bad
+            if now.id != member.id || now.target != row.target || now.service != member.service || now.image != member.image { fail bad }
+            if i == 0 { out = now.clone() } else { out.dependents.push(update_member(now)) }
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(out)
+}
+
+priv fn update_start(s: Settings, args: Vec<str>, row: UpdateRow, timeout: u64, ticket: str, restored: bool) -> UpdateRow needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    if row.stack {
+        let up = args.clone()
+        for a in ["up","-d","--no-build","--no-deps","--pull","never","--force-recreate","--"] { up.push(a.clone()) }
+        let owner = up.clone()
+        owner.push(row.service.clone())
+        let _ = update_run(s,owner,600)?
+        for d in row.dependents {
+            let child = up.clone()
+            child.push(d.service.clone())
+            let _ = update_run(s,child,600)?
+        }
+    } else if !restored {
+        // Share one worker, lock lifetime and history turn. No child can inherit
+        // the update ticket, outlive a killed worker or race a second timeout.
+        let edit = Settings { state:s.state.clone(), socket:s.socket.clone(), cmd:"container",
+            rest:["recreate",row.name.clone(),"--image",row.image.clone(),row.container.clone()] }
+        return swap_command(edit,ticket,.Some(row.clone()))? ?? fail swap_error()
+    }
+    let until = std.sys.Clock.now()+timeout*1000000000
+    let bad = Problem { message: "Health check failed or timed out." }
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if update_ready(s,row,records(s.socket)?,!restored)? is .Some(now) {
+            if restored && now.container != row.container { fail bad }
+            return now.clone()
+        }
+    }
+    fail bad
+}
+
+priv fn update_pull(s: Settings, args: Vec<str>, r: UpdateRow) -> UpdateRow needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let pull = args.clone()
+    pull.push("pull")
+    if r.stack { pull.push("--policy"); pull.push("always"); pull.push("--"); pull.push(r.service.clone()) }
+    else { pull.push(r.image.clone()) }
+    let _ = update_run(s,pull,1800)?
+    let bad = Problem { message: "The tag moved. Check again before updating." }
+    let out = update_run(s,["image","inspect","--format","{{json .}}",r.image.clone()],20)?
+    let root = std.json.Cursor.new(std.bytes.of_str(out))
+    let after = UpdateRow { name: r.name.clone(), target: r.target.clone(), stack: r.stack, service: r.service.clone(), image: r.image.clone(), id: root.str_or("Id","") ?? fail bad }
+    after.container = r.container.clone()
+    after.dependents = r.dependents.clone()
+    for i in 0..after.dependents.len() {
+        if after.dependents[i].image == r.image { after.dependents[i].id = after.id.clone() }
+    }
+    update_image(mut after,std.bytes.of_str(out)) ?? fail bad
+    if !update_digest(after.id) || after.old != r.digest || !after.reason.is_empty() { fail bad }
+    // Pulling may take minutes. A newly attached consumer invalidates consent.
+    if update_current(s,r)? != args { fail Problem { message: "The stack source changed during the pull." } }
+    after
+}
+
+priv fn update_restore(s: Settings, args: Vec<str>, row: UpdateRow, timeout: u64, ticket: str, rollback: bool) -> UpdateRow needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let _ = update_run(s,["tag",row.id.clone(),row.image.clone()],20)?
+    if update_tag_id(s,row.image)? != row.id { fail Problem { message:"Cannot verify the restored image tag." } }
+    // On failed standalone edits swap_command already restored the original.
+    update_start(s,args,row,timeout,ticket,!row.stack && !rollback)?
+}
+
+priv fn update_point(mut b: UpdateBook, row: UpdateRow, result: str) {
+    let n = b.history.len()-1
+    b.history[n].result = result.clone()
+    for i in 0..b.rows.len() {
+        if b.rows[i].name == row.name { b.rows[i] = row.clone() }
+    }
+    b.pending = ""
+    b.claim = ""
+}
+
+priv fn update_one(s: Settings, mut b: UpdateBook, row: UpdateRow, rollback: bool, ticket: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let args = update_current(s,row)?
+    let before = row.clone()
+    if rollback {
+        let prev = UpdateRow { name: "", target: "" }
+        for h in b.history { if h.result == "Updated" && h.after.container == row.container { prev = h.before.clone() } }
+        if prev.name != row.name || prev.image != row.image || !update_digest(prev.id) { fail Problem { message: "Rollback target changed." } }
+        before = prev.clone()
+        before.container = row.container.clone()
+        for i in 0..before.dependents.len() {
+            for m in row.dependents { if before.dependents[i].name == m.name { before.dependents[i].container = m.container.clone() } }
+        }
+    } else if row.blocked || row.state != "available" || !update_digest(row.digest) || b.bad.contains(row.digest) { fail Problem { message: "No eligible update." } }
+    b.pending = row.name.clone()
+    b.history.push(UpdateReceipt { before: before.clone(), after: row.clone(), at: wall_seconds(), result: if rollback { "Rolling back" } else { "Pulling" } })
+    if b.history.len() > 100 { let _ = b.history.try_remove(0) }
+    update_save(s.state,b)?
+    let n = b.history.len()-1
+    if !rollback {
+        // Keep the old manifest reachable even if Docker discards dangling images.
+        update_keep(s,mut b,row)?
+        let pulled = try update_pull(s,args,row)
+        if pulled is .Err(e) {
+            let _ = update_run(s,["tag",row.id.clone(),row.image.clone()],20)?
+            update_point(mut b,row,"Pull failed")
+            update_save(s.state,b)?
+            fail e.clone()
+        }
+        if pulled is .Ok(next) {
+            b.history[n].after = next.clone()
+            b.history[n].result = "Checking health"
+            update_save(s.state,b)?
+            emit("${row.name}: ${row.old} → ${next.old}, checking health\n")
+            let result = try update_start(s,args,next,b.clock.timeout,ticket,false)
+            if result is .Ok(now) {
+                let good = now.clone()
+                good.digest = next.old.clone(); good.state = "current"
+                b.history[n].after = good.clone()
+                update_point(mut b,good,"Updated")
+                update_trim(s,mut b,row)
+                update_save(s.state,b)?
+                emit("${row.name}: healthy\n")
+                return
+            }
+        }
+    }
+    if !row.stack && (std.sys.Fs.exists(swap_path(s.state,row.name)) ?? fail swap_error()) {
+        fail Problem { message:"Run container recover ${row.name}, then update resolve." }
+    }
+    emit("${row.name}: restoring ${before.id}\n")
+    b.bad.push(if rollback { row.old.clone() } else { row.digest.clone() })
+    b.history[n].result = "Rolling back"
+    update_save(s.state,b)?
+    let outcome = try update_restore(s,args,before,b.clock.timeout,ticket,rollback)
+    if outcome is .Ok(restored) {
+        before.container = restored.container.clone()
+        before.dependents = restored.dependents.clone()
+        before.blocked = true
+        before.reason = "Held after a failed update or rollback."
+        update_point(mut b,before,if rollback { "Rolled back" } else { "Failed · rolled back" })
+        update_save(s.state,b)?
+        if rollback { emit("Rollback healthy.\n"); return }
+        fail Problem { message: "Update failed health or startup checks. Rolled back and verified the previous image." }
+    }
+    b.history[n].result = "Rollback failed"
+    update_save(s.state,b)?
+    fail Problem { message: "Rollback failed. Automatic changes stopped; inspect the container and previous image ID in update history." }
+}

@@ -1,0 +1,195 @@
+namespace hemodock
+
+pub struct AlertsState {
+    pub next: u64 = 0
+    pub sampled: bool = false
+    pub watch: AlertWatcher = AlertWatcher {}
+    pub testers: Map<str,str> = Map.new()
+    pub tests: Map<str,str> = Map.new()
+    pub warning: str = ""
+}
+
+@derive(std.Json)
+pub struct AlertRule {
+    pub name: str
+    pub kind: str
+    pub enabled: bool = true
+    pub clear: bool = true
+    pub wait: u64 = 0
+    pub reminder: u64 = 0
+    pub threshold: u64 = 90
+    pub count: u64 = 3
+    pub minutes: u64 = 5
+    pub containers: Vec<str> = []
+    pub stacks: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct AlertBook {
+    pub channels: Vec<AlertChannel> = []
+    pub rules: Vec<AlertRule> = []
+    pub muted: u64 = 0
+}
+
+@derive(std.Json)
+pub struct AlertPublic {
+    pub name: str
+    pub kind: str
+    pub url: bool
+    pub token: bool
+    pub recipient: bool
+    pub waiting: u64
+    pub outcome: str
+}
+
+@derive(std.Json)
+pub struct AlertView {
+    pub channels: Vec<AlertPublic> = []
+    pub rules: Vec<AlertRule>
+    pub muted: u64
+    pub incidents: Vec<AlertIncident>
+    pub warning: str
+}
+
+priv fn alert_rule(r: AlertRule) -> bool {
+    if !valid_name(r.name,false) || r.wait > 604800 || r.reminder > 525600 || r.containers.len()+r.stacks.len() > 128 { return false }
+    for n in r.containers { if !valid_name(n,false) { return false } }
+    for n in r.stacks { if !valid_name(n,true) { return false } }
+    match r.kind {
+        "crash" | "unhealthy" | "failed" | "update" => true
+        "docker" => r.containers.is_empty() && r.stacks.is_empty()
+        "restart" => r.count >= 2 && r.count <= 100 && r.minutes > 0 && r.minutes <= 1440
+        "disk" => r.threshold <= 100 && r.containers.is_empty() && r.stacks.is_empty()
+        "cpu" => r.threshold <= 100000
+        "memory" => r.threshold <= 100
+        _ => false
+    }
+}
+
+priv fn alert_decode(raw: str) -> AlertBook fails { Problem } {
+    if raw.is_empty() { return AlertBook {} }
+    let bad = Problem { message: "Cannot read alert settings." }
+    let book = std.json.decode<AlertBook>(raw) ?? fail bad
+    for c in book.channels { if !alert_channel(c) { fail bad } }
+    for r in book.rules { if !alert_rule(r) { fail bad } }
+    book
+}
+
+priv fn alert_view(state: str, book: AlertBook, a: AlertsState) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let view = AlertView { muted: book.muted, rules: book.rules.clone(), incidents: [], warning: a.warning.clone() }
+    let ledger = alert_ledger(state)?
+    let now = wall_seconds()
+    if a.watch.active && a.watch.journal.gap > 0 && now < a.watch.journal.gap+86400 {
+        view.warning.push(" The Docker event stream was interrupted. Some events may be missing.")
+    }
+    if ledger.dropped > 0 && now < ledger.dropped+86400 { view.warning.push(" Some notifications expired or could not be queued.") }
+    for x in ledger.incidents {
+        if x.ended != 0 { view.incidents.push(x.clone()); continue }
+        for r in book.rules { if r.enabled && r.name == x.rule && r.kind == x.kind { view.incidents.push(x.clone()); break } }
+    }
+    for c in book.channels {
+        let waiting: u64 = 0
+        for p in ledger.pending { if p.channel == c.name { waiting += 1 } }
+        view.channels.push(AlertPublic { waiting, name: c.name.clone(), kind: c.kind.clone(), url: !c.url.is_empty(), token: !c.token.is_empty() || !c.password.is_empty(), recipient: !c.recipient.is_empty(), outcome: a.tests.lookup_str(c.name) ?? "" })
+    }
+    std.json.encode(view)
+}
+
+priv fn alert_change(book: AlertBook, action: str, data: str) -> str needs { std.sys.Clock } fails { Problem } {
+    let b = book.clone()
+    let bad = Problem { code: 400, message: "Check the name, settings and scope." }
+    let missing = Problem { code: 404, message: "Not found." }
+    if action == "channel" {
+        let c = std.json.decode<AlertChannel>(data) ?? fail bad
+        if !alert_channel(c) { fail bad }
+        for i in 0..b.channels.len() { if b.channels[i].name == c.name { let _ = b.channels.try_remove(i); break } }
+        b.channels.push(c)
+    } else if action == "rule" {
+        let r = std.json.decode<AlertRule>(data) ?? fail bad
+        if !alert_rule(r) { fail bad }
+        for i in 0..b.rules.len() { if b.rules[i].name == r.name { let _ = b.rules.try_remove(i); break } }
+        b.rules.push(r)
+    } else if action == "remove-rule" {
+        for i in 0..b.rules.len() { if b.rules[i].name == data { let _ = b.rules.try_remove(i); break } }
+        if b.rules.len() == book.rules.len() { fail missing }
+    } else if action == "remove-channel" {
+        for i in 0..b.channels.len() { if b.channels[i].name == data { let _ = b.channels.try_remove(i); break } }
+        if b.channels.len() == book.channels.len() { fail missing }
+    } else if action == "mute" {
+        let minutes = number(data)
+        if minutes < 1 || minutes > 525600 { fail Problem { code: 400, message: "Mute for 1 to 525600 minutes." } }
+        b.muted = wall_seconds()+minutes*60
+    } else if action == "unmute" { b.muted = 0 }
+    else { fail missing }
+    if b.channels.len() > 12 || b.rules.len() > 64 { fail Problem { code: 409, message: "Channel or rule limit reached." } }
+    std.json.encode(b)
+}
+
+priv fn alert_test(book: AlertBook, name: str) -> AlertMail fails { Problem } {
+    for c in book.channels { if c.name == name { return AlertMail { channel: c.clone(), message: "Hemodock test: notifications are working." } } }
+    fail Problem { code: 404, message: "Channel not found." }
+}
+
+priv fn alert_queue(mut s: Server, m: AlertMail, key: str) {
+    want(mut s,TaskSpec { kind: "alerts", key: key.clone(), args: ["--state",s.settings.state.clone(),"alert","send"], input: std.json.encode(m), seconds: 40 })
+}
+
+priv fn route_alerts(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Alerts monitor this machine only.") }
+    if req.post {
+        if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+        if parts.len() < 4 { return refuse(405,"Choose an action.") }
+        if parts[3].contains("channel") || parts[3] == "test" { if gate(s,req,ADMIN) is .Some(no) { return no.clone() } }
+    }
+    let raw = conf_read(s.settings.state,"alert")?
+    let book = alert_decode(raw)?
+    if !req.post {
+        if parts.len() != 3 { return refuse(405,"Use POST.") }
+        return Reply { body: alert_view(s.settings.state,book,s.areas.alerts)? }
+    }
+    let action = parts[3].clone()
+    let named = action == "test" || action == "remove-channel" || action == "remove-rule"
+    if (named && parts.len() != 5) || (!named && parts.len() != 4) { return refuse(404,"Not found.") }
+    let data = if named { segment(parts[4],false)? } else { body.clone() }
+    if action == "test" {
+        let mail = alert_test(book,data)?
+        if is_running(s,"alerts","test-$data") { return refuse(409,"Test already running.") }
+        s.areas.alerts.tests.insert(data.clone(),"Sending…")
+        s.areas.alerts.testers.insert(data.clone(),req.who.name.clone())
+        user_audit(s.settings.state,req.who.name,req.peer,"test-channel",data,"started")
+        alert_queue(mut s,mail,"test-$data")
+        return Reply { status: "202 Accepted", body: "{}" }
+    }
+    let after = alert_change(book,action,data)?
+    if action == "channel" || action == "remove-channel" {
+        let name = if action == "channel" { (std.json.decode<AlertChannel>(data) ?? return refuse(400,"Check channel settings.")).name } else { data.clone() }
+        let _ = s.areas.alerts.tests.remove(name)
+    }
+    automation_edit(mut s,req,"alert",action,raw,after)?
+}
+
+priv fn command_alerts(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let bad = Usage { message: "alert list | test CHANNEL | mute MINUTES | unmute" }
+    if !s.server.is_empty() || s.rest.is_empty() { fail bad }
+    let n = s.rest.len()
+    let a = s.rest[0].clone()
+    if a == "send" && n == 1 { alert_send(std.json.decode<AlertMail>(automation_input()?)?)?; return }
+    if a == "scan" && n == 3 { emit(std.json.encode(alert_scan(s,s.rest[1] == "true",s.rest[2] == "true"))); return }
+    if a == "save" && n == 2 && !(std.sys.Env.var("HEMODOCK_TICKET") ?? "").is_empty() { automation_turn(s.state,"alert",s.rest[1],std.json.decode<AutomationEdit>(automation_input()?)?)?; return }
+    let raw = conf_read(s.state,"alert")?
+    let book = alert_decode(raw)?
+    if a == "list" && n == 1 { emit("${alert_view(s.state,book,AlertsState {})?}\n"); return }
+    if a == "test" && n == 2 {
+        let input = std.json.encode(alert_test(book,s.rest[1])?)
+        let _ = automation_pipe(task_command(TaskSpec { kind: "alerts", args: ["--state",s.state.clone(),"alert","send"] })?,input)?
+        emit("Test sent.\n")
+        return
+    }
+    if a == "mute" && n == 2 || a == "unmute" && n == 1 {
+        let after = alert_change(book,a,s.rest[n-1])?
+        automation_turn(s.state,"alert",a,AutomationEdit { before: fingerprint(raw), after })?
+        return
+    }
+    fail bad
+}

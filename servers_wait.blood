@@ -1,0 +1,172 @@
+/// Only a client that is still parked may consume a lookup and launch its job.
+/// Keep no cookie, bearer token or request headers while the child runs.
+namespace hemodock
+
+const PARK_LIMIT: u64 = 12
+pub struct Pending {
+    pub op: str
+    pub who: Who = Who {}
+    pub server: str = ""
+    pub job: Option<JobSpec> = .None
+}
+
+pub struct Completion { pub ok: bool, pub output: str }
+
+/// Private pipe only. The parent needs IDs for sample joins, not labels, mounts or raw inspect data.
+@derive(std.Json)
+pub struct SampleKey { pub summary: Summary, pub id: str, pub image: str }
+
+@derive(std.Json)
+pub struct ReadResult {
+    /// The container that was found, so the action runs on that one and not on a later namesake.
+    pub id: str = ""
+    pub stack: str = ""
+    pub code: u64 = 200
+    pub body: str = ""
+    pub keys: Vec<SampleKey> = []
+    pub groups: Vec<Stack> = []
+    pub feed: Option<Feed> = .None
+}
+
+priv fn park(mut s: Server, pending: Pending, args: Vec<str>, input: str) -> Reply needs { std.sys.Random } fails { Problem } {
+    if s.areas.servers.pending.len() >= PARK_LIMIT { return refuse(429,"Too many requests waiting for Docker. Try again shortly.") }
+    let key = "reply:${random_hex()?}"
+    s.areas.servers.pending.insert(key.clone(),pending.clone())
+    want(mut s,TaskSpec { kind: "servers", key: key.clone(), args: args.clone(), input: input.clone(), seconds: 16, limit: 33554432 })
+    Reply { wait: key, body: "" }
+}
+
+priv fn park_read(mut s: Server, req: Request, op: str, name: str, value: str, input: str, job: Option<JobSpec>) -> Reply needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let socket = socket_for(s,req)?
+    let args: Vec<str> = ["--state",s.settings.state.clone(),"--socket",socket,"server","read",op.clone(),name.clone(),value.clone()]
+    if op == "overview" && !s.feed.url.is_empty() && std.sys.Clock.now() >= s.feed.retry { args.push("feed") }
+    // The child filters by the account's stacks itself, so nothing outside them ever comes back.
+    if !req.who.stacks.is_empty() { args.push("scope:${std.json.encode(req.who.stacks)}") }
+    park(mut s,Pending { op: op.clone(), who: req.who.clone(), server: req.server.clone(), job: job.clone() },args,input)?
+}
+
+/// Runs only in the child. Every error returns as a typed envelope, never a raw stderr string.
+priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } fails { Problem, std.json.Bad } {
+    let op = s.rest[1].clone()
+    let name = s.rest[2].clone()
+    let value = s.rest[3].clone()
+    let scope: Vec<str> = []
+    let feed = false
+    for extra in s.rest[4..] {
+        if extra == "feed" { feed = true }
+        else if extra.starts_with("scope:") {
+            scope = std.json.decode<Vec<str>>(extra[6..])?
+            if scope.is_empty() { fail Problem { code: 400, message: "invalid scope" } }
+        } else { fail Problem { code: 400, message: "invalid request" } }
+    }
+    let limited = !scope.is_empty()
+    if op == "search" {
+        let bytes = std.sys.Stdio.read_all_bytes(BODY_LIMIT) ?? fail Problem { code: 400, message: "invalid search" }
+        if limited {
+            let q = std.json.decode<Search>(bytes.to_str() ?? "")?
+            return ReadResult { body: scoped_search(user_rows(scope,records(s.socket)?),q)? }
+        }
+        let result = search(s,bytes.to_str() ?? "")?
+        if result.status != "200 OK" { fail Problem { code: 400, message: "invalid search" } }
+        return ReadResult { body: result.body.clone() }
+    }
+    if op == "detail" && valid_name(name,false) && number(value) <= 5000 {
+        let tail = number(value)
+        let id = resolve(user_rows(scope,records(s.socket)?),name)?
+        return ReadResult { body: inspect_id(s.socket,name,tail > 0,tail,true,id)? }
+    }
+    if limited && op != "overview" && op != "container" && op != "stack" { fail Problem { code: 404, message: "not found" } }
+    if op == "config" { return ReadResult { body: control_config(s.socket,name)? } }
+    if op == "layers" { return ReadResult { body: image_layers(s.socket,name)? } }
+    if op == "users" { return ReadResult { body: std.json.encode(resource_users(records(s.socket)?,value,name)) } }
+    if op == "images" || op == "networks" || op == "volumes" { return ReadResult { body: listing(s.socket,s.state,op)? } }
+    let rows = records(s.socket)?
+    if op == "container" {
+        let id = resolve(user_rows(scope,rows),name)?
+        let stack = ""
+        for c in rows { if c.id == id { stack = (c.summary.stack ?? "").clone() } }
+        return ReadResult { id, stack }
+    }
+    if op == "stack" {
+        let info = stack_info(user_rows(scope,rows),name)?
+        if value == "deploy" && info.deploy_blocked is .Some(reason) { fail Problem { code: 409, message: reason.clone() } }
+        return ReadResult {}
+    }
+    if op == "remote-stack" {
+        for row in rows { if belongs(row,name) { return ReadResult {} } }
+        fail Problem { code: 404, message: "no such stack" }
+    }
+    let result = ReadResult {}
+    for row in rows { result.keys.push(SampleKey { summary: row.summary.clone(), id: row.id.clone(), image: row.image_id.clone() }) }
+    if op == "overview" {
+        let data = engine(s.socket,"/version",false)?
+        result.body = std.json.Cursor.new(data).field("Version")?.as_str()?
+        result.groups = stacks(rows)?
+        if feed { result.feed = .Some(fetch_feed(std.sys.Env.var_non_empty("HEMODOCK_HEALTH_URL") ?? "")) }
+    }
+    result
+}
+
+priv fn read_command(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } {
+    let result = docker_read(s) catch {
+        Problem { code, message } => ReadResult { code, body: message.clone() }
+        std.json.Bad { .. } => ReadResult { code: 503, body: BAD_REPLY }
+    }
+    emit(std.json.encode(result))
+}
+
+priv fn resume_read(mut s: Server, pending: Pending, result: Completion) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    let op = pending.op.clone()
+    if op == "scan" || op == "test" {
+        if !result.ok {
+            if op == "scan" { return refuse(503,"Could not read an Ed25519 key. Check the SSH address and port.") }
+            return refuse(503,ssh_problem(result.output))
+        }
+        let text = std.json.decode<str>(result.output) ?? return refuse(503,BAD_REPLY)
+        return Reply { body: std.json.encode(text) }
+    }
+    if !result.ok { return refuse(503,"Could not complete the Docker request.") }
+    let read = std.json.decode<ReadResult>(result.output) ?? return refuse(503,BAD_REPLY)
+    if read.code != 200 {
+        if !pending.server.is_empty() && read.body == "Docker timed out" { return refuse(504,"Remote Docker timed out.") }
+        return refuse(read.code,read.body)
+    }
+    if op == "files" { return resume_files(mut s,pending,read)? }
+    if pending.job is .Some(job) {
+        let spec = job.clone()
+        spec.container_id = read.id.clone()
+        spec.stack = read.stack.clone()
+        return start_job(mut s,spec)?
+    }
+    if op != "overview" && op != "metrics" { return Reply { body: read.body.clone() } }
+    let rows: Vec<Record> = []
+    for k in read.keys {
+        rows.push(Record { summary: k.summary.clone(), id: k.id.clone(), image_id: k.image.clone(), mounts: [], nets: [], directory: "", configs: "", env: .None, oneoff: false })
+    }
+    if op == "metrics" {
+        let bad = Problem { message: "could not export metrics" }
+        let report = if pending.server.is_empty() { monitoring(rows,s.samples) ?? fail bad } else {
+            let i = link_at(s,pending.server)?
+            monitoring(rows,s.areas.servers.links[i].samples) ?? fail bad
+        }
+        return Reply { kind: metrics.CONTENT_TYPE_PROMETHEUS, body: report }
+    }
+    if read.feed is .Some(feed) {
+        s.feed.result = feed.clone()
+        s.feed.retry = std.sys.Clock.now() + 15000000000
+    }
+    let req = Request { post: false, path: "/api/overview", who: pending.who.clone() }
+    Reply { body: overview(mut s,req,rows,read.body,read.groups) }
+}
+
+/// Forget abandoned work before delivering any completion, including same-batch disconnects.
+priv fn cancel_reads(mut s: Server, clients: Vec<WebClient>) {
+    for key in s.areas.servers.pending.keys() {
+        let found = false
+        for c in clients { if c.io.wait == key { found = true; break } }
+        if !found {
+            let _ = s.areas.servers.pending.remove(key)
+            stop_task(mut s,"servers",key)
+        }
+    }
+}

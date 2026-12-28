@@ -1,0 +1,60 @@
+/// The helper sees one volume and one backup file. It cannot fetch images or reach a network.
+namespace hemodock
+
+priv fn archive_name(name: str) -> bool { valid_name(name,false) && name.ends_with(".tar.gz") && !name.contains("..") }
+
+@derive(std.Json)
+pub struct VolumeArchives { pub directory: str, pub files: Vec<str> }
+
+priv fn volume_archives(state: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let directory = "$state/backups/volumes"
+    let files: Vec<str> = []
+    let bad = Problem { message:"Could not read the volume backup folder." }
+    if std.sys.Fs.exists(directory) ?? fail bad {
+        for entry in std.sys.Fs.list(directory) ?? fail bad {
+            if archive_name(entry.name) { files.push(entry.name.clone()) }
+        }
+    }
+    files.sort_by { a,b => b.cmp(a) }
+    std.json.encode(VolumeArchives { directory,files })
+}
+
+priv fn volume_copy(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let name = s.rest[1].clone()
+    let backup = s.rest[0] == "backup"
+    let bad = Problem { message:"Volume copy failed. Check the volume, backup folder and local alpine:latest image." }
+    let dir = "${s.state}/backups/volumes"
+    if !dir.starts_with("/") || dir.contains(",") || dir.contains("\"") { fail Problem { message:"Use an absolute state path without commas or quotes." } }
+    let seed = random_hex()?[0..12].clone()
+    let file = if backup { "${wall_seconds()}-$seed-${name[0..if name.len() > 90 { 90 } else { name.len() }]}.tar.gz" } else { s.rest[2].clone() }
+    let path = "$dir/$file"
+    let data = engine(s.socket,"/volumes",false)?
+    let root = std.json.Cursor.new(data)
+    let exists = false
+    if (root.opt_field("Volumes") ?? fail bad) is .Some(items) {
+        let cursor = items
+        while (cursor.next_elem() ?? fail bad) is .Some(v) { if (v.str_or("Name","") ?? fail bad) == name { exists = true } }
+    }
+    let args: Vec<str> = ["run","--rm","--pull=never","--name","$name-copy-$seed","--network","none","--read-only","--security-opt","no-new-privileges","--mount"]
+    if backup {
+        if !exists { fail Problem { message:"No such volume." } }
+        private_dir(dir)?
+        write_private("$path.part","")?
+        args.push("type=volume,source=$name,target=/data,readonly,volume-nocopy")
+        args.push("--mount"); args.push("type=bind,source=$path.part,target=/archive")
+        for arg in ["alpine:latest","tar","-czf","/archive","-C","/data","."] { args.push(arg.clone()) }
+        if !(try docker_quiet(s.socket,args)).is_ok() { std.sys.Fs.remove("$path.part") ?? fail bad; fail bad }
+        std.sys.Fs.rename("$path.part",path) ?? fail bad
+        emit("Backup: ${clean(path,false)}\n")
+    } else {
+        if !(std.sys.Fs.exists(path) ?? fail bad) { fail Problem { message:"Backup not found." } }
+        if !exists { make_resource(s.socket,"volume",name,"{}")? }
+        if !resource_users(records(s.socket)?,"volume",name).is_empty() { fail Problem { message:"Restore into a new or empty, unused volume." } }
+        args.push("type=volume,source=$name,target=/data,volume-nocopy")
+        args.push("--mount"); args.push("type=bind,source=$path,target=/archive,readonly")
+        // A constant script, never interpolated: check dot files and unpack without overwriting.
+        for arg in ["alpine:latest","sh","-ec",r#"contents=$(ls -A /data); test -z "$contents"; exec tar -xzkf /archive -C /data"#] { args.push(arg.clone()) }
+        docker_quiet(s.socket,args) ?? fail Problem { message:"Restore failed. Check the archive and use an empty volume." }
+        emit("Restored $file into $name\n")
+    }
+}

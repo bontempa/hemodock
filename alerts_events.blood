@@ -1,0 +1,165 @@
+/// Docker only replays a small global ring. Keep the most recent 100 restarts
+/// per ID (the maximum threshold), independent of unrelated Engine activity.
+namespace hemodock
+
+@derive(std.Json)
+pub struct AlertTimeline {
+    pub id: str
+    pub start: u64 = 0
+    pub stop: u64 = 0
+    pub death: u64 = 0
+    pub crash: bool = false
+    pub starts: Vec<u64> = []
+    pub confirmed: Vec<u64> = []
+    pub counter: u64 = 0
+    pub checked: u64 = 0
+    pub observed: u64 = 0
+}
+
+@derive(std.Json)
+pub struct AlertJournal {
+    pub cursor: u64 = 0
+    pub records: Vec<AlertTimeline> = []
+    pub gap: u64 = 0
+}
+
+pub struct AlertWatcher {
+    pub journal: AlertJournal = AlertJournal {}
+    pub loaded: bool = false
+    pub dirty: bool = false
+    pub partial: str = ""
+    pub retry: u64 = 0
+    pub delay: u64 = 1
+    pub began: u64 = 0
+    pub active: bool = false
+}
+
+priv fn alert_track(mut j: AlertJournal, id: str, now: u64) -> u64 {
+    for i in 0..j.records.len() { if j.records[i].id == id { return i } }
+    if j.records.len() >= 2048 {
+        let oldest: u64 = 0
+        for i in 1..j.records.len() { if j.records[i].observed < j.records[oldest].observed { oldest = i } }
+        let _ = j.records.try_remove(oldest)
+        j.gap = now
+    }
+    j.records.push(AlertTimeline { id: id.clone(), observed: now })
+    j.records.len()-1
+}
+
+priv fn alert_restart(mut record: AlertTimeline, at: u64) {
+    record.starts.push(at)
+    while record.starts.len() > 100 { let _ = record.starts.try_remove(0) }
+}
+
+priv fn alert_stream_line(mut j: AlertJournal, line: str, now: u64) -> bool {
+    let f = std.text.split_whitespace(line)
+    if f.len() < 3 || !is_container_id(f[2]) { return false }
+    let ns = number(f[0])
+    if ns == std.u64.MAX || ns == 0 || ns/1000000000 > now+60 { return false }
+    let i = alert_track(mut j,f[2],now)
+    let row = j.records[i].clone()
+    let action = f[1].clone()
+    if action == "start" {
+        if ns <= row.start { return false }
+        if row.start > 0 || row.death > 0 || row.stop > 0 { alert_restart(mut row,ns/1000000000) }
+        row.start = ns
+    } else if action == "stop" {
+        if ns <= row.stop { return false }
+        row.stop = ns
+    } else if action == "die" || action == "oom" {
+        if ns <= row.death { return false }
+        row.crash = action == "oom" || (f.len() >= 4 && number(f[3]) > 0 && number(f[3]) < 256) || (row.death > row.start && row.crash)
+        row.death = ns
+    } else { return false }
+    row.observed = now
+    j.records[i] = row
+    j.cursor = std.num.max(j.cursor,ns)
+    true
+}
+
+priv fn alert_flush(mut s: Server) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if !s.areas.alerts.watch.dirty { return }
+    conf_write(s.settings.state,"alert-events",std.json.encode(s.areas.alerts.watch.journal))?
+    s.areas.alerts.watch.dirty = false
+}
+
+priv fn alert_output(mut s: Server, chunk: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = wall_seconds()
+    let text = std.mem.replace(mut s.areas.alerts.watch.partial,"")
+    text.push(chunk)
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i+1 == lines.len() {
+            if lines[i].len() < 256 { s.areas.alerts.watch.partial = lines[i].clone() }
+            break
+        }
+        if alert_stream_line(mut s.areas.alerts.watch.journal,lines[i],now) {
+            s.areas.alerts.watch.dirty = true
+            s.areas.alerts.next = 0
+        }
+    }
+    let _ = try alert_flush(mut s)
+}
+
+priv fn alert_watch(mut s: Server, now: u64, needed: bool) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    alert_flush(mut s)?
+    s.areas.alerts.watch.active = needed
+    if is_running(s,"alerts","events") {
+        if !needed { stop_task(mut s,"alerts","events") }
+        return
+    }
+    if !needed || now < s.areas.alerts.watch.retry { return }
+    if !s.areas.alerts.watch.loaded {
+        let raw = conf_read(s.settings.state,"alert-events")?
+        if !raw.is_empty() {
+            s.areas.alerts.watch.journal = std.json.decode<AlertJournal>(raw) ?? fail Problem { message: "Cannot read Docker event history." }
+            s.areas.alerts.watch.journal.gap = now
+        }
+        s.areas.alerts.watch.loaded = true
+    }
+    // Replay the cursor's entire second. Per-ID nanosecond watermarks discard duplicates.
+    let cursor = s.areas.alerts.watch.journal.cursor/1000000000
+    let since = if cursor == 0 { now.saturating_sub(86400) } else { cursor }
+    let args: Vec<str> = ["events","--since","$since","--filter","type=container","--filter","event=start","--filter","event=die","--filter","event=oom","--filter","event=stop","--format",r#"{{.TimeNano}} {{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "exitCode"}}"#]
+    s.areas.alerts.watch.began = now
+    s.areas.alerts.watch.partial = ""
+    want(mut s,TaskSpec { kind: "alerts", key: "events", program: "docker", args, socket: s.settings.socket.clone(), seconds: 0, limit: 4096 })
+}
+
+priv fn alert_disconnected(mut w: AlertWatcher, now: u64) {
+    if now > w.began+30 { w.delay = 1 }
+    w.retry = now+w.delay
+    w.delay = std.num.min(60,w.delay*2)
+    w.journal.gap = now
+    w.dirty = true
+}
+
+priv fn alert_merge(mut j: AlertJournal, mut row: AlertRow, now: u64) -> bool {
+    let i = alert_track(mut j,row.id,now)
+    let r = j.records[i].clone()
+    let changed = false
+    // Keep independent lower bounds. Taking the larger window count avoids
+    // double-counting starts that arrive after the counter was sampled.
+    if row.counter is .Some(count) {
+        if r.checked > 0 && count > r.counter && r.checked+86400 >= now {
+            let delta = std.num.min(100,count-r.counter)
+            let seen: u64 = 0
+            for at in r.starts { if at >= r.checked { seen += 1 } }
+            if delta > seen { j.gap = now }
+            for _ in 0..delta { r.confirmed.push(r.checked) }
+            while r.confirmed.len() > 100 { let _ = r.confirmed.try_remove(0) }
+        }
+        if r.checked == 0 || count != r.counter || now >= r.checked+10 {
+            r.checked = now
+            r.counter = count
+            changed = true
+        }
+    }
+    row.stopped = r.stop > r.start
+    row.crash = r.death > r.start && r.crash
+    row.death = r.death/1000000000
+    row.starts = r.starts.clone()
+    row.confirmed = r.confirmed.clone()
+    if changed { j.records[i] = r }
+    changed
+}

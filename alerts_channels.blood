@@ -1,0 +1,125 @@
+/// Delivery workers never echo config, responses or transport errors.
+namespace hemodock
+
+@derive(std.Json)
+pub struct AlertChannel {
+    pub name: str
+    pub kind: str
+    pub url: str = ""
+    pub token: str = ""
+    pub recipient: str = ""
+    pub server: str = ""
+    pub port: u64 = 0
+    pub sender: str = ""
+    pub user: str = ""
+    pub password: str = ""
+}
+
+@derive(std.Json)
+pub struct AlertMail { pub channel: AlertChannel, pub message: str, pub queued: bool = false }
+
+priv fn alert_secret(value: str) -> bool {
+    if value.len() > 2048 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c >= 127 || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+priv fn mail_address(value: str) -> bool {
+    let parts = value.split("@")
+    if parts.len() != 2 || !valid_name(parts[1],false) || parts[0].is_empty() || value.len() > 254 { return false }
+    for i in 0..parts[0].len() {
+        let c = value.byte(i)
+        if !alnum(c,false) && c != '.' && c != '_' && c != '+' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn mail_valid(c: AlertChannel) -> bool {
+    if c.port == 0 || c.port > 65535 || !mail_address(c.sender) || !mail_address(c.recipient) { return false }
+    if c.user.contains(":") || !valid_target(c.user) || !valid_target(c.password) { return false }
+    if !c.url.is_empty() || !c.token.is_empty() { return false }
+    let prefix = if c.server.starts_with("smtps://") { 8u64 } else if c.server.starts_with("smtp://") { 7u64 } else { return false }
+    let host = c.server[prefix..].clone()
+    valid_name(host,false) && !host.contains("_")
+}
+
+priv fn mail_config(m: AlertMail) -> str needs { std.sys.Env } {
+    let c = m.channel.clone()
+    let auth = "${c.user}:${c.password}"
+    let config = "url = \"${c.server}:${c.port}\"\nssl-reqd\nuser = ${std.json.encode(auth)}\n"
+    config.push("mail-from = \"${c.sender}\"\nmail-rcpt = \"${c.recipient}\"\n")
+    config.push("header = \"From: ${c.sender}\"\nheader = \"To: ${c.recipient}\"\nheader = \"Subject: Hemodock notification\"\n")
+    config.push("form-string = ${std.json.encode("=${m.message}")}\n")
+    // Test-only: trust a temporary CA on literal loopback; hostname verification stays on.
+    if c.server == "smtps://127.0.0.1" || c.server == "smtp://127.0.0.1" {
+        if std.sys.Env.var_non_empty("HEMODOCK_TEST_SMTP_CA") is .Some(ca) {
+            if ca.starts_with("/") && valid_target(ca) { config.push("cacert = ${std.json.encode(ca)}\n") }
+        }
+    }
+    config
+}
+
+priv fn alert_channel(c: AlertChannel) -> bool {
+    if !valid_name(c.name,false) || !alert_secret(c.url) || !alert_secret(c.token) || !alert_secret(c.recipient) { return false }
+    if c.kind == "email" { return mail_valid(c) }
+    if !c.password.is_empty() || !c.user.is_empty() || !c.server.is_empty() || !c.sender.is_empty() { return false }
+    if c.kind == "telegram" || c.kind == "pushover" {
+        if !c.url.is_empty() || c.token.is_empty() || c.recipient.is_empty() { return false }
+        for i in 0..c.token.len() {
+            let b = c.token.byte(i)
+            if !alnum(b,false) && b != '-' && b != '_' && b != ':' { return false }
+        }
+        return true
+    }
+    if !c.url.starts_with("http://") && !c.url.starts_with("https://") { return false }
+    if c.url.split("/")[2].is_empty() || c.url.contains("@") || c.url.contains("#") { return false }
+    match c.kind {
+        "slack" | "discord" | "ntfy" | "webhook" => true
+        "gotify" => !c.token.is_empty()
+        _ => false
+    }
+}
+
+priv fn alert_curl(m: AlertMail) -> str fails { Problem } {
+    let c = m.channel.clone()
+    if !alert_channel(c) || !valid_target(m.message) { fail Problem { message: "Check the channel settings.", code: 400 } }
+    let text = std.json.encode(m.message)
+    let to = std.json.encode(c.recipient)
+    let url = c.url.clone()
+    let data = "{\"message\":$text}"
+    let mime = "application/json"
+    let auth = ""
+    if c.kind == "telegram" {
+        url = "https://api.telegram.org/bot${c.token}/sendMessage"
+        data = "{\"chat_id\":$to,\"text\":$text}"
+    } else if c.kind == "pushover" {
+        url = "https://api.pushover.net/1/messages.json"
+        data = "{\"user\":$to,\"token\":${std.json.encode(c.token)},\"message\":$text}"
+    } else {
+        if c.kind == "slack" { data = "{\"text\":$text}" }
+        if c.kind == "discord" { data = "{\"content\":$text,\"allowed_mentions\":{\"parse\":[]}}" }
+        if c.kind == "ntfy" { data = m.message.clone(); mime = "text/plain" }
+        if c.kind == "gotify" { auth = "header = \"X-Gotify-Key: ${c.token}\"\n" }
+        else if !c.token.is_empty() { auth = "header = \"Authorization: Bearer ${c.token}\"\n" }
+    }
+    "url = \"$url\"\nheader = \"Content-Type: $mime\"\n${auth}data-raw = ${std.json.encode(data)}\n"
+}
+
+priv fn alert_send(m: AlertMail) needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { Problem } {
+    let email = m.channel.kind == "email"
+    if !alert_channel(m.channel) || !valid_target(m.message) { fail Problem { message: "Check the channel settings." } }
+    let config = if email { mail_config(m) } else { alert_curl(m)? }
+    let proto = if email { "=smtp,smtps" } else { "=http,https" }
+    // The pinned pkg/tls explicitly excludes production. Disable curlrc, redirects, globbing and proxies.
+    let cmd = std.sys.Command { program: "curl", cwd: "", args: ["-q","--silent","--globoff","--proto",proto,"--noproxy","*","--max-time","10","--max-redirs","0","--output","/dev/null","--write-out","%{http_code}","--config","-"], stdout: .Capture, stderr: .Null, timeout_ns: 10500000000 }
+    let attempts = if m.queued { 1u64 } else { 3u64 }
+    for n in 0..attempts {
+        if n > 0 { std.sys.Clock.sleep(std.time.Duration { ns: n.to_i64()*1000000000 }) }
+        let code = automation_pipe(cmd,config) ?? continue
+        if code.len() == 3 && code.starts_with("2") { return }
+    }
+    fail Problem { message: "Delivery failed. Check curl and the channel settings." }
+}

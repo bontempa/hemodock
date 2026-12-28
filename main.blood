@@ -1,0 +1,203 @@
+/// Command-line grammar, service wiring and process exit codes.
+namespace hemodock
+
+const VERSION: str = "0.3.1"
+const HELP: str = """
+    hemodock [--socket PATH] [--state DIR] command
+
+      server list | add NAME USER HOST [--port N] [--key PATH] [--socket PATH] [--fingerprint SHA256:...]
+      server edit NAME USER HOST ... | remove NAME | test NAME
+      --server NAME   Use SSH for lists, logs, start, stop and restart.
+      ps | stacks | images | volumes | networks   [--json]
+      history [--search TEXT] [--json]
+      history-export | history-pending | history-resolve TICKET ok|failed
+      logs CONTAINER [--tail 1..5000]
+      follow NAME... [--tail 0..5000]
+      exec NAME [--user USER] [COMMAND...]
+      start | stop | restart CONTAINER
+      stack start|stop|restart|deploy STACK
+      file list|check|create|delete STACK | file down STACK [--volumes]
+      file show|save|versions STACK FILE | file restore STACK FILE VERSION
+      container create|recreate|recover|start|stop|restart|pause|unpause|kill|rename|rm NAME ...
+      image pull|build|history|tag|rm REF | network create|rm|connect|disconnect NAME ...
+      volume create|rm|backup|restore NAME ... | volume backups
+      system df | system clean ID... [--confirm=delete]
+      template list | show NAME | save
+      git list | add|edit|check|diff|deploy|rollback|remove NAME ...
+      update check | apply NAME | rollback [NAME] | resolve | policy NAME off|notify|auto
+      alert list | test CHANNEL | mute MINUTES | unmute
+      schedule list | add|edit [JSON] | run|remove|next NAME
+      user list | add|role NAME ROLE [STACK...] | password|reset-two-step|disable|enable|remove NAME
+      new-token PATH
+      serve --token-file PATH [--bind IP] [--port PORT] [--allow-host HOST]...
+            [--allow-actions] [--allow-manage] [--allow-shell]
+            [--secure-cookie] [--icons DIR] [--stacks DIR]
+      serve --passwordless-lan IFACE/PREFIX --bind IPv4 [--port PORT]
+            [--allow-actions] [--allow-manage] [--allow-shell] [--icons DIR] [--stacks DIR]
+      --version | --help
+
+    Every command and option is described in docs/commands.md.
+    Defaults: /var/run/docker.sock, 127.0.0.1:9121, 200 log lines.
+
+    """
+pub struct Settings {
+    pub socket: str = "/var/run/docker.sock"
+    pub state: str = ""
+    pub bind: str = "127.0.0.1"
+    pub port: u64 = 9121
+    pub hosts: Vec<str> = []
+    pub actions: bool = false
+    pub secure: bool = false
+    pub icons: str = ""
+    pub stacks: str = ""
+    pub lan: str = ""
+    pub token_file: str = ""
+    pub cmd: str = ""
+    pub name: str = ""
+    pub stack: bool = false
+    pub tail: u64 = 200
+    pub query: str = ""
+    pub json: bool = false
+    pub manage: bool = false
+    pub shell: bool = false
+    /// `--server NAME` for commands that act on another machine.
+    pub server: str = ""
+    /// Words and options after an area command.
+    pub rest: Vec<str> = []
+}
+
+pub struct Usage { pub message: str }
+
+priv fn is_list(cmd: str) -> bool {
+    cmd == "ps" || cmd == "stacks" || cmd == "images" || cmd == "volumes" || cmd == "networks" || cmd == "history"
+}
+
+priv fn number(text: str) -> u64 {
+    if text.is_empty() { return std.u64.MAX }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return std.u64.MAX } }
+    std.num.parse_u64(text) ?? std.u64.MAX
+}
+
+priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
+    let s = Settings {}
+    let words: Vec<str> = []
+    let server = false
+    let tail = false
+    let i: u64 = 0
+    let bad = Usage { message: "invalid arguments (try --help)" }
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "--version" { s.cmd = a; return s }
+        if !a.starts_with("-") {
+            if words.is_empty() && is_area(a) {
+                s.cmd = a
+                s.rest = args[i..].to_vec()
+                return s
+            }
+            words.push(a)
+            continue
+        }
+        if a == "--json" { s.json = true; continue }
+        if a == "--secure-cookie" { s.secure = true; server = true; continue }
+        if a == "--allow-actions" { s.actions = true; server = true; continue }
+        if a == "--allow-manage" { s.manage = true; server = true; continue }
+        if a == "--allow-shell" { s.shell = true; server = true; continue }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { fail bad }
+        let value = args[i].clone()
+        i += 1
+        if a == "--socket" { s.socket = value; continue }
+        if a == "--stacks" { s.stacks = value; continue }
+        if a == "--state" { s.state = value; continue }
+        if a == "--server" { s.server = value; continue }
+        if a == "--search" && s.query.is_empty() && value.len() <= 128 { s.query = std.text.lower(value); continue }
+        if a == "--tail" {
+            tail = true
+            s.tail = hemocore.config.bounded(value,1,5000) ?? fail Usage { message: "--tail needs 1 to 5000" }
+            continue
+        }
+        server = true
+        if a == "--passwordless-lan" && s.lan.is_empty() { s.lan = value }
+        else if a == "--bind" { s.bind = value }
+        else if a == "--icons" { s.icons = value }
+        else if a == "--token-file" { s.token_file = value }
+        else if a == "--port" {
+            s.port = hemocore.config.bounded(value,1,65535) ?? fail Usage { message: "invalid port" }
+        } else if a == "--allow-host" { s.hosts.push(std.text.lower(value)) }
+        else { fail bad }
+    }
+    if words.is_empty() { fail bad }
+    s.cmd = words[0].clone()
+    if !s.query.is_empty() && s.cmd != "history" { fail bad }
+    if (s.json && !is_list(s.cmd)) || (tail && s.cmd != "logs") || (server && s.cmd != "serve") { fail bad }
+    if s.cmd == "serve" {
+        if s.lan.is_empty() {
+            if s.token_file.is_empty() { fail Usage { message: "serve requires --token-file or --passwordless-lan" } }
+        } else if !s.token_file.is_empty() || s.secure || !s.hosts.is_empty() || s.bind == "127.0.0.1" || s.bind == "0.0.0.0" {
+            fail Usage { message: "--passwordless-lan requires a private --bind and no token, cookie or host options" }
+        }
+    }
+    if s.cmd == "history-resolve" {
+        if words.len() != 3 || words[1].len() != 64 || (words[2] != "ok" && words[2] != "failed") { fail bad }
+        s.name = words[1].clone()
+        s.query = words[2].clone()
+        return s
+    }
+    if s.cmd == "history-export" || s.cmd == "history-pending" || s.cmd == "serve" || is_list(s.cmd) {
+        if words.len() != 1 { fail bad }
+        return s
+    }
+    if s.cmd == "stack" {
+        if words.len() != 3 || !is_action(words[1], true) { fail bad }
+        s.stack = true
+        s.cmd = words[1].clone()
+    } else if words.len() != 2 || (s.cmd != "new-token" && s.cmd != "logs" && !is_action(s.cmd, false)) { fail bad }
+    s.name = words[words.len()-1].clone()
+    if s.cmd != "new-token" && !valid_name(s.name, s.stack) { fail Usage { message: "invalid name" } }
+    s
+}
+
+priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Tty, Journal, Lan } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
+    if !s.server.is_empty() { remote_cli(s)?; return }
+    if s.cmd == "--help" { emit(HELP) }
+    else if is_area(s.cmd) { area_command(s)? }
+    else if s.cmd == "--version" { emit("hemodock $VERSION\n") }
+    else if s.cmd == "new-token" { new_token(s.name)? }
+    else if s.cmd == "serve" { run_server(s)? }
+    else if s.cmd == "history-resolve" {
+        let lease = action_lease(s.state,1)?
+        defer Journal.release(lease)
+        complete(s.state,s.name,s.query == "ok",-1)?
+    } else if s.cmd == "history-export" || s.cmd == "history-pending" {
+        let text = audit(s.state,s.cmd == "history-export")?
+        if !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false) { fail Problem { message: "history output failed" } }
+    } else if is_list(s.cmd) {
+        let text = if s.cmd == "history" { read_history(s.state,s.query)? } else { listing(s.socket, s.state, s.cmd)? }
+        if s.json { emit("$text\n") } else { emit(table(s.cmd, text)?) }
+    } else if s.cmd == "logs" { emit(inspect(s.socket, s.name, true, s.tail, false)?) }
+    else { take_action(s.socket, s.state, s.cmd, s.stack, s.name)? }
+}
+
+priv fn error(message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemodock: ${clean(message,false)}")
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Tty } {
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let s = parse_args(std.os.args())?
+        if s.state.is_empty() {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ""
+            let dir = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+            s.state = "$dir/hemodock"
+        }
+        provide { Journal, Lan } { execute(s)? }
+        0
+    } catch {
+        Usage { message } => error(message, 2)
+        Problem { message, .. } => error(message, 1)
+        std.json.Bad { .. } => error(BAD_REPLY, 1)
+        std.sys.IoError { kind, .. } => error("server stopped: ${kind.message()}", 1)
+    }
+}

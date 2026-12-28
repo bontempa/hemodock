@@ -1,0 +1,100 @@
+/// Joins the feature areas to the server: state, routes, the one-second tick, finished background
+/// tasks and command-line words. Each area lives in its own file.
+namespace hemodock
+
+pub struct Areas {
+    pub files: FilesState = FilesState {}
+    pub git: GitState = GitState {}
+    pub control: ControlState = ControlState {}
+    pub inventory: InventoryState = InventoryState {}
+    pub terminal: TerminalState = TerminalState {}
+    pub updates: UpdatesState = UpdatesState {}
+    pub alerts: AlertsState = AlertsState {}
+    pub schedules: SchedulesState = SchedulesState {}
+    pub servers: ServersState = ServersState {}
+    pub users: UsersState = UsersState {}
+    pub templates: TemplatesState = TemplatesState {}
+}
+
+priv fn area_route(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    match parts[2] {
+        "files" => route_files(mut s, req, parts, body)?
+        "git" => route_git(mut s, req, parts, body)?
+        "control" => route_control(mut s, req, parts, body)?
+        "inventory" => route_inventory(mut s, req, parts, body)?
+        "terminal" => route_terminal(mut s, req, parts, body)?
+        "updates" => route_updates(mut s, req, parts, body)?
+        "alerts" => route_alerts(mut s, req, parts, body)?
+        "schedules" => route_schedules(mut s, req, parts, body)?
+        "servers" => route_servers(mut s, req, parts, body)?
+        "users" => route_users(mut s, req, parts, body)?
+        "templates" => route_templates(mut s, req, parts, body)?
+        _ => refuse(404, "not found")
+    }
+}
+
+/// Runs once a second with wall-clock seconds. Must only start tasks, never wait.
+priv fn area_tick(mut s: Server, now: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    tick_files(mut s, now)
+    tick_git(mut s, now)
+    tick_control(mut s, now)
+    tick_inventory(mut s, now)
+    tick_terminal(mut s, now)
+    tick_updates(mut s, now)
+    tick_alerts(mut s, now)
+    tick_schedules(mut s, now)
+    tick_servers(mut s, now)
+    tick_users(mut s, now)
+    tick_templates(mut s, now)
+}
+
+/// `kind` is the area name, or `job`.
+priv fn task_done(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    match spec.kind {
+        "job" => job_done(mut s, spec, ok, output)
+        "files" => done_files(mut s, spec, ok, output)
+        "git" => done_git(mut s, spec, ok, output)
+        "control" => done_control(mut s, spec, ok, output)
+        "inventory" => done_inventory(mut s, spec, ok, output)
+        "terminal" => done_terminal(mut s, spec, ok, output)
+        "updates" => done_updates(mut s, spec, ok, output)
+        "alerts" => done_alerts(mut s, spec, ok, output)
+        "schedules" => done_schedules(mut s, spec, ok, output)
+        "servers" => done_servers(mut s, spec, ok, output)
+        "users" => done_users(mut s, spec, ok, output)
+        "templates" => done_templates(mut s, spec, ok, output)
+        _ => ()
+    }
+}
+
+priv fn is_area(word: str) -> bool {
+    match word {
+        "file" | "git" | "container" | "image" | "volume" | "network" | "system" | "exec" | "follow" | "update" | "alert" | "schedule" | "server" | "user" | "template" => true
+        _ => false
+    }
+}
+
+/// `s.cmd` is the first word and `s.rest` everything after it.
+priv fn area_command(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem, Usage, std.json.Bad } {
+    match s.cmd {
+        "file" => command_files(s)?
+        "git" => command_git(s)?
+        "container" => command_control(s)?
+        "image" | "volume" | "network" | "system" => command_inventory(s)?
+        "exec" | "follow" => command_terminal(s)?
+        "update" => command_updates(s)?
+        "alert" => command_alerts(s)?
+        "schedule" => command_schedules(s)?
+        "server" => command_servers(s)?
+        "user" => command_users(s)?
+        "template" => command_templates(s)?
+        _ => fail Usage { message: "invalid arguments (try --help)" }
+    }
+}
+
+priv fn is_area_path(word: str) -> bool {
+    match word {
+        "files" | "git" | "control" | "inventory" | "terminal" | "updates" | "alerts" | "schedules" | "servers" | "users" | "templates" => true
+        _ => false
+    }
+}

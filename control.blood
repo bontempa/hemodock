@@ -1,0 +1,152 @@
+/// Container actions. The CLI and job child share argument checks and the same history turn.
+namespace hemodock
+
+pub struct ControlState {}
+priv fn tick_control(mut _s: Server, _now: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {}
+priv fn done_control(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {}
+
+priv fn resource_bad() -> Problem { Problem { code: 400, message: "Check the action, names and settings." } }
+
+priv fn control_level(action: str) -> u64 {
+    match action {
+        "start" | "stop" | "restart" | "pause" | "unpause" | "kill" => ACT
+        _ => MANAGE
+    }
+}
+
+priv fn control_args(a: Vec<str>) -> bool {
+    if a.len() < 2 || !valid_name(a[1],false) || a.len() > 130 { return false }
+    match a[0] {
+        "recreate" => {
+            if a.len() >= 4 && a[2] == "--image" {
+                return image_ref(a[3]) && (a.len() == 4 || (a.len() == 5 && is_container_id(a[4])))
+            }
+            for i in 2..a.len() {
+                if a[i] != "--start" && a[i] != "--keep-defaults" && !(i == 2 && is_container_id(a[i])) { return false }
+            }
+            a.len() <= 5
+        }
+        "recover" => a.len() == 2
+        "create" | "pause" | "unpause" => a.len() == 2
+        "rename" => a.len() == 3 && valid_name(a[2],false)
+        "kill" => a.len() == 2 || (a.len() == 3 && valid_name(a[2],false) && a[2].len() <= 16)
+        "start" | "stop" | "restart" | "rm" => {
+            for i in 2..a.len() {
+                if a[0] == "rm" && (a[i] == "--force" || a[i] == "--volumes") { continue }
+                if !valid_name(a[i],false) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Runs in the child of a parked request.
+priv fn control_config(socket: str, name: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let id = resolve(records(socket)?,name)?
+    let data = engine(socket,"/containers/$id/json",false)?
+    let current = std.json.Cursor.new(data)
+    let image = current.str_or("Image","")?
+    let missing = !image_id(image) || !(try engine(socket,"/images/$image/json",false)).is_ok()
+    let running = current.field("State")?.bool_or("Running",false)?
+    edit_projection(data,id,missing,running)?
+}
+
+priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    let action = if parts.len() >= 4 { parts[3].clone() } else { "" }
+    if gate(s,req,control_level(action)) is .Some(no) { return no.clone() }
+    if !req.post && action == "pending" && parts.len() == 4 {
+        return Reply { body:std.json.encode(pending_swaps(s.settings.state,socket_for(s,req)?)?) }
+    }
+    if !req.post && action == "config" && parts.len() == 5 {
+        if !req.server.is_empty() { return refuse(409,"Open this container on its own server to edit it.") }
+        return park_read(mut s,req,"config",segment(parts[4],false)?,"","",.None)?
+    }
+    if !req.post || parts.len() != 4 { return refuse(404,"not found") }
+    let row = std.json.Cursor.new(std.bytes.of_str(body))
+    let name = row.str_or("name","") ?? fail resource_bad()
+    let args: Vec<str> = [action.clone(),name.clone()]
+    let input = ""
+    let bulk = false
+    if action == "create" || action == "recreate" {
+        let id = row.str_or("id","") ?? fail resource_bad()
+        if !id.is_empty() && !is_container_id(id) { fail resource_bad() }
+        let config = row.field("config") ?? fail resource_bad()
+        input = config_text(config)?
+        if !id.is_empty() { args.push(id) }
+        if row.bool_or("start",false) ?? fail resource_bad() { args.push("--start") }
+        if row.bool_or("keepDefaults",false) ?? fail resource_bad() { args.push("--keep-defaults") }
+    } else if action == "rename" || action == "kill" {
+        args.push(row.str_or("value","") ?? fail resource_bad())
+    } else if is_action(action,false) || action == "rm" {
+        for x in strings(row,"others") ?? fail resource_bad() {
+            if !valid_name(x,false) { fail resource_bad() }
+            bulk = true
+            args.push(x.clone())
+        }
+        if action == "rm" {
+            if row.bool_or("force",false) ?? fail resource_bad() { args.push("--force") }
+            if row.bool_or("volumes",false) ?? fail resource_bad() { args.push("--volumes") }
+        }
+    }
+    if !control_args(args) { fail resource_bad() }
+    let cmd: Vec<str> = ["container"]
+    for x in args { cmd.push(x.clone()) }
+    let job = JobSpec { kind:if action == "recover" { "recovery" } else { "container" },target:name,action,args:cmd,input,server:req.server.clone(),by:req.who.name.clone(),peer:req.peer.clone() }
+    // A recovery may have no container under the public name. Bulk jobs must
+    // not become visible to an account limited to just the first stack.
+    if job.action == "create" || job.action == "recover" || bulk {
+        return start_job(mut s,job)?
+    }
+    park_read(mut s,req,"container",job.target,job.action,"",.Some(job.clone()))?
+}
+
+priv fn docker_quiet(socket: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let bad = Problem { message:"Docker refused the action. Check the name and whether the resource is in use." }
+    let result = std.sys.Process.run_status(command("docker",args,socket,1800000000000,"")) ?? fail bad
+    if result.timed_out || result.status != .Code(0) { fail bad }
+}
+
+priv fn resource_id(rows: Vec<Record>, name: str) -> str needs { std.sys.Env } fails { Problem } {
+    let id = resolve(rows,name)?
+    let expected = std.sys.Env.var("HEMODOCK_CONTAINER_ID") ?? ""
+    if !expected.is_empty() && id != expected { fail Problem { message:"The container changed. Open it again." } }
+    id
+}
+
+priv fn control_run(s: Settings, ticket: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let a = s.rest.clone()
+    let action = a[0].clone()
+    if action == "recreate" || action == "recover" { let _ = swap_command(s,ticket,.None)?; return }
+    if action == "create" { create_container(s)?; return }
+    let rows = records(s.socket)?
+    let finish = if action == "rename" || action == "kill" { 2 } else { a.len() }
+    for i in 1..finish {
+        if a[i].starts_with("--") { continue }
+        let id = resource_id(rows,a[i])?
+        let args: Vec<str> = ["container",action.clone()]
+        if action == "rm" {
+            if a.contains("--force") { args.push("--force") }
+            if a.contains("--volumes") { args.push("--volumes") }
+        }
+        if action == "kill" && a.len() == 3 { args.push("--signal"); args.push(a[2].clone()) }
+        args.push("--")
+        args.push(id)
+        if action == "rename" { args.push(a[2].clone()) }
+        docker_quiet(s.socket,args)?
+        emit("${a[i]}: $action succeeded\n")
+    }
+}
+
+priv fn command_control(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage } {
+    if s.rest == ["recreate","--help"] {
+        emit("container recreate NAME --image REF [EXPECTED_ID] (no stdin)\ncontainer recreate NAME [EXPECTED_ID] [--start] [--keep-defaults] < changes.json\n")
+        return
+    }
+    if !control_args(s.rest) { fail Usage { message:"container ACTION NAME [SIGNAL|NEW_NAME|--force|--volumes]; create and recreate [--start] [--keep-defaults] read JSON from stdin; recover NAME restores an interrupted edit" } }
+    let kind = if s.rest[0] == "recover" { "recovery" } else { "container" }
+    let turn = begin_turn(s.state,kind,s.rest[1],s.rest[0])?
+    let result = try control_run(s,turn.ticket)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}

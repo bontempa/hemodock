@@ -1,0 +1,81 @@
+namespace hemodock
+
+priv fn timed_step(s: Settings, x: TimedStep) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    if x.action == "wait" { std.sys.Clock.sleep(std.time.Duration { ns: x.seconds.to_i64()*1000000000 }); return }
+    if is_action(x.action,x.stack) { perform(s.socket,x.action,x.stack,x.target)?; return }
+    let bad = Problem { message: "Step failed. Check the command and target." }
+    let cmd = if x.action == "exec" {
+        let id = resolve(records(s.socket)?,x.target)?
+        let args: Vec<str> = ["exec","--",id]
+        for arg in x.args { args.push(arg.clone()) }
+        command("docker",args,s.socket,1800000000000,"")
+    } else {
+        let args: Vec<str> = ["--socket",s.socket.clone(),"--state",s.state.clone()]
+        if x.action == "backup" { args.push("volume"); args.push("backup"); args.push(x.target.clone()) }
+        else { args.push("update"); args.push("check") }
+        command(std.sys.Process.self_path() ?? fail bad,args,s.socket,3600000000000,"")
+    }
+    // A command may print secrets or arbitrarily large output.
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run_status(cmd) ?? fail bad
+    if result.status != .Code(0) || result.timed_out { fail bad }
+}
+
+priv fn timed_execute(s: Settings, p: Timetable) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let _ = timed_level(p)?
+    let key = timed_log(p.name)
+    let busy = Problem { message: "This schedule is already running or cannot be locked." }
+    let lock = std.sys.Fs.try_lock_path("${s.state}/conf/$key") ?? fail busy
+    let .Some(held) = move lock else { fail busy }
+    defer std.sys.Fs.Lock.release(move held)
+    let at = wall_seconds()
+    let turn = begin_turn(s.state,"schedule-run",p.name,"run")?
+    let outcome = "ok"
+    for i in 0..p.steps.len() {
+        let x = p.steps[i].clone()
+        emit("Step ${i+1}: ${x.action}\n")
+        if !(try timed_step(s,x)).is_ok() {
+            if outcome == "ok" { outcome = "failed at step ${i+1}" }
+            emit("Step ${i+1} failed.\n")
+            if !p.keepGoing { break }
+        }
+    }
+    let log = try timed_note(s.state,p.name,at,outcome)
+    end_turn(s.state,turn,outcome == "ok")?
+    if !log.is_ok() { fail Problem { message: "Could not save the run. Check history before retrying." } }
+    if outcome != "ok" { fail Problem { message: outcome } }
+}
+
+priv fn command_schedules(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let bad = Usage { message: "schedule list | add|edit JSON (or stdin) | remove|run|next NAME" }
+    if !s.server.is_empty() || s.rest.is_empty() { fail bad }
+    let a = s.rest[0].clone()
+    let n = s.rest.len()
+    if (a == "execute" || a == "save") && (std.sys.Env.var("HEMODOCK_TICKET") ?? "").is_empty() { fail bad }
+    if a == "execute" && n == 1 { timed_execute(s,std.json.decode<Timetable>(automation_input()?)?)?; return }
+    if a == "save" && n == 2 { automation_turn(s.state,"schedule",s.rest[1],std.json.decode<AutomationEdit>(automation_input()?)?)?; return }
+    let raw = conf_read(s.state,"schedule")?
+    let plans = timed_decode(raw)?
+    if a == "list" && n == 1 { emit("${timed_list(s.state,plans,true)?}\n"); return }
+    if (a == "add" || a == "edit") && n <= 2 || a == "remove" && n == 2 {
+        let data = if n == 2 { s.rest[1].clone() } else { automation_input()? }
+        automation_turn(s.state,"schedule",a,timed_change(raw,a,data,true)?)?
+        return
+    }
+    if n != 2 { fail bad }
+    if a == "next" {
+        let expr = if (try timed_at(plans,s.rest[1])) is .Ok(i) { plans[i].cron.clone() } else { s.rest[1].clone() }
+        emit("${std.json.encode(timed_times(expr)?)}\n")
+        return
+    }
+    if a != "run" { fail bad }
+    let server = Server { settings: s.clone(), host: "", token: "" }
+    let reply = timed_job(mut server,plans[timed_at(plans,s.rest[1])?],"terminal")?
+    if reply.status != "202 Accepted" { fail Problem { message: "Run refused." } }
+    let spec = server.wants[0].clone()
+    let output = try automation_pipe(task_command(spec)?,spec.input)
+    if output is .Ok(text) { emit(clean(text,true)); return }
+    let _ = try complete(s.state,spec.env[0][16..],false,0)
+    fail Problem { message: "Schedule failed. Check recent runs." }
+}

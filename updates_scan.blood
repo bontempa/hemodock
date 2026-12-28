@@ -1,0 +1,163 @@
+/// Use the CLI's own credential helpers and registry resolver. Compose pins the *index*,
+/// not a pretty-printed manifest or an architecture-specific config hash. Never load
+/// the user's project or interpolate its environment for a registry check.
+namespace hemodock
+
+priv fn update_run(s: Settings, args: Vec<str>, seconds: u64) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let bad = Problem { message: "Docker command failed" }
+    let cmd = command("docker",args,s.socket,seconds*1000000000,"")
+    cmd.stderr = .Capture
+    let r = std.sys.Process.run_status(cmd) ?? fail bad
+    if r.timed_out { fail Problem { message: "Docker command timed out" } }
+    if r.status != .Code(0) {
+        let msg = std.text.lower(r.stderr)
+        if msg.contains("429") || msg.contains("too many requests") || msg.contains("toomanyrequests") || msg.contains("rate limit") { fail Problem { code: 429, message: "Registry limit reached. Checks paused for two hours." } }
+        if msg.contains("denied") || msg.contains("unauthorized") { fail Problem { message: "Access denied. Check Docker sign-in." } }
+        if msg.contains("not found") || msg.contains("manifest unknown") { fail Problem { message: "Tag not found." } }
+        fail bad
+    }
+    r.stdout.clone()
+}
+
+priv fn update_resolve(s: Settings, ref: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { Problem } {
+    let file = "${s.state}/updates-${random_hex()?}.json"
+    let doc = r##"{"services":{"probe":{"image":""##
+    doc.push(ref)
+    doc.push(r##""}}}"##)
+    write_private(file,doc)?
+    let result = try update_run(s,["compose","-p","hemodock-check","--env-file","/dev/null","-f",file.clone(),"config","--resolve-image-digests","--format","json"],35)
+    std.sys.Fs.remove(file) ?? fail Problem { message: "could not remove registry check file" }
+    let .Ok(text) = result else {
+        if result is .Err(e) { fail e.clone() }
+        fail Problem { message: "Registry lookup failed." }
+    }
+    let bad = Problem { message: "Could not resolve tag. Check Docker Compose and registry access." }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let services = root.field("services") ?? fail bad
+    let probe = services.field("probe") ?? fail bad
+    let image = probe.str_or("image","") ?? fail bad
+    let parts = image.split("@")
+    if parts.len() != 2 || !update_digest(parts[1]) { fail bad }
+    parts[1].clone()
+}
+
+priv fn update_canonical(repo: str) -> str {
+    let r = if repo.starts_with("docker.io/") { repo[10..].clone() } else { repo.clone() }
+    if r.contains("/") { r } else { "library/$r" }
+}
+
+priv fn update_release(labels: std.json.Cursor, key: str) -> str {
+    let v = labels.str_or("org.opencontainers.image.$key","") ?? ""
+    if valid_target(v) { clean(v,false) } else { "" }
+}
+
+priv fn update_image(mut row: UpdateRow, bytes: [u8]) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    if root.field("Config")?.opt_field("Labels")? is .Some(labels) {
+        row.version = update_release(labels,"version")
+        row.revision = update_release(labels,"revision")
+        row.source = update_link(update_release(labels,"source"))
+    }
+    let comment = root.str_or("Comment","")?
+    row.built = comment.starts_with("Imported from ") || comment.contains("buildkit")
+    let repo = update_canonical(update_repo(row.image))
+    if root.opt_field("RepoDigests")? is .Some(list) {
+        for item in list.decode<Vec<str>>()? {
+            let parts = item.split("@")
+            if parts.len() != 2 || !update_digest(parts[1]) || update_canonical(parts[0]) != repo { continue }
+            if !row.old.is_empty() && row.old != parts[1] { row.reason = "Several registry digests match this image."; return }
+            row.old = parts[1].clone()
+        }
+    }
+    if row.old.is_empty() { row.state = "local" }
+}
+
+priv fn update_local(socket: str, c: Record) -> UpdateRow needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let bad = Problem { message: "Invalid image or container details." }
+    let stack = c.summary.stack ?? ""
+    let service = (c.summary.service ?? "").clone()
+    let name = c.summary.name.clone()
+    if !valid_name(name,false) || !is_container_id(c.id) || (!stack.is_empty() && (!valid_name(stack,true) || !valid_name(service,false))) { fail bad }
+    let bytes = engine(socket,"/containers/${c.id}/json",false)?
+    let root = std.json.Cursor.new(bytes)
+    let config = root.field("Config")?
+    let ref = config.field("Image")?.as_str()?
+    let id = root.field("Image")?.as_str()?
+    if !update_digest(id) || root.field("Id")?.as_str()? != c.id { fail bad }
+    let r = UpdateRow { name, container: c.id.clone(), target: if stack.is_empty() { c.summary.name.clone() } else { stack.clone() }, stack: !stack.is_empty(), service, id, checked: wall_seconds() }
+    if config.opt_field("Labels")? is .Some(labels) {
+        let mode = labels.str_or("hemodock.update","")?
+        if !mode.is_empty() { r.label = if update_mode(mode) { mode.clone() } else { "off" } }
+    }
+    let bits = ref.split("@")
+    if bits.len() == 2 && update_digest(bits[1]) && update_ref(bits[0]) {
+        r.image = ref.clone(); r.state = "pinned"; r.old = bits[1].clone(); return r
+    }
+    if !update_ref(ref) { fail bad }
+    r.image = ref.clone()
+    update_image(mut r,engine(socket,"/images/${r.id}/json",false)?)?
+    if update_digest(ref) || is_container_id(ref) { r.state = "pinned" }
+    r
+}
+
+priv fn update_observe(mut b: UpdateBook, s: Settings, mut r: UpdateRow, prev: Vec<UpdateRow>, cached: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } {
+    if r.state != "unknown" || !r.reason.is_empty() { return }
+    for seen in b.rows {
+        if seen.image == r.image && !seen.old.is_empty() && seen.state != "pinned" {
+            r.digest = seen.digest.clone(); r.reason = seen.reason.clone(); break
+        }
+    }
+    if cached {
+        for x in prev {
+            if x.image == r.image && !x.digest.is_empty() && elapsed(x.checked) < std.num.min(10800,b.clock.hours*3600) {
+                r.digest = x.digest.clone(); r.checked = x.checked; break
+            }
+        }
+    }
+    if r.digest.is_empty() && r.reason.is_empty() {
+        if b.pause > wall_seconds() { r.reason = "Registry limit reached. Try again later."; return }
+        std.sys.Clock.sleep(std.time.millis(500))
+        match try update_resolve(s,r.image) {
+            .Ok(digest) => { r.digest = digest.clone() }
+            .Err(e) => {
+                if e.code == 429 { b.pause = wall_seconds()+7200 }
+                if r.built && e.message == "Tag not found." { r.state = "local"; return }
+                r.reason = e.message.clone()
+                return
+            }
+        }
+    }
+    if r.digest.is_empty() { return }
+    r.state = if r.old == r.digest { "current" } else { "available" }
+    r.first = wall_seconds()
+    for x in prev { if x.image == r.image && x.digest == r.digest && x.first > 0 { r.first = x.first; break } }
+    if r.state == "available" && b.bad.contains(r.digest) { r.blocked = true; r.reason = "Held after a failed update or rollback." }
+}
+
+priv fn update_scan(s: Settings, mut b: UpdateBook, names: Vec<str>, cached: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let prev = std.mem.replace(mut b.rows,[])
+    let rows = records(s.socket)?
+    for c in rows {
+        if c.summary.state != "running" || (!names.is_empty() && !names.contains(c.summary.name)) { continue }
+        let r = update_local(s.socket,c) ?? UpdateRow { name: clean(c.summary.name,false), target: clean(c.summary.name,false), reason: "Cannot read local image details." }
+        update_observe(mut b,s,mut r,prev,cached)
+        if r.state == "available" {
+            let plan = try {
+                let args: Vec<str> = if r.stack { update_compose(s,r,rows)? } else { [] }
+                update_plan(s,r,rows,args)?
+            }
+            match plan {
+                .Ok(members) => { r.dependents = members.clone() }
+                .Err(e) => { r.blocked = true; r.reason = e.message.clone() }
+            }
+            let path = "/images/${update_repo(r.image)}@${r.digest}/json"
+            if (try engine(s.socket,path,false)) is .Ok(data) {
+                let candidate = UpdateRow { name: r.name.clone(), target: r.target.clone(), image: r.image.clone() }
+                if (try update_image(mut candidate,data)).is_ok() && candidate.old == r.digest { r.next_version = candidate.version.clone() }
+            }
+        }
+        b.rows.push(r)
+    }
+    b.last = wall_seconds()
+    update_save(s.state,b)?
+}

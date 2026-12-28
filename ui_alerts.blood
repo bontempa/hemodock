@@ -1,0 +1,139 @@
+namespace hemodock
+
+const UI_ALERTS: str = r##"<style>
+.kit .field[hidden]{display:none}
+#custom .alert-grid td{overflow-wrap:anywhere;white-space:normal}
+#custom .alert-grid table{table-layout:auto}
+#custom .alert-grid :is(td,th):first-child{width:auto}
+@media(max-width:800px){#custom .alert-grid tbody tr{grid-template-columns:minmax(0,1fr)}#custom .alert-grid td:last-child{grid-area:auto}#custom .alert-grid td[data-label=""]:before{display:none}}
+</style><script>
+(() => {
+  'use strict';
+  const {el, button, api, head, table, dialog, date, toast, can} = HD;
+  const tools = (...buttons) => {
+    const box = el('div', '', 'screen-head');
+    box.append(...buttons);
+    return box;
+  };
+  let root, timer, stamp, generation = 0;
+  async function refresh() {
+    const id = ++generation;
+    try {
+      const data = await api(path), key = JSON.stringify([data, HD.data.level, can('manage'), can('shell')]);
+      if (id !== generation || !root || key === stamp) return;
+      stamp = key;
+      root.replaceChildren();
+      draw(data);
+    } catch (e) {
+      if (id === generation && root) { stamp = null; root.replaceChildren(el('p', e.message)); }
+    }
+  }
+  function render(node) {
+    root = node;
+    stamp = null;
+    refresh();
+    clearInterval(timer);
+    timer = setInterval(refresh, 2500);
+  }
+  function leave() { generation++; root = null; clearInterval(timer); }
+  async function save(action, data = {}) {
+    const job = await HD.job(path + '/' + action, data);
+    for (let i = 0; i < 50; i++) {
+      await new Promise(r => setTimeout(r, 150));
+      const j = (await api('/api/jobs')).find(x => x.id === job.id);
+      if (j?.state === 'failed') throw Error(j.output || 'Could not save.');
+      if (j?.state === 'ok') { stamp = null; return refresh(); }
+    }
+    toast('Check the job for the final result.');
+  }
+  const path = '/api/alerts', kinds = {
+    crash: 'Unexpected stop', unhealthy: 'Unhealthy container', restart: 'Repeated restarts',
+    cpu: 'High CPU use', memory: 'High memory use', disk: 'Docker disk filling up', failed: 'Failed action', docker: 'Docker unreachable', update: 'Update available'
+  };
+  const channelKinds = [['webhook','JSON webhook'], ['ntfy','ntfy'], ['slack','Slack'], ['discord','Discord'], ['gotify','Gotify'], ['telegram','Telegram'], ['pushover','Pushover'], ['email','Email']];
+  function channel(c) {
+    const {inputs} = dialog({title:c ? 'Replace channel' : 'Add channel', note:'Only the new settings are saved. Enter all secrets again when replacing a channel.', fields:[
+      {name:'name',label:'Name',required:true,value:c?.name,help:'Use letters, numbers, dots, dashes or underscores.'},
+      {name:'kind',label:'Service',type:'select',options:channelKinds,value:c?.kind},
+      {name:'url',label:'Delivery URL',type:'password',help:'Include the topic for ntfy or /message for Gotify.'},
+      {name:'token',label:'Token',type:'password'}, {name:'recipient',label:'Recipient, chat ID or user key',type:'password'},
+      {name:'server',label:'Mail server',placeholder:'smtps://mail.example.org',help:'Use smtps:// for encrypted mail or smtp:// for required STARTTLS.'},
+      {name:'port',label:'Port',type:'number',placeholder:'465 or 587'},
+      {name:'sender',label:'Sender email address'}, {name:'user',label:'Mail account'}, {name:'password',label:'Mail password',type:'password'}
+    ], run:v => save('channel',v)});
+    inputs.name.readOnly = !!c;
+    (inputs.kind.onchange = () => {
+      const email = inputs.kind.value==='email', fixed = ['telegram','pushover'].includes(inputs.kind.value);
+      for (const [k,show] of Object.entries({url:!fixed&&!email,recipient:fixed||email,token:!email&&!['slack','discord'].includes(inputs.kind.value),server:email,port:email,sender:email,user:email,password:email})) {
+        inputs[k].parentNode.hidden = !show;
+        if (!show) inputs[k].value = '';
+      }
+    })();
+  }
+  function rule(r = {}) {
+    const list = v => v.split(/[, ]+/).filter(Boolean);
+    const {inputs} = dialog({title:r.name ? 'Edit rule' : 'Add rule', fields:[
+      {name:'name',label:'Name',value:r.name,required:true,help:'Use letters, numbers, dots, dashes or underscores.'},
+      {name:'enabled',label:'On',type:'checkbox',value:r.enabled ?? true},
+      {name:'kind',label:'Watch for',type:'select',options:Object.entries(kinds),value:r.kind},
+      {name:'threshold',label:'Above (%)',type:'number',value:r.threshold ?? 90},
+      {name:'count',label:'Restarts',type:'number',value:r.count ?? 3},
+      {name:'minutes',label:'Within this many minutes',type:'number',value:r.minutes ?? 5},
+      {name:'containers',label:'Containers',value:r.containers?.join(', '),help:'Separate names with commas. Leave both lists blank for everything.'},
+      {name:'stacks',label:'Stacks',value:r.stacks?.join(', ')},
+      {name:'wait',label:'Wait before sending (seconds)',type:'number',value:r.wait ?? 0},
+      {name:'reminder',label:'Repeat after (minutes, 0 for never)',type:'number',value:r.reminder ?? 0},
+      {name:'clear',label:'Send an all-clear message',type:'checkbox',value:r.clear ?? true}
+    ], run:v => save('rule',{...v,containers:list(v.containers),stacks:list(v.stacks)})});
+    inputs.name.readOnly = !!r.name;
+    (inputs.kind.onchange = () => {
+      const k = inputs.kind.value;
+      inputs.threshold.parentNode.hidden = !['cpu','memory','disk'].includes(k);
+      inputs.count.parentNode.hidden = inputs.minutes.parentNode.hidden = k !== 'restart';
+      for (const input of [inputs.containers,inputs.stacks]) {
+        input.parentNode.hidden = ['docker','disk'].includes(k);
+        if (input.parentNode.hidden) input.value = '';
+      }
+    })();
+  }
+  function mute() {
+    dialog({title:'Mute alerts',fields:[{name:'minutes',label:'Minutes',type:'number',value:60,required:true}],run:v => {
+      if (v.minutes < 1) throw Error('Choose at least one minute.');
+      return save('mute',v.minutes);
+    }});
+  }
+  const remove = (what,x) => button('Remove', () => HD.confirm('Remove ' + what + '?', 'Remove ' + x.name + ' from alerts?', 'Remove', () => save('remove-' + what + '/' + x.name)));
+  async function test(c) {
+    try { await api(path + '/test/' + c.name, {}); refresh(); } catch(e) { toast(e.message,true); }
+  }
+  function draw(a) {
+    const edit = can('manage'), admin = edit && HD.data.level >= 5, muted = a.muted > Date.now()/1000;
+    head(root,'Alerts',muted ? 'Muted until ' + date(a.muted) : 'This machine', ...(!edit ? [] : [button(muted?'Unmute':'Mute', () => muted ? save('unmute').catch(e=>toast(e.message,true)) : mute())]));
+    if (a.warning) root.append(el('p',a.warning,'hot'));
+    function incidents(open) {
+      const rows = a.incidents.filter(x => !x.ended === open && x.sent).reverse();
+      head(root,open?'Open incidents':'Recent incidents',String(rows.length));
+      root.append(table({rows,key:x=>JSON.stringify(x),empty:open?'No open incidents.':'No recent all-clears.',columns:[
+        {title:'Target',get:x=>x.target},{title:'Issue',get:x=>kinds[x.kind]},{title:'Rule',get:x=>x.rule},
+        {title:open?'Since':'Cleared',get:x=>date(open?x.since:x.ended)}
+      ]}));
+    }
+    incidents(true);
+    head(root,'Rules','',...(edit?[button('Add rule',()=>rule(),'primary')]:[]));
+    root.append(table({rows:a.rules,empty:'Choose what should trigger a notification.',columns:[
+      {title:'Name',get:r=>r.name},{title:'Watch for',get:r=>kinds[r.kind]},{title:'Scope',get:r=>[...r.containers,...r.stacks].join(', ')||'Everything'},
+      {title:'Status',get:r=>r.enabled?'On':'Off'},...(edit?[{title:'',get:r=>tools(button('Edit',()=>rule(r)),remove('rule',r))}]:[])
+    ]}));
+    head(root,'Channels','All rules send to every channel.',...(admin?[button('Add channel',()=>channel())]:[]));
+    root.append(table({rows:a.channels,empty:'Add a channel to receive messages away from this page.',columns:[
+      {title:'Name',get:c=>c.name},{title:'Service',get:c=>channelKinds.find(x=>x[0]===c.kind)?.[1]},
+      {title:'Saved',get:c=>[c.url&&'URL',c.token&&(c.kind==='email'?'Password':'Token'),c.recipient&&'Recipient'].filter(Boolean).join(', ')},
+      {title:'Delivery',get:c=>c.waiting?`${c.waiting} waiting to deliver`:c.outcome||'Not tested'},...(admin?[{title:'',get:c=>tools(button('Send a test',()=>test(c)),button('Replace',()=>channel(c)),remove('channel',c))}]:[])
+    ]}));
+    incidents(false);
+    root.querySelectorAll('.records').forEach(n=>n.classList.add('alert-grid'));
+  }
+  HD.hooks.event.push((name,message)=>{if(name==='alert'){toast(message); if(root) refresh();}});
+  HD.addView({id:'alerts',title:'Alerts',path:'M4 17h16l-2-3V9a6 6 0 1 0-12 0v5z M10 20h4',render,leave});
+})();
+</script>"##

@@ -1,0 +1,139 @@
+/// The saved public key is the only trust anchor, including for temporary CLI tunnels.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Remote {
+    pub name: str
+    pub host: str
+    pub user: str
+    pub port: u64 = 22
+    pub key: str = ""
+    pub socket: str = "/var/run/docker.sock"
+    pub enabled: bool = true
+    pub fingerprint: str = ""
+    pub pin: str = ""
+}
+
+const SSH_CHANGED: str = "SSH host key changed. Verify the new fingerprint with the server owner before editing this server."
+const SSH_FAILED: str = "SSH could not connect. Check the address, user and key file."
+const SSH_DEPLOY: str = "Deploy on the server that holds the Compose files. You can start, stop or restart this stack here."
+
+priv fn ssh_path(p: str) -> bool {
+    if !p.starts_with("/") || p.len() < 2 || p.len() > 1024 { return false }
+    for part in p[1..].clone().split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !alnum(c,false) && c != '.' && c != '_' && c != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn ssh_host(h: str) -> bool {
+    if h.is_empty() || h.len() > 253 { return false }
+    if h.contains(":") { return (try std.sys.SocketAddr.parse_ip(h,1)).is_ok() }
+    for part in h.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() { if !alnum(part.byte(i),false) && part.byte(i) != '-' { return false } }
+    }
+    true
+}
+
+priv fn validate_remote(r: Remote) fails { Problem } {
+    if !valid_name(r.name,true) || r.name.len() > 32 { fail Problem { code: 400, message: "Use a short lowercase server name with letters, numbers, dashes or underscores." } }
+    if !valid_name(r.user,false) || !ssh_host(r.host) || r.port == 0 || r.port > 65535 { fail Problem { code: 400, message: "Check the SSH user, host and port." } }
+    if !ssh_path(r.socket) || r.socket.len() > 107 || (!r.key.is_empty() && !ssh_path(r.key)) { fail Problem { code: 400, message: "Use absolute file paths without spaces or special characters." } }
+}
+
+priv fn ssh_digest(pin: str) -> str fails { Problem } {
+    let bad = Problem { message: "Invalid SSH host key." }
+    if pin.len() != 68 { fail bad }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(pin),.Standard) ?? fail bad
+    if raw.len() != 51 || std.enc.base64_str(raw,.Standard) != pin { fail bad }
+    let hash = std.crypto.sha256(raw)
+    let text = std.enc.base64_str(hash,.Standard)
+    "SHA256:${text[0..43]}"
+}
+
+priv fn ssh_scan(r: Remote) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    validate_remote(r)?
+    let bad = Problem { message: "Could not read an Ed25519 host key. Check the address, port and ssh-keyscan installation." }
+    let cmd = command("ssh-keyscan", ["-T","5","-p","${r.port}","-t","ed25519",r.host.clone()], "", 7000000000, "")
+    let result = std.sys.Process.run_status(cmd) ?? fail bad
+    if result.timed_out || result.status != .Code(0) { fail bad }
+    for line in result.stdout.lines() {
+        let fields = std.text.split_whitespace(line)
+        if !line.starts_with("#") && fields.len() == 3 && fields[1] == "ssh-ed25519" {
+            let _ = ssh_digest(fields[2])?
+            return fields[2].clone()
+        }
+    }
+    fail bad
+}
+
+priv fn remotes(state: str) -> Vec<Remote> needs { std.sys.Fs } fails { Problem } {
+    let text = conf_read(state,"servers")?
+    if text.is_empty() && !(std.sys.Fs.exists("$state/conf/servers.json") ?? true) { return [] }
+    let bad = Problem { message: "Invalid servers settings. Check conf/servers.json." }
+    let rows = std.json.decode<Vec<Remote>>(text) ?? fail bad
+    let seen: Vec<str> = []
+    for r in rows {
+        validate_remote(r) ?? fail bad
+        if seen.contains(r.name) || ssh_digest(r.pin)? != r.fingerprint { fail bad }
+        seen.push(r.name.clone())
+    }
+    rows
+}
+
+priv fn save_remote(state: str, action: str, r: Remote) needs { std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    let fd = history_lock(state)?
+    defer Journal.unlock(fd)
+    let rows = remotes(state)?
+    let found = false
+    for i in 0..rows.len() {
+        if rows[i].name != r.name { continue }
+        found = true
+        if action == "add" { fail Problem { code: 409, message: "Server already exists." } }
+        let _ = rows.try_remove(i)
+        break
+    }
+    if action != "add" && !found { fail Problem { code: 404, message: "No such server." } }
+    if action != "remove" { rows.push(r.clone()) }
+    conf_write(state,"servers",std.json.encode(rows))?
+}
+
+priv fn ssh_problem(text: str) -> str {
+    if text.contains("IDENTIFICATION HAS CHANGED") || text.contains("Host key verification failed") || text.contains("no matching host key") { return SSH_CHANGED }
+    SSH_FAILED
+}
+
+priv fn ssh_spec(state: str, r: Remote, socket: str) -> TaskSpec needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    validate_remote(r)?
+    if !ssh_path(state) || socket.len() > 107 { fail Problem { message: "Choose a shorter absolute --state path without spaces or special characters." } }
+    let run = "$state/run"
+    private_dir(run)?
+    let st = std.sys.Fs.stat(run) ?? fail Problem { message: "Cannot check the SSH folder." }
+    if st.kind != .Dir || (st.mode & 63) != 0 { fail Problem { message: "The SSH folder must be private." } }
+    // Never mistake a stale socket after a crash for a freshly authenticated connection.
+    let bad = Problem { message: "Cannot clear the previous SSH socket." }
+    if std.sys.Fs.exists(socket) ?? fail bad {
+        let entry = std.sys.Fs.stat(socket) ?? fail bad
+        if (entry.mode & 61440) != 49152 { fail bad }
+        std.sys.Fs.remove(socket) ?? fail bad
+    }
+    let file = "$socket.known_hosts"
+    write_private(file,"hemodock ssh-ed25519 ${r.pin}\n")?
+    let args: Vec<str> = ["-F","none","-N","-T","-L","$socket:${r.socket}","-p","${r.port}","-l",r.user.clone()]
+    for opt in ["BatchMode=yes","ExitOnForwardFailure=yes","StreamLocalBindUnlink=yes","StreamLocalBindMask=0177","ServerAliveInterval=15","ServerAliveCountMax=3","ConnectTimeout=10","ClearAllForwardings=no","ForwardAgent=no","PermitLocalCommand=no","ControlMaster=no","ControlPath=none","HostKeyAlias=hemodock","HostKeyAlgorithms=ssh-ed25519","StrictHostKeyChecking=yes","UpdateHostKeys=no","GlobalKnownHostsFile=none","UserKnownHostsFile=$file"] {
+        args.push("-o"); args.push(opt.clone())
+    }
+    if !r.key.is_empty() { args.push("-o"); args.push("IdentitiesOnly=yes"); args.push("-i"); args.push(r.key.clone()) }
+    args.push(r.host.clone())
+    TaskSpec { kind: "servers", key: "ssh:${r.name}", program: "ssh", args, seconds: 0, limit: 8192 }
+}
+
+priv fn forget_socket(socket: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(socket)
+    let _ = try std.sys.Fs.remove("$socket.known_hosts")
+}

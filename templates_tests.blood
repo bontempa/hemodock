@@ -1,0 +1,11 @@
+namespace hemodock
+
+test "built-in apps use local ports and avoid privileged access" {
+    let apps = catalogue()
+    assert apps.len() == 30
+    for a in apps {
+        assert a.text.contains("127.0.0.1:{{PORT}}:")
+        assert a.text.contains("restart: unless-stopped")
+        assert !a.text.contains("privileged") && !a.text.contains("docker.sock")
+    }
+}

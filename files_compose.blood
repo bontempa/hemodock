@@ -1,0 +1,327 @@
+namespace hemodock
+
+priv fn file_yaml_error() -> Problem {
+    Problem { code: 422, message: "Check the YAML. Aliases must resolve without cycles, excessive depth or expansion." }
+}
+
+// Budget the expanded tree, not the small syntax tree on disk. This also checks unused
+// extensions: Compose may visit them even when no service uses their contents.
+priv fn file_node(doc: yaml.Doc, id: yaml.NodeId, mut budget: u64) -> yaml.NodeId fails { Problem } {
+    if budget == 0 { fail file_yaml_error() }
+    budget -= 1
+    doc.resolve_with_budget(id,mut budget) ?? fail file_yaml_error()
+}
+
+priv fn file_tree(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: u64) fails { Problem } {
+    if depth > 64 { fail file_yaml_error() }
+    let node = file_node(doc,id,mut budget)?
+    let child = doc.first_child(node)
+    while child is .Some(item) {
+        file_tree(doc,item,depth+1,mut budget)?
+        child = doc.next_child(node,item)
+    }
+}
+
+pub struct FileField { pub key: str, pub value: yaml.NodeId }
+
+// Explicit keys win regardless of position. For a merge sequence, earlier mappings win.
+priv fn file_fields(doc: yaml.Doc, node: yaml.NodeId, mut budget: u64) -> Vec<FileField> fails { Problem } {
+    let fields: Vec<FileField> = []
+    let merges: Vec<yaml.NodeId> = []
+    let names: Map<str,bool> = Map.new()
+    if doc.kind(node) != .Map { fail file_yaml_error() }
+    let child = doc.first_child(node)
+    while child is .Some(k) {
+        let v = doc.next_child(node,k) ?? fail file_yaml_error()
+        child = doc.next_child(node,v)
+        let key = doc.as_str(file_node(doc,k,mut budget)?) ?? fail file_yaml_error()
+        let value = file_node(doc,v,mut budget)?
+        if names.contains_str(key) { fail file_yaml_error() }
+        names.insert(key.clone(),true)
+        if key != "<<" { fields.push(FileField { key, value }); continue }
+        if doc.kind(value) == .Seq {
+            let next = doc.first_child(value)
+            while next is .Some(item) {
+                merges.push(file_node(doc,item,mut budget)?)
+                next = doc.next_child(value,item)
+            }
+        } else { merges.push(value) }
+    }
+    for source in merges {
+        for field in file_fields(doc,source,mut budget)? {
+            if !names.contains_str(field.key) {
+                names.insert(field.key.clone(),true)
+                fields.push(field.clone())
+            }
+        }
+    }
+    fields
+}
+
+priv fn file_envs(dir: str, text: str, mut files: Vec<str>, strict: bool) fails { Problem } {
+    let doc = yaml.Doc.parse(text) ?? fail file_yaml_error()
+    let root = doc.root_id() ?? return
+    let budget: u64 = 65536
+    file_tree(doc,root,0,mut budget)?
+    let fields = file_fields(doc,root,mut budget)?
+    for field in fields {
+        if strict && field.key == "include" { fail Problem { code: 422, message: "Compose include is not supported in this editor." } }
+        if field.key != "services" { continue }
+        for service in file_fields(doc,field.value,mut budget)? {
+            for setting in file_fields(doc,service.value,mut budget)? {
+                if strict && (setting.key == "extends" || setting.key == "label_file") {
+                    fail Problem { code: 422, message: "Compose ${setting.key} is not supported in this editor." }
+                }
+                if setting.key != "env_file" { continue }
+                let entry = setting.value
+                let items: Vec<yaml.NodeId> = []
+                if doc.kind(entry) == .Seq {
+                    let at = doc.first_child(entry)
+                    while at is .Some(item) { items.push(file_node(doc,item,mut budget)?); at = doc.next_child(entry,item) }
+                } else { items.push(entry) }
+                for item in items {
+                    let path = item
+                    if doc.kind(item) == .Map {
+                        for option in file_fields(doc,item,mut budget)? { if option.key == "path" { path = option.value } }
+                    }
+                    let name = file_relative(dir,doc.as_str(path) ?? fail file_yaml_error())?
+                    if !files.contains(name) { files.push(name) }
+                    if files.len() > 64 { fail file_bad() }
+                }
+            }
+        }
+    }
+}
+
+priv fn file_args(p: FileProject, dir: str) -> Vec<str> {
+    let args: Vec<str> = ["compose","-p",p.name.clone(),"--project-directory",dir.clone()]
+    for f in p.environment ?? [] {
+        args.push("--env-file")
+        args.push(if f.starts_with("/") { f.clone() } else { "$dir/$f" })
+    }
+    for f in p.configs { args.push("-f"); args.push("$dir/$f") }
+    args
+}
+
+// Derive display names from the unexpanded service keys, not Docker's error text:
+// even a syntactically valid token from stderr can be an interpolated secret.
+priv fn file_failed_service(p: FileProject, output: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for f in p.configs {
+        let text = file_read(p.dir,f,false) ?? continue
+        let doc = yaml.Doc.parse(text) ?? continue
+        let root = doc.root_id() ?? continue
+        let budget: u64 = 65536
+        file_tree(doc,root,0,mut budget) ?? continue
+        let top = file_fields(doc,root,mut budget) ?? continue
+        for section in top {
+            if section.key != "services" { continue }
+            let services = file_fields(doc,section.value,mut budget) ?? continue
+            for service in services {
+                let name = service.key.clone()
+                if !valid_name(name,false) { continue }
+                if output.contains("${p.name}-$name-") || output.contains("service $name ") || output.contains("service \"$name\"") { return name }
+                if names.len() < 2 && !names.contains(name) { names.push(name) }
+            }
+        }
+    }
+    if names.len() == 1 { names[0].clone() } else { "" }
+}
+
+priv fn file_reason(step: str, service: str, output: str) -> str {
+    let lower = std.text.lower(output)
+    let why = if lower.contains("port is already allocated") || lower.contains("address already in use") || lower.contains("port is already in use") {
+        "A host port is already in use. Choose another port."
+    } else if lower.contains("no such image") || lower.contains("manifest unknown") || lower.contains("pull access denied") || lower.contains("manifest for") || (lower.contains("image") && lower.contains("not found")) {
+        "Docker could not find or access the image. Check its name, tag and registry permissions."
+    } else if lower.contains("already in use by container") || lower.contains("container name") && lower.contains("conflict") {
+        "Another container already uses that name. Choose a different name."
+    } else if lower.contains("no space left on device") {
+        "Docker ran out of disk space. Free some space before trying again."
+    } else if lower.contains("unhealthy") || lower.contains("dependency failed to start") {
+        "A required service is unhealthy. Check its logs and health check."
+    } else if step == "Validation" { "Check the Compose file and environment values." }
+    else { "Check the stack and Docker logs." }
+    let subject = if valid_name(service,false) { " for service $service" } else { "" }
+    "$step failed$subject. $why"
+}
+
+priv fn file_docker(s: Settings, p: FileProject, dir: str, args: Vec<str>, step: str) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let check = step == "Validation"
+    let cmd = command("docker",args,s.socket,if check { 30000000000 } else { 1800000000000 },"")
+    cmd.cwd = dir.clone()
+    let result = std.sys.Process.run_status(cmd) ?? fail Problem { message: "$step failed. Could not run Docker." }
+    if result.timed_out { fail Problem { message: "$step timed out." } }
+    if result.status == .Code(0) { return }
+    let service = if step == "Deployment" { file_failed_service(p,result.stdout) } else { "" }
+    fail Problem { code: if check { 422 } else { 503 }, message: file_reason(step,service,result.stdout) }
+}
+
+// Compose reads every override and env_file from a private mirror, never a half-written live file.
+priv fn file_validate(s: Settings, p: FileProject, name: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } fails { Problem } {
+    private_dir(s.state)?
+    let state = std.sys.Fs.resolve(s.state) ?? fail file_io()
+    let dir = "$state/.check-${random_hex()?}"
+    std.sys.Fs.create_dir_mode(dir,448) ?? fail file_io()
+    defer file_cleanup(dir)
+    let files = p.configs.clone()
+    if (p.environment ?? []).is_empty() || name == ".env" { files.push(".env") }
+    for f in p.environment ?? [] {
+        if f.starts_with("/") {
+            // External paths are from the label, never from page input. Compose alone reads them.
+            if f != "/dev/null" {
+                let target = std.sys.Fs.resolve(f) ?? fail file_io()
+                let st = std.sys.Fs.stat(target) ?? fail file_io()
+                if st.kind != .File || st.len > FILE_LIMIT { fail file_bad() }
+            }
+        } else if !files.contains(f) { files.push(f.clone()) }
+    }
+    let i: u64 = 0
+    while i < files.len() {
+        let f = files[i].clone()
+        i += 1
+        let _ = file_path(p.dir,f)?
+        let contents = text.clone()
+        if f != name {
+            if !p.configs.contains(f) && !(std.sys.Fs.exists("${p.dir}/$f") ?? fail file_io()) { continue }
+            contents = file_read(p.dir,f,false)?
+        }
+        if p.configs.contains(f) { file_envs(p.dir,contents,mut files,true)? }
+        let dest = file_path(dir,f)?
+        private_dir(std.path.parent(dest) ?? fail file_io())?
+        write_private(dest,contents)?
+    }
+    let args = file_args(p,dir)
+    args.push("config")
+    args.push("--quiet")
+    file_docker(s,p,dir,args,"Validation")?
+}
+
+priv fn file_down(s: Settings, p: FileProject) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } fails { Problem } {
+    let volumes: Vec<str> = []
+    if s.rest.contains("--volumes") {
+        volumes = file_volumes(s.socket,p.name)?
+        if s.rest.len() >= 4 && s.rest[3] != "--confirm-invalid" && file_digest(std.json.encode(volumes)) != s.rest[3] { fail file_changed() }
+    }
+    let invalid = !(try file_validate(s,p,"","")).is_ok()
+    if invalid && (!p.active || !s.rest.contains("--confirm-invalid")) {
+        fail Problem { message: "The files did not pass validation. To remove every container in this project using Docker labels instead, confirm with --confirm-invalid." }
+    }
+    file_remember(s,p)?
+    if invalid {
+        // Never feed a rejected configuration (including external imports) back to Compose.
+        let state = std.sys.Fs.resolve(s.state) ?? fail file_io()
+        let dir = "$state/.down-${random_hex()?}"
+        std.sys.Fs.create_dir_mode(dir,448) ?? fail file_io()
+        defer file_cleanup(dir)
+        write_private("$dir/compose.yaml","services: {}\nnetworks: {default: {}}\n")?
+        file_docker(s,p,dir,["compose","-p",p.name.clone(),"-f","$dir/compose.yaml","down","--remove-orphans"],"Take down")?
+    } else {
+        let args = file_args(p,p.dir)
+        args.push("down")
+        file_docker(s,p,p.dir,args,"Take down")?
+    }
+    // Never use down -v: that could also discard anonymous volumes not shown in the confirmation.
+    for v in volumes { file_docker(s,p,p.dir,["volume","rm","--",v.clone()],"Volume removal")? }
+}
+
+priv fn file_stdin() -> str needs { std.sys.Stdio } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut bytes) ?? fail file_io()) > 0 { if bytes.len() > FILE_LIMIT { fail file_large() } }
+    file_text(bytes)?
+}
+
+priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let a = s.rest.clone()
+    let op = a[0].clone()
+    let create = op == "create" || op == "create-deploy" || op == "check-new"
+    let p = file_project(s,a[1],create)?
+    if op == "delete" {
+        if p.active || !p.managed || p.dir != "${file_root(s)?}/${p.name}" { fail Problem { message: "Take down this managed stack first." } }
+        let list = std.sys.Fs.list_lossless(p.dir) ?? fail file_io()
+        if !list.invalid.is_empty() { fail file_bad() }
+        for e in list.entries {
+            if !p.files.contains(e.name) || (std.sys.Fs.stat("${p.dir}/${e.name}") ?? fail file_io()).kind != .File { fail Problem { message: "This folder contains other files. Move them first." } }
+        }
+        // Never recurse into bind mounts or files created after the confirmation.
+        for e in list.entries { std.sys.Fs.remove("${p.dir}/${e.name}") ?? fail file_io() }
+        let cmd = std.sys.Command { program: "/usr/bin/rmdir", args: ["--",p.dir.clone()], cwd: "", env: .Some([]), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 5000000000 }
+        if (std.sys.Process.run_status(cmd) ?? fail file_io()).status != .Code(0) { fail file_io() }
+        std.sys.Fs.remove("${s.state}/conf/${file_index(p.name)}.json") ?? fail file_io()
+        return
+    }
+    if op == "down" { file_down(s,p)?; return }
+    if op == "list" {
+        for f in p.files { emit("$f\n") }
+        if file_external(p) { std.sys.Stdio.eprintln("Compose also uses an environment file outside this folder. It cannot be opened here.") }
+        return
+    }
+    if op == "check" && a.len() == 2 { file_validate(s,p,"","")?; emit("Compose check passed.\n"); return }
+    let f = "compose.yaml"
+    let old = ""
+    let text = ""
+    let dir = ""
+    if create {
+        if op == "create" && std.sys.Stdio.is_tty(0) { text = "services: {}\n" }
+        else { text = file_stdin()? }
+        if text.is_empty() && op == "create" && std.sys.Env.var_non_empty("HEMODOCK_TICKET") is .None { text = "services: {}\n" }
+    } else {
+        let web = a.len() == (if op == "restore" { 5 } else { 4 })
+        f = if web { file_pick(p,a[2])? } else { a[2].clone() }
+        if !p.files.contains(f) { fail file_bad() }
+        old = file_read(p.dir,f,!p.configs.contains(f))?
+        if web && file_digest(old) != a[3] { fail file_changed() }
+        if op == "show" { emit(clean(old,true)); return }
+        dir = file_versions_dir(s,p,f)?
+        if op == "versions" { for v in file_versions(dir)? { emit("$v\n") }; return }
+        if op == "restore" {
+            let version = a[a.len()-1].clone()
+            if !file_versions(dir)?.contains(version) { fail file_bad() }
+            text = file_read(dir,version,false)?
+        } else { text = file_stdin()? }
+    }
+    file_validate(s,p,f,text)?
+    if op == "check" || op == "check-new" { emit("Compose check passed.\n"); return }
+    if create {
+        private_dir(file_root(s)?)?
+        std.sys.Fs.create_dir_mode(p.dir,448) ?? fail file_io()
+        if !(try write_private("${p.dir}/compose.yaml",text)).is_ok() { file_cleanup(p.dir); fail file_io() }
+        file_remember(s,p)?
+    } else { file_replace(p,f,old,text,dir)? }
+    emit("Saved.\n")
+    if op == "deploy" || op == "create-deploy" {
+        let args = file_args(p,p.dir)
+        args.push("up"); args.push("-d")
+        file_docker(s,p,p.dir,args,"Deployment")?
+        emit("Deployed.\n")
+    }
+}
+
+priv fn command_files(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
+    let a = s.rest.clone()
+    if a.len() == 1 && a[0] == "preflight" { file_preflight(s); return }
+    let bad = Usage { message: "file list|show|check|save|versions|restore|create|down|delete STACK [FILE] [VERSION]" }
+    if !s.server.is_empty() || a.len() < 2 || !valid_name(a[1],true) { fail bad }
+    let n = a.len()
+    let valid = match a[0] {
+        "list" | "create" | "create-deploy" | "check-new" | "delete" => n == 2
+        "show" | "versions" => n == 3
+        "save" | "deploy" => n == 3 || n == 4
+        "restore" => n == 4 || n == 5
+        "down" => n == 2 || (n == 3 && a[2] == "--confirm-invalid") ||
+            (a[2] == "--volumes" && (n == 3 || (n == 4 && a[3] == "--confirm-invalid") ||
+            ((n == 4 || (n == 5 && a[4] == "--confirm-invalid")) && is_container_id(a[3]))))
+        "check" => n == 2 || n == 4
+        _ => false
+    }
+    if !valid { fail bad }
+    if a[0] == "list" || a[0] == "show" || a[0] == "versions" || a[0] == "check" || a[0] == "check-new" { file_apply(s)?; return }
+    let turn = begin_turn(s.state,"stack",a[1],a[0])?
+    let result = try {
+        let lock = std.sys.Fs.lock_path("${s.state}/files-${a[1]}.lock") ?? fail file_io()
+        defer std.sys.Fs.Lock.release(move lock)
+        file_apply(s)?
+    }
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}

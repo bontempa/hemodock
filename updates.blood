@@ -1,0 +1,391 @@
+/// Registry observations, update rules and recovery receipts. Only the worker writes the file.
+namespace hemodock
+
+pub struct UpdatesState {
+    pub next: u64 = 0
+    pub retry: u64 = 0
+    pub error: str = ""
+    pub available: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct UpdatePolicy {
+    pub name: str = ""
+    pub mode: str = "off"
+    pub days: str = "Mon,Tue,Wed,Thu,Fri,Sat,Sun"
+    pub start: u64 = 0
+    pub end: u64 = 24
+    pub wait: u64 = 0
+    pub skip: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateClock {
+    pub hours: u64 = 12
+    pub timeout: u64 = 120
+}
+
+@derive(std.Json)
+pub struct UpdateRow {
+    pub name: str
+    pub target: str
+    pub service: str = ""
+    pub stack: bool = false
+    pub image: str = ""
+    pub id: str = ""
+    pub container: str = ""
+    pub old: str = ""
+    pub digest: str = ""
+    pub version: str = ""
+    pub next_version: str = ""
+    pub revision: str = ""
+    pub source: str = ""
+    pub label: str = ""
+    pub state: str = "unknown"
+    pub reason: str = ""
+    pub first: u64 = 0
+    pub checked: u64 = 0
+    pub blocked: bool = false
+    pub built: bool = false
+    pub dependents: Vec<UpdateMember> = []
+}
+
+@derive(std.Json)
+pub struct UpdateReceipt {
+    pub before: UpdateRow
+    pub after: UpdateRow
+    pub result: str
+    pub observed: str = ""
+    pub at: u64
+}
+
+@derive(std.Json)
+pub struct UpdateBook {
+    pub clock: UpdateClock = UpdateClock {}
+    pub policies: Vec<UpdatePolicy> = []
+    pub rows: Vec<UpdateRow> = []
+    pub history: Vec<UpdateReceipt> = []
+    pub bad: Vec<str> = []
+    pub last: u64 = 0
+    pub pause: u64 = 0
+    pub pending: str = ""
+    pub claim: str = ""
+    pub backups: Vec<UpdateBackup> = []
+}
+
+priv fn update_book(state: str) -> UpdateBook needs { std.sys.Fs } fails { Problem } {
+    let text = conf_read(state,"updates")?
+    if text.is_empty() {
+        if std.sys.Fs.exists("$state/conf/updates.json") ?? true { fail Problem { message: "empty update settings" } }
+        return UpdateBook {}
+    }
+    let bad = Problem { message: "invalid update settings" }
+    let b = std.json.decode<UpdateBook>(text) ?? fail bad
+    if !update_clock_ok(b.clock) { fail bad }
+    for p in b.policies { if !update_policy_ok(p) { fail bad } }
+    b
+}
+
+priv fn update_save(state: str, b: UpdateBook) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let text = std.json.encode(b)
+    if text.len() > 8388608 { fail Problem { message: "update history too large" } }
+    conf_write(state,"updates",text)?
+}
+
+priv fn update_clock_ok(c: UpdateClock) -> bool { c.hours <= 720 && c.timeout >= 1 && c.timeout <= 1800 }
+
+priv fn update_mode(m: str) -> bool { m == "auto" || m == "off" || m == "notify" }
+
+priv fn update_policy_ok(p: UpdatePolicy) -> bool {
+    if !valid_name(p.name,false) || !update_mode(p.mode) || p.wait > 365 || p.start >= p.end || p.end > 24 || p.days.is_empty() || p.days.len() > 27 || p.skip.len() > 256 { return false }
+    let days = UpdatePolicy {}.days.split(",")
+    for day in p.days.split(",") { if !days.contains(day) { return false } }
+    for i in 0..p.skip.len() {
+        let c = p.skip.byte(i)
+        if !alnum(c,false) && c != '-' && c != '.' && c != '_' && c != ',' && c != '*' { return false }
+    }
+    true
+}
+
+priv fn update_policy(b: UpdateBook, row: UpdateRow) -> UpdatePolicy {
+    let rule = UpdatePolicy { name: row.target.clone() }
+    for p in b.policies { if p.name == row.target { rule = p.clone() } }
+    if !row.label.is_empty() { rule.mode = row.label.clone() }
+    rule
+}
+
+priv fn update_repo(image: str) -> str {
+    let end = image.len()
+    while end > 0 {
+        end -= 1
+        if image.byte(end) == '/' { break }
+        if image.byte(end) == ':' { return image[0..end].clone() }
+    }
+    image.clone()
+}
+
+priv fn update_ref(image: str) -> bool {
+    if image.is_empty() || image.len() > 255 || !alnum(image.byte(0),false) || image.contains("..") || image.contains("//") { return false }
+    for i in 0..image.len() {
+        let c = image.byte(i)
+        if !alnum(c,false) && c != '-' && c != '.' && c != '_' && c != '/' && c != ':' { return false }
+    }
+    true
+}
+
+priv fn update_digest(id: str) -> bool { id.starts_with("sha256:") && is_container_id(id[7..]) }
+
+priv fn update_link(url: str) -> str {
+    if !url.starts_with("https://") || url.len() > 400 || url.len() <= 8 || !alnum(url.byte(8),false) { return "" }
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if !alnum(c,false) && c != '-' && c != '.' && c != '_' && c != '/' { return "" }
+    }
+    url.clone()
+}
+
+priv fn update_skip(image: str, patterns: str) -> bool {
+    let repo = update_repo(image)
+    let tag = if repo == image { "latest" } else { image[repo.len()+1..].clone() }
+    for item in patterns.split(",") {
+        if item == tag { return true }
+        let i = item.find("*") ?? continue
+        if tag.len()+1 >= item.len() && tag.starts_with(item[0..i]) && tag.ends_with(item[i+1..]) { return true }
+    }
+    false
+}
+
+priv fn update_due(p: UpdatePolicy, row: UpdateRow, now: u64, day: str, hour: u64) -> bool {
+    p.mode == "auto" && row.state == "available" && !row.blocked && row.first > 0 && now >= row.first && (now-row.first)/86400 >= p.wait &&
+        p.days.split(",").contains(day) && p.start <= hour && hour < p.end && !update_skip(row.image,p.skip)
+}
+
+priv fn update_auto(b: UpdateBook, row: UpdateRow) -> bool needs { std.sys.Clock } {
+    let local = std.time.local(std.sys.Clock.wall()) ?? return false
+    b.clock.hours > 0 && update_due(update_policy(b,row),row,wall_seconds(),std.time.weekday_short(std.time.weekday(local.date)),local.time.hour.to_u64())
+}
+
+priv fn updates_available(s: Server) -> Vec<str> { s.areas.updates.available.clone() }
+
+priv fn update_pick(b: UpdateBook, action: str, target: str) -> Vec<UpdateRow> needs { std.sys.Clock } {
+    let out: Vec<UpdateRow> = []
+    if action == "rollback" {
+        let i = b.history.len()
+        let seen: Vec<str> = []
+        while i > 0 {
+            i -= 1
+            let h = b.history[i]
+            if seen.contains(h.after.name) { continue }
+            seen.push(h.after.name.clone())
+            if h.result == "Updated" && (target.is_empty() || h.after.target == target || h.after.name == target) {
+                out.push(h.after.clone())
+                break
+            }
+        }
+        return out
+    }
+    for row in b.rows {
+        if row.state != "available" || row.blocked { continue }
+        if action == "automatic" && !update_auto(b,row) { continue }
+        if (action != "batch" && target == row.target) || (action == "batch" && row.stack) { out.push(row.clone()) }
+    }
+    out
+}
+
+priv fn update_worker(s: Settings, action: str, target: str, payload: str, ticket: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let b = update_book(s.state)?
+    let invalid = Problem { message: "Invalid update settings." }
+    if action == "policy" {
+        let p = std.json.decode<UpdatePolicy>(payload) ?? fail invalid
+        if !update_policy_ok(p) || p.name != target { fail invalid }
+        for i in 0..b.policies.len() {
+            if b.policies[i].name == target { let _ = b.policies.try_remove(i); break }
+        }
+        b.policies.push(p.clone())
+        update_save(s.state,b)?
+        return
+    }
+    if action == "schedule" {
+        let clock = std.json.decode<UpdateClock>(payload) ?? fail invalid
+        if !update_clock_ok(clock) { fail invalid }
+        b.clock = clock.clone()
+        update_save(s.state,b)?
+        return
+    }
+    if action == "resolve" { update_resolve_pending(s,mut b,payload)?; return }
+    if !b.pending.is_empty() { fail Problem { message: "An update is unresolved. Inspect update history before making more changes." } }
+    let rows = update_pick(b,action,target)
+    if rows.is_empty() {
+        for r in b.rows { if r.target == target && r.blocked { fail Problem { message: r.reason.clone() } } }
+        fail Problem { message: "No eligible update or rollback. Check images first." }
+    }
+    if !payload.is_empty() && fingerprint(std.json.encode(rows)) != payload { fail Problem { message: "The restart list changed. Review it again." } }
+    for name in update_names(rows) { emit("Restart: ${clean(name,false)}\n") }
+    for row in rows { b.claim = fingerprint(ticket); update_one(s,mut b,row,action == "rollback",ticket)? }
+}
+
+priv fn command_updates(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let bad = Usage { message: "update check [--json] [--only NAME ...] | apply NAME | rollback [NAME] | resolve | policy NAME off|notify|auto" }
+    if !s.server.is_empty() { fail Problem { message: "Updates are local only." } }
+    let a = s.rest.clone()
+    if a.is_empty() { fail bad }
+    let action = a[0].clone()
+    let web = !(std.sys.Env.var("HEMODOCK_TICKET") ?? "").is_empty()
+    private_dir(s.state)?
+    let busy = Problem { message: "Cannot acquire update lock. Another check or update may be running." }
+    let slot = std.sys.Fs.try_lock_path("${s.state}/updates") ?? fail busy
+    let .Some(lock) = move slot else { fail busy }
+    defer std.sys.Fs.Lock.release(move lock)
+    if action == "check" || action == "scheduled" {
+        let b = update_book(s.state)?
+        let names: Vec<str> = []
+        let only = false
+        let json = false
+        for i in 1..a.len() {
+            if a[i] == "--json" && !json { json = true }
+            else if a[i] == "--only" && !only { only = true }
+            else if only && valid_name(a[i],false) { names.push(a[i].clone()) }
+            else { fail bad }
+        }
+        if only && names.is_empty() { fail bad }
+        update_scan(s,mut b,names,action == "scheduled")?
+        if json { emit("${std.json.encode(b.rows)}\n") }
+        else if action == "check" {
+            for r in b.rows { emit(clean("${r.name}  ${r.image}  ${r.state}  ${r.old} → ${r.digest}  ${r.reason}",false)); emit("\n") }
+        }
+        return
+    }
+    let target = if a.len() > 1 { a[1].clone() } else { "" }
+    let payload = ""
+    if action == "resolve" && a.len() == 1 { target = "update-recovery" }
+    else if web && a.len() == 3 && (action == "apply" || action == "batch" || action == "resolve" || action == "automatic" || action == "rollback" || action == "policy" || action == "schedule") {
+        payload = a[2].clone()
+    } else if action == "policy" && a.len() == 3 && update_mode(a[2]) {
+        payload = std.json.encode(UpdatePolicy { name: target.clone(), mode: a[2].clone() })
+    } else if action == "rollback" && a.len() == 1 {
+        let picks = update_pick(update_book(s.state)?,action,"")
+        if picks.is_empty() { fail Problem { message: "No update to roll back." } }
+        target = picks[0].name.clone()
+    } else if a.len() != 2 || (action != "apply" && action != "rollback") { fail bad }
+    if !valid_name(target,false) { fail bad }
+    let turn = begin_turn(s.state,"update",target,action)?
+    let outcome = try update_worker(s,action,target,payload,turn.ticket)
+    end_turn(s.state,turn,outcome.is_ok())?
+    if outcome is .Err(e) { fail e.clone() }
+}
+
+priv fn update_busy(s: Server) -> bool {
+    if is_running(s,"updates","") { return true }
+    for j in s.jobs { if j.kind == "update" && j.state == "running" { return true } }
+    false
+}
+
+priv fn update_queue(mut s: Server, scheduled: bool) {
+    let args: Vec<str> = ["--socket",s.settings.socket.clone(),"--state",s.settings.state.clone(),"update",if scheduled { "scheduled" } else { "check" }]
+    s.areas.updates.error = ""
+    want(mut s,TaskSpec { kind: "updates", args, socket: s.settings.socket.clone(), seconds: 3600 })
+}
+
+@derive(std.Json)
+pub struct UpdateRequest { pub target: str, pub names: Vec<str>, pub stamp: str }
+
+priv fn update_stamp(b: UpdateBook) -> str {
+    // Rollback plans live in receipts, not the latest registry observations.
+    let text = std.json.encode(b.rows)
+    text.push(std.json.encode(b.history))
+    fingerprint(text)
+}
+
+priv fn route_updates(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Updates work only on this machine.") }
+    if parts.len() == 4 && parts[3] == "available" && !req.post {
+        let b = update_book(s.settings.state)?
+        let names: Vec<str> = []
+        for r in b.rows { if b.pending.is_empty() && r.state == "available" && !r.blocked { names.push(r.name.clone()) } }
+        return Reply { body: std.json.encode(names) }
+    }
+    if parts.len() == 3 && !req.post {
+        let b = update_book(s.settings.state)?
+        let stamp = update_stamp(b)
+        return Reply { body: "{\"book\":${std.json.encode(b)},\"busy\":${update_busy(s)},\"error\":${std.json.encode(s.areas.updates.error)},\"stamp\":${std.json.encode(stamp)}}" }
+    }
+    if !req.post || parts.len() != 4 { return refuse(405,"method not allowed") }
+    let action = parts[3].clone()
+    let config = action == "schedule" || action == "policy"
+    if gate(s,req,if config { MANAGE } else { ACT }) is .Some(no) { return no.clone() }
+    if update_busy(s) { return refuse(409,"An update or check is already running.") }
+    let b = update_book(s.settings.state)?
+    let target = "settings"
+    let payload = ""
+    let invalid = refuse(400,"Check the name, days, hours and limits.")
+    if action == "resolve" {
+        if b.pending.is_empty() || b.history.is_empty() { return refuse(409,"No interrupted update to resolve.") }
+        if body.trim() != "{}" { return invalid }
+        let slot = std.sys.Fs.try_lock_path("${s.settings.state}/updates") ?? return refuse(409,"Cannot check the update lock.")
+        let .Some(lock) = move slot else { return refuse(409,"An update is still running.") }
+        std.sys.Fs.Lock.release(move lock)
+        target = "update-recovery"
+        payload = fingerprint(std.json.encode(b.history[b.history.len()-1]))
+    } else if action == "check" {
+        if body.trim() != "{}" { return invalid }
+        update_queue(mut s,false)
+        return Reply { status: "202 Accepted", body: "{}" }
+    } else if action == "schedule" {
+        let clock = std.json.decode<UpdateClock>(body) ?? return invalid
+        if !update_clock_ok(clock) { return invalid }
+        payload = std.json.encode(clock)
+    } else if action == "policy" {
+        let p = std.json.decode<UpdatePolicy>(body) ?? return invalid
+        if !update_policy_ok(p) { return invalid }
+        target = p.name.clone()
+        payload = std.json.encode(p)
+    } else if action == "apply" || action == "batch" || action == "rollback" {
+        let ask = std.json.decode<UpdateRequest>(body) ?? return invalid
+        if !valid_name(ask.target,false) || (action == "batch" && ask.target != "all") { return invalid }
+        target = ask.target.clone()
+        let rows = update_pick(b,action,target)
+        let names = update_names(rows)
+        if names.is_empty() || names != ask.names || ask.stamp != update_stamp(b) || !b.pending.is_empty() { return refuse(409,"Check images and review the restart list again.") }
+        payload = fingerprint(std.json.encode(rows))
+    } else { return refuse(404,"not found") }
+    start_job(mut s,JobSpec { kind: "update", action: action.clone(), target: target.clone(), by: req.who.name.clone(), peer: req.peer.clone(), server: req.server.clone(), args: ["update",action,target,payload] })?
+}
+
+priv fn tick_updates(mut s: Server, now: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } {
+    if now < s.areas.updates.next || update_busy(s) { return }
+    let first = s.areas.updates.next == 0
+    s.areas.updates.next = now+30
+    let b = update_book(s.settings.state) ?? return
+    let available: Vec<str> = []
+    for row in b.rows {
+        if row.state == "available" && !row.blocked { available.push(row.name.clone()) }
+    }
+    s.areas.updates.available = available
+    if first {
+        let seed = random_hex() ?? return
+        s.areas.updates.retry = now+60+seed.byte(0).to_u64()
+    }
+    if b.clock.hours == 0 || now < s.areas.updates.retry || !b.pending.is_empty() { return }
+    if elapsed(b.last) >= b.clock.hours*3600 + b.last%241 {
+        update_queue(mut s,true)
+        return
+    }
+    if !permitted(s.settings,MANAGE) { return }
+    for r in b.rows {
+        if !update_auto(b,r) { continue }
+        let items = update_pick(b,"automatic",r.target)
+        let _ = try start_job(mut s,JobSpec { kind: "update", target: r.target.clone(), action: "automatic", source: "schedule", args: ["update","automatic",r.target.clone(),fingerprint(std.json.encode(items))] })
+        s.areas.updates.retry = now+300
+        return
+    }
+}
+
+priv fn done_updates(mut s: Server, _spec: TaskSpec, ok: bool, _output: str) needs { std.sys.Clock } {
+    s.areas.updates.next = wall_seconds()
+    if !ok {
+        s.areas.updates.error = "Check failed. Check Docker access and the update settings."
+        s.areas.updates.retry = wall_seconds()+1800
+    }
+    publish(mut s,"events","change","{\"area\":\"updates\"}")
+}

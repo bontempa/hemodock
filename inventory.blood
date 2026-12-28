@@ -1,0 +1,207 @@
+/// Changes run as recorded child commands. Only short local reads run on the server loop.
+namespace hemodock
+
+pub struct InventoryState {
+    pub disk: str = ""
+    pub at: u64 = 0
+}
+priv fn tick_inventory(mut _s: Server, _now: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {}
+priv fn done_inventory(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    if spec.key != "df" { return }
+    s.areas.inventory.at = wall_seconds()
+    s.areas.inventory.disk = ""
+    if ok && (try std.json.decode<Vec<DiskItem>>(output)).is_ok() { s.areas.inventory.disk = output.clone() }
+}
+
+priv fn image_id(name: str) -> bool { name.starts_with("sha256:") && is_container_id(name[7..]) }
+
+priv fn image_ref(name: str) -> bool {
+    if !valid_target(name) || !alnum(name.byte(0),false) || name.contains("..") || name.contains("//") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !alnum(c,false) && c != '-' && c != '_' && c != ':' && c != '/' && c != '.' && c != '@' { return false }
+    }
+    if name.contains("@") {
+        let parts = name.split("@")
+        if parts.len() != 2 || !image_id(parts[1]) { return false }
+    }
+    true
+}
+
+priv fn inventory_args(kind: str, a: Vec<str>) -> bool {
+    if a.len() < 2 { return false }
+    let name = a[1].clone()
+    if kind == "system" {
+        let confirmed = a[a.len()-1] == "--confirm=delete"
+        if a[0] != "clean" || a.len() > (if confirmed { 130 } else { 129 }) || (confirmed && a.len() < 3) { return false }
+        for i in 1..a.len() {
+            if confirmed && i == a.len()-1 { break }
+            let k = a[i].split(":")
+            if !valid_target(a[i]) || k.len() < 2 { return false }
+            if k[0] == "image" && image_id(a[i][6..]) { continue }
+            if (k[0] == "container" || k[0] == "network") && is_container_id(a[i][k[0].len()+1..]) { continue }
+            if confirmed && k[0] == "volume" && k.len() >= 3 && valid_name(k[1],false) { continue }
+            return false
+        }
+        return true
+    }
+    if kind == "image" {
+        if !image_ref(name) { return false }
+        return match a[0] {
+            "pull" | "build" | "rm" => a.len() == 2
+            "tag" => a.len() == 3 && image_ref(a[2])
+            _ => false
+        }
+    }
+    if (kind != "network" && kind != "volume") || !valid_name(name,false) { return false }
+    match a[0] {
+        "create" => a.len() == 2 || (a.len() == 3 && a[2] == "--config")
+        "rm" => a.len() == 2
+        "connect" | "disconnect" => kind == "network" && a.len() == 3 && valid_name(a[2],false)
+        "backup" => kind == "volume" && a.len() == 2
+        "restore" => kind == "volume" && a.len() == 3 && archive_name(a[2])
+        _ => false
+    }
+}
+
+@derive(std.Json)
+pub struct ImageLayer { pub id: str, pub created: u64, pub size: u64 }
+
+priv fn image_layers(socket: str, id: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    if !image_id(id) { fail resource_bad() }
+    let data = engine(socket,"/images/$id/history",false)?
+    let rows = std.json.Cursor.new(data)
+    let out: Vec<ImageLayer> = []
+    while rows.next_elem()? is .Some(r) {
+        out.push(ImageLayer { id:r.str_or("Id","")?,created:r.u64_or("Created",0)?,size:r.u64_or("Size",0)? })
+    }
+    std.json.encode(out)
+}
+
+priv fn route_inventory(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    if gate(s,req,if req.post || req.path == "/api/inventory/volume/backups" { MANAGE } else { SEE }) is .Some(no) { return no.clone() }
+    if parts.len() != 5 { return refuse(404,"not found") }
+    let kind = parts[3].clone()
+    let action = parts[4].clone()
+    if !req.server.is_empty() && (!req.post || action == "backup" || action == "restore") { return refuse(409,"Open this page on the Docker server itself.") }
+    if !req.post {
+        let socket = socket_for(s,req)?
+        let name = req.query.lookup_str("name") ?? ""
+        if kind == "system" && action == "df" {
+            if req.query.contains_str("refresh") { s.areas.inventory.at = 0 }
+            if wall_seconds() > s.areas.inventory.at + 5 {
+                want(mut s,TaskSpec { kind:"inventory",key:"df",args:["--socket",socket.clone(),"--state",s.settings.state.clone(),"system","df"],socket,limit:4194304 })
+                return Reply { status:"202 Accepted",body:"null" }
+            }
+            if s.areas.inventory.disk.is_empty() { return refuse(503,"Could not measure Docker disk use.") }
+            return Reply { body:s.areas.inventory.disk.clone() }
+        }
+        if kind == "volume" && action == "backups" { return Reply { body:volume_archives(s.settings.state)? } }
+        if kind == "image" && action == "history" {
+            if !image_id(name) { fail resource_bad() }
+            return park_read(mut s,req,"layers",name,"","",.None)?
+        }
+        if action == "users" && (if kind == "image" { image_id(name) } else { (kind == "network" || kind == "volume") && valid_name(name,false) }) {
+            return park_read(mut s,req,"users",name,kind,"",.None)?
+        }
+        return refuse(404,"not found")
+    }
+    let row = std.json.Cursor.new(std.bytes.of_str(body))
+    let a: Vec<str> = [action.clone()]
+    let input = ""
+    if kind == "system" {
+        let volumes = false
+        for id in strings(row,"ids") ?? fail resource_bad() {
+            if id.starts_with("-") { fail resource_bad() }
+            if id.starts_with("volume:") { volumes = true }
+            a.push(id.clone())
+        }
+        if volumes {
+            if (row.str_or("confirm","") ?? fail resource_bad()) != "delete" { return refuse(400,"Type delete to confirm volume data loss.") }
+            a.push("--confirm=delete")
+        }
+    } else {
+        if kind == "volume" && action == "rm" && (row.str_or("confirm","") ?? fail resource_bad()) != "delete" { return refuse(400,"Type delete to confirm volume data loss.") }
+        a.push(row.str_or("name","") ?? fail resource_bad())
+        if action == "tag" || action == "connect" || action == "disconnect" || action == "restore" { a.push(row.str_or("value","") ?? fail resource_bad()) }
+        if action == "build" {
+            input = row.str_or("dockerfile","") ?? fail resource_bad()
+            if input.trim().is_empty() { fail resource_bad() }
+        }
+        if action == "create" {
+            if (row.opt_field("config") ?? fail resource_bad()) is .Some(cfg) {
+                input = resource_json(resource_fields(cfg)?)
+                a.push("--config")
+            }
+        }
+    }
+    if !inventory_args(kind,a) { fail resource_bad() }
+    let args: Vec<str> = [kind.clone()]
+    for x in a { args.push(x.clone()) }
+    let job = JobSpec { kind,action,target:a[1].clone(),args,input,server:req.server.clone(),by:req.who.name.clone(),peer:req.peer.clone() }
+    if job.action == "connect" || job.action == "disconnect" {
+        return park_read(mut s,req,"container",a[2],job.action,"",.Some(job.clone()))?
+    }
+    start_job(mut s,job)?
+}
+
+priv fn make_resource(socket: str, kind: str, name: str, input: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let fields = resource_fields(std.json.Cursor.new(std.bytes.of_str(input)))?
+    for k in fields.keys() {
+        if k == "Driver" || k == "Labels" { continue }
+        if kind != "network" || (k != "IPAM" && k != "Attachable" && k != "Internal") { fail resource_bad() }
+    }
+    fields.insert("Name",std.json.encode(name))
+    let _ = resource_request(socket,"/${kind}s/create",resource_json(fields))?
+}
+
+priv fn inventory_run(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let kind = s.cmd.clone()
+    let a = s.rest.clone()
+    let action = a[0].clone()
+    let name = a[1].clone()
+    let socket = s.socket.clone()
+    if kind == "system" { for i in 1..a.len() { if a[i] != "--confirm=delete" { clean_one(s,a[i])? } }; return }
+    if action == "backup" || action == "restore" { volume_copy(s)?; return }
+    if action == "create" {
+        let input = if a.len() == 3 { resource_input()? } else { "{}" }
+        make_resource(socket,kind,name,input)?
+    } else if action == "build" || action == "pull" {
+        image_progress(socket,name,action == "build")?
+    } else {
+        let args: Vec<str> = [kind.clone(),action.clone()]
+        if action == "rm" {
+            let id = if kind == "image" { local_image(socket,name)? } else { name.clone() }
+            let users = resource_users(records(socket)?,kind,id)
+            if !users.is_empty() { fail Problem { message:"In use by ${clean(std.text.join(users,", "),false)}" } }
+            if kind == "image" { args.push("--no-prune") }
+        }
+        args.push("--"); args.push(name.clone())
+        if a.len() == 3 {
+            if kind == "network" { args.push(resource_id(records(socket)?,a[2])?) } else { args.push(a[2].clone()) }
+        }
+        docker_quiet(socket,args)?
+    }
+    emit("$name: $action succeeded\n")
+}
+
+priv fn local_image(socket: str, name: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if image_id(name) { return name.clone() }
+    if !image_ref(name) { fail resource_bad() }
+    let data = engine(socket,"/images/$name/json",false)?
+    let id = std.json.Cursor.new(data).str_or("Id","") ?? fail resource_bad()
+    if !image_id(id) { fail resource_bad() }
+    id
+}
+
+priv fn command_inventory(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let a = s.rest.clone()
+    if s.cmd == "system" && a.len() == 1 && a[0] == "df" { emit("${std.json.encode(disk_items(s.socket)?)}\n"); return }
+    if s.cmd == "volume" && a.len() == 1 && a[0] == "backups" { emit("${volume_archives(s.state)?}\n"); return }
+    if s.cmd == "image" && a.len() == 2 && a[0] == "history" { emit("${image_layers(s.socket,local_image(s.socket,a[1])?)?}\n"); return }
+    if !inventory_args(s.cmd,a) { fail Usage { message:"image pull|build|tag|rm NAME [TAG]; volume create|rm|backup|restore NAME [ARCHIVE]; network create|rm|connect|disconnect NAME [CONTAINER]; system df|clean ID... [--confirm=delete for volumes]; use create NAME --config for JSON on stdin" } }
+    let turn = begin_turn(s.state,s.cmd,a[1],a[0])?
+    let result = try inventory_run(s)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}

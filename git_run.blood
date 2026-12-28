@@ -1,0 +1,194 @@
+/// Git and Compose run only in the recorded child. Keep diagnostics private: either program
+/// can include credentials or expanded environment values in an error message.
+namespace hemodock
+
+pub struct GitRepo {
+    pub dir: str
+    pub env: Vec<str>
+    pub host: str = ""
+    pub password: str = ""
+    pub confirm: bool = false
+}
+
+priv fn git_repo(state: str, r: GitRecord, k: GitKeys) -> GitRepo needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let base = if state.starts_with("/") { state.clone() } else { "${std.sys.Fs.read_link("/proc/self/cwd") ?? fail git_damage()}/$state" }
+    let path = "$base/git/${r.source.name}"
+    private_dir("$base/git")?
+    private_dir(path)?
+    let dir = "$path/${r.id}"
+    private_dir(dir)?
+    for p in ["$base/git",path.clone(),dir.clone()] {
+        if (std.sys.Fs.lstat(p) ?? fail git_damage()).kind != .Dir { fail git_damage() }
+    }
+    let protocols = if git_local() { "https:ssh:file" } else { "https:ssh" }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=$protocols", "GIT_LITERAL_PATHSPECS=1", "GIT_NO_REPLACE_OBJECTS=1", "HOME=$dir"]
+    // Disposable TLS fixtures only. Production always uses the system trust store.
+    if std.sys.Env.var_non_empty("HEMODOCK_TEST_GIT_SSL_CAINFO") is .Some(ca) { env.push("GIT_SSL_CAINFO=$ca") }
+    let host = if r.source.url.starts_with("https://") { let parts = r.source.url.split("/"); parts[2].clone() } else { "" }
+    env.push("HD_HOSTS=$base/git/known_hosts")
+    env.push("HD_KEY=${if k.key.is_empty() { "none" } else { k.key.clone() }}")
+    env.push(r##"GIT_SSH_COMMAND=ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o UserKnownHostsFile="$HD_HOSTS" -i "$HD_KEY""##)
+    GitRepo { dir, env, host, password: k.token.clone() }
+}
+
+priv fn git_run(repo: GitRepo, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let flags: Vec<str> = ["-c","core.hooksPath=/dev/null","-c","core.symlinks=false","-c","submodule.recurse=false","-c","http.followRedirects=false","-c","gc.auto=0"]
+    let env = repo.env.clone()
+    if args[0] == "fetch" && !repo.password.is_empty() && !repo.host.is_empty() {
+        // Let Git match the exact HTTPS authority. No user-controlled text in the helper body.
+        flags.push("-c"); flags.push("credential.helper=")
+        flags.push("-c")
+        let helper = "credential.https://${repo.host}.helper="
+        helper.push(r##"!f() { test "$1" = get && printf 'username=oauth2\npassword=%s\n' "$HD_GIT_PASSWORD"; }; f"##)
+        flags.push(helper)
+        env.push("HD_GIT_PASSWORD=${repo.password}")
+    }
+    for a in args { flags.push(a.clone()) }
+    let bad = Problem { message: "Git ${args[0]} failed. Check the repository, branch and access." }
+    let cmd = std.sys.Command { program: "git", args: flags, env: .Some(env), cwd: repo.dir.clone(), stdout: .Capture, stderr: .Null, timeout_ns: 180000000000 }
+    let result = std.sys.Process.run_status(cmd) ?? fail bad
+    if result.status != .Code(0) || result.timed_out { fail bad }
+    result.stdout
+}
+
+priv fn git_preview(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.len() + out.len() > 16384 { out.push("…\n"); break }
+        out.push(clean(line,false)); out.push("\n")
+    }
+    out
+}
+
+priv fn git_compare(repo: GitRepo, mut x: GitSource, target: str) needs { std.sys.Process } fails { Problem } {
+    let range = target.clone()
+    if x.deployed.is_empty() {
+        x.files = git_preview(git_run(repo,["ls-tree","-r","--name-only",target.clone(),"--",x.folder.clone()])?)
+    } else {
+        range = "${x.deployed}..$target"
+        x.files = git_preview(git_run(repo,["diff","--no-renames","--name-status",x.deployed.clone(),target.clone(),"--",x.folder.clone()])?)
+    }
+    x.commits = git_preview(git_run(repo,["log","-50","--format=%H %s",range.clone(),"--",x.folder.clone()])?)
+    x.behind = number(git_run(repo,["rev-list","--count",range,"--",x.folder.clone()])?.trim())
+}
+
+priv fn git_fetch(repo: GitRepo, mut x: GitSource) needs { std.sys.Process } fails { Problem } {
+    let _ = git_run(repo,["init","--bare","--template="])?
+    let _ = git_run(repo,["fetch","--no-tags","--no-recurse-submodules","--",x.url.clone(),"+refs/heads/${x.branch}:refs/heads/tracked"])?
+    let head = git_run(repo,["rev-parse","--verify","refs/heads/tracked^{commit}"])?.trim().clone()
+    if !git_sha(head) { fail Problem { message: "Invalid Git revision" } }
+    x.head = head.clone()
+    git_compare(repo,mut x,head)?
+}
+
+priv fn git_compose(socket: str, args: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { Problem } {
+    let now = std.sys.Clock.now()
+    let timeout = Problem { message: "Compose timed out" }
+    if now >= until { fail timeout }
+    let cmd = command("docker",args,socket,until-now,"")
+    cmd.stdout = .Null; cmd.stderr = .Null
+    let bad = Problem { message: "Docker Compose failed. Check images, files and environment settings." }
+    let result = std.sys.Process.run_status(cmd) ?? fail bad
+    if result.timed_out { fail timeout }
+    if result.status != .Code(0) { fail bad }
+}
+
+priv fn git_switch(repo: GitRepo, tree: str, id: str) needs { std.sys.Process } fails { Problem } {
+    let changed = Problem { message: "Cannot switch commits. Files changed on this machine or would be overwritten. Check $tree before retrying." }
+    let status = git_run(repo,["-C",tree.clone(),"status","--porcelain","--untracked-files=no"]) ?? fail changed
+    if !status.is_empty() { fail changed }
+    // Git normally overwrites ignored files. Protect ignored data as well as ordinary untracked files.
+    let _ = git_run(repo,["-C",tree.clone(),"checkout","--detach","--no-overwrite-ignore",id.clone(),"--"]) ?? fail changed
+}
+
+priv fn git_current(repo: GitRepo, tree: str, x: GitSource, id: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let bad = Problem { message: "Cannot safely reuse $tree. Check its contents and Git metadata." }
+    if std.sys.Fs.exists(tree) ?? fail bad {
+        if (std.sys.Fs.lstat(tree) ?? fail bad).kind != .Dir || (std.sys.Fs.lstat("$tree/.git") ?? fail bad).kind != .File { fail bad }
+        let common = git_run(repo,["-C",tree.clone(),"rev-parse","--path-format=absolute","--git-common-dir"]) ?? fail bad
+        if common.trim() != repo.dir { fail bad }
+        git_switch(repo,tree,id)?
+        return
+    }
+    if !x.deployed.is_empty() { fail Problem { message: "Missing stable checkout. Check existing data in ${repo.dir} before deploying." } }
+    for f in std.sys.Fs.list(repo.dir) ?? fail bad {
+        if f.name.starts_with("release-") { fail Problem { message: "Existing deployment data in ${repo.dir}. Resolve the legacy checkout before deploying." } }
+    }
+    let _ = git_run(repo,["worktree","add","--detach","--",tree.clone(),id.clone()])?
+}
+
+priv fn git_start(repo: GitRepo, socket: str, mut x: GitSource, id: str, tree: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let path = tree.clone()
+    let rel = if x.folder == "." { x.file.clone() } else { "${x.folder}/${x.file}" }
+    let bad = Problem { message: "Choose a regular Compose file inside the checkout." }
+    let entry = git_run(repo,["ls-tree",id.clone(),"--",rel.clone()])?
+    if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { fail bad }
+    for p in rel.split("/") {
+        path.push("/$p")
+        if (std.sys.Fs.lstat(path) ?? fail bad).kind == .Symlink { fail bad }
+    }
+    if (std.sys.Fs.lstat(path) ?? fail bad).kind != .File { fail bad }
+    x.conflict = false
+    for c in records(socket)? {
+        if c.summary.stack != .Some(x.name.clone()) { continue }
+        if !x.deployed.is_empty() && (c.directory == tree || c.directory.starts_with("$tree/")) && c.configs.starts_with("$tree/") { continue }
+        if !repo.confirm {
+            x.conflict = true
+            fail Problem { message: "Another Compose project already uses ${x.name}. Confirm replacement before deploying (--confirm-replace)." }
+        }
+    }
+    let args: Vec<str> = ["compose","-p",x.name.clone(),"--project-directory",std.path.parent(path) ?? fail bad,"-f",path]
+    if !x.env.is_empty() { args.push("--env-file"); args.push(x.env.clone()) }
+    let until = std.sys.Clock.now() + 1800000000000
+    let pull = args.clone(); pull.push("pull"); pull.push("--ignore-buildable")
+    emit("Pulling images for $id\n")
+    git_compose(socket,pull,until)?
+    args.push("up"); args.push("-d"); args.push("--no-build")
+    emit("Starting containers\n")
+    git_compose(socket,args,until)?
+}
+
+priv fn git_deploy(repo: GitRepo, socket: str, mut x: GitSource, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    if !git_sha(id) { fail git_bad() }
+    let tree = "${repo.dir}/current"
+    git_current(repo,tree,x,id)?
+    if (try git_start(repo,socket,mut x,id,tree)) is .Err(e) {
+        if x.deployed.is_empty() || x.deployed == id { fail e.clone() }
+        if (try git_switch(repo,tree,x.deployed)).is_ok() {
+            fail Problem { message: "${e.message} Restored checkout to ${x.deployed}." }
+        }
+        fail Problem { message: "${e.message} Could not restore $tree to ${x.deployed}. Check local changes." }
+    }
+    x.deployed = id.clone()
+    let history: Vec<str> = [id.clone()]
+    for h in x.history { if h != id && history.len() < 20 { history.push(h.clone()) } }
+    x.history = history
+    x.failed = false
+    if x.head == id { x.files = ""; x.commits = ""; x.behind = 0 }
+    else if !x.head.is_empty() {
+        let target = x.head.clone()
+        if !(try git_compare(repo,mut x,target)).is_ok() { x.head = ""; x.files = ""; x.commits = ""; x.behind = 0 }
+    }
+}
+
+priv fn git_work(repo: GitRepo, socket: str, mut x: GitSource, action: str, revision: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    if action == "rollback" {
+        if !x.history.contains(revision) { fail Problem { message: "Choose a previously deployed commit." } }
+        x.failed = true
+        git_deploy(repo,socket,mut x,revision)?
+        return
+    }
+    x.checked = wall_seconds()
+    git_fetch(repo,mut x)?
+    if action == "check" { emit("Checked ${x.head}\n"); return }
+    if action == "poll" || action == "hook" {
+        if !x.auto || x.files.is_empty() { emit("No automatic deployment needed.\n"); return }
+    }
+    let target = if revision.is_empty() { x.head.clone() } else { revision.clone() }
+    if target != x.head {
+        if !git_sha(target) { fail git_bad() }
+        let _ = git_run(repo,["merge-base","--is-ancestor",target.clone(),x.head.clone()]) ?? fail Problem { message: "Choose a commit on the configured branch." }
+    }
+    x.failed = true
+    git_deploy(repo,socket,mut x,target)?
+}

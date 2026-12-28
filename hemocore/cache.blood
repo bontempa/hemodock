@@ -1,0 +1,24 @@
+namespace hemocore.cache
+
+@derive(std.Json)
+pub struct Record {
+    pub version: u64
+    pub key: str
+    pub written: u64
+    pub payload: str
+}
+
+pub fn pack(key: str, now: u64, payload: str) -> Option<str> {
+    if key.is_empty() || key.len() > 512 || payload.len() > 1_048_576 { return .None }
+    .Some(std.json.encode(Record { version: 1, key: key.clone(), written: now, payload: payload.clone() }))
+}
+
+/// Accept only canonical bytes from pack. Never add TTL to an untrusted timestamp.
+pub fn reopen(raw: str, key: str, now: u64, ttl: u64) -> Option<Record> {
+    if raw.len() > 6_300_000 || key.is_empty() || key.len() > 512 { return .None }
+    let .Ok(record) = try std.json.decode<Record>(raw) else { return .None }
+    if record.version != 1 || record.key != key || record.payload.len() > 1_048_576 { return .None }
+    if record.written > now || now - record.written >= ttl { return .None }
+    if std.json.encode(record) != raw { return .None }
+    .Some(record)
+}

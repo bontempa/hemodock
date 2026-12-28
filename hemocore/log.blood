@@ -1,0 +1,25 @@
+namespace hemocore.log
+
+@derive(Copy)
+pub enum Event { Request, Startup, Refresh, Scan, Storage }
+
+@derive(std.Json)
+priv struct Line {
+    event: str
+    status: u64
+    elapsed_ms: u64
+    detail: str
+}
+
+/// Never interpolate arbitrary text (including keys, paths and query strings).
+pub fn line(event: Event, status: u64, elapsed_ms: u64, detail: str) -> str {
+    let name = match event {
+        .Request => "request",
+        .Startup => "startup",
+        .Refresh => "refresh",
+        .Scan => "scan",
+        .Storage => "storage"
+    }
+    let safe = if detail.is_empty() { "" } else { "[redacted]" }
+    std.json.encode(Line { event: name, status, elapsed_ms, detail: safe })
+}

@@ -1,0 +1,144 @@
+/// Create accepts JSON and returns 201 plus the new ID, unlike the empty lifecycle POSTs.
+namespace hemodock
+
+priv fn resource_input() -> str needs { std.sys.Stdio } fails { Problem } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in_max(mut buf,65536) ?? fail resource_bad()) > 0 {
+        if buf.len() > BODY_LIMIT { fail resource_bad() }
+    }
+    if buf.len() == 0 { fail resource_bad() }
+    buf.to_str() ?? fail resource_bad()
+}
+
+priv fn resource_request(socket: str, path: str, body: str) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let disk = path == "/system/df"
+    let method = if disk { "GET" } else { "POST" }
+    let bad = Problem { message: if disk { "Could not measure disk use." } else { "Docker could not create the resource. Check its settings, image and name." } }
+    let until = std.sys.Clock.now() + (if disk { 45000000000u64 } else { 120000000000u64 })
+    let fd = std.sys.Unix.connect(socket) ?? fail bad
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true) ?? fail bad
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("$method $path HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    ask.push_str(body)
+    if !(send_by(fd,ask,until) ?? false) { fail bad }
+    let got = std.bytes.Bytes.new()
+    while true {
+        if !(ready_by(fd,.Readable,until) ?? false) { fail bad }
+        if (std.sys.Net.recv_upto(fd,mut got,65536) ?? fail bad) == 0 { break }
+        if got.len() > 16777216 { fail bad }
+    }
+    let raw = got.view_of().to_vec()
+    if disk {
+        let result = split_reply(raw,false) ?? fail bad
+        let cursor = std.json.Cursor.new(result)
+        cursor.skip_value() ?? fail bad
+        if !cursor.at_end() { fail bad }
+        return result
+    }
+    if raw.len() < 13 || raw[9] != '2' || raw[10] != '0' || raw[11] != '1' || raw[12] != ' ' { fail bad }
+    raw[11] = '0'
+    split_reply(raw,false) ?? fail bad
+}
+
+priv fn new_container(socket: str, name: str, body: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let data = resource_request(socket,"/containers/create?name=$name",body)?
+    let bad = Problem { message: BAD_REPLY }
+    let id = std.json.Cursor.new(data).str_or("Id","") ?? fail bad
+    if !is_container_id(id) { fail bad }
+    id
+}
+
+// Refuse a missing host path rather than letting Docker silently make an empty directory.
+priv fn preflight_binds(inspect: std.json.Cursor) needs { std.sys.Fs } fails { Problem } {
+    let .Some(items) = (inspect.opt_field("Mounts") ?? fail resource_bad()) else { return }
+    let cursor = items
+    while (cursor.next_elem() ?? fail resource_bad()) is .Some(m) {
+        if (m.str_or("Type","") ?? fail resource_bad()) != "bind" { continue }
+        let path = m.str_or("Source","") ?? fail resource_bad()
+        if !(std.sys.Fs.exists(path) ?? false) { fail Problem { message:"A bind source is missing or inaccessible. Check the mounted disks first." } }
+    }
+}
+
+priv fn create_container(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let input = resource_input()?
+    let body = config_text(std.json.Cursor.new(std.bytes.of_str(input)))?
+    let id = new_container(s.socket,s.rest[1],body)?
+    if (try docker_quiet(s.socket,["start","--",id.clone()])) is .Err(e) {
+        docker_quiet(s.socket,["rm","--force","--",id.clone()])?
+        fail e.clone()
+    }
+    emit("${s.rest[1]} started: $id\n")
+}
+
+// A single running sample is not enough: always check restart count and process identity.
+priv fn prove_replacement(socket: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let since = std.sys.Clock.now()
+    let started = ""
+    let bad = Problem { message:"The replacement exited or restarted." }
+    while true {
+        let data = engine(socket,"/containers/$id/json",false) ?? fail bad
+        let row = std.json.Cursor.new(data)
+        let state = row.field("State") ?? fail bad
+        let at = state.str_or("StartedAt","") ?? fail bad
+        if (state.str_or("Status","") ?? fail bad) != "running" || (row.u64_or("RestartCount",1) ?? fail bad) != 0 || at.is_empty() { fail bad }
+        if started.is_empty() { started = at.clone(); since = std.sys.Clock.now() } else if started != at { fail bad }
+        let cfg = row.field("Config") ?? fail bad
+        let checked = false
+        if (cfg.opt_field("Healthcheck") ?? fail bad) is .Some(h) {
+            let probe = strings(h,"Test") ?? fail bad
+            if !probe.is_empty() && probe[0] != "NONE" {
+                checked = true
+                let health = state.field("Health") ?? fail bad
+                let status = health.str_or("Status","") ?? fail bad
+                if status == "healthy" { return }
+                if status == "unhealthy" { fail Problem { message:"The replacement became unhealthy." } }
+                let start = h.u64_or("StartPeriod",0) ?? fail bad
+                let interval = h.u64_or("Interval",0) ?? fail bad
+                let timeout = h.u64_or("Timeout",0) ?? fail bad
+                let retries = h.u64_or("Retries",0) ?? fail bad
+                let budget:u64 = 300000000000
+                if start < budget && interval < budget && timeout < budget && retries < 300 {
+                    let every = if interval == 0 { 30000000000u64 } else { interval }
+                    let limit = if timeout == 0 { 30000000000u64 } else { timeout }
+                    let count = if retries == 0 { 3u64 } else { retries }
+                    let window = start + (every+limit)*count + 2000000000
+                    if window < budget { budget = window }
+                }
+                if std.sys.Clock.now()-since >= budget { fail Problem { message:"The health check did not pass in time." } }
+            }
+        }
+        if !checked && std.sys.Clock.now()-since >= 10000000000 { return }
+        std.sys.Clock.sleep(std.time.Duration { ns:500000000 })
+    }
+}
+
+priv fn shared_target(text: str, id: str, name: str) -> bool {
+    let ref = if text.starts_with("container:") { text[10..].clone() } else { text.clone() }
+    let key = ref.split(":")[0].clone()
+    key == name || key == "/$name" || (!key.is_empty() && id.starts_with(key))
+}
+
+priv fn check_dependents(socket: str, rows: Vec<Record>, id: str, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message:"Could not check shared container settings. Try again." }
+    let users: Vec<str> = []
+    for c in rows {
+        if c.id == id { continue }
+        if !is_container_id(c.id) { fail bad }
+        let response = try engine(socket,"/containers/${c.id}/json",false)
+        let .Ok(data) = response else {
+            // Another client can remove short-lived helpers while the scan runs.
+            for current in records(socket)? { if current.id == c.id { fail bad } }
+            continue
+        }
+        let host = std.json.Cursor.new(data).field("HostConfig") ?? fail bad
+        let linked = false
+        for k in ["NetworkMode","IpcMode","PidMode"] {
+            let mode = host.str_or(k,"") ?? fail bad
+            if mode.starts_with("container:") && shared_target(mode,id,name) { linked = true }
+        }
+        for item in strings(host,"VolumesFrom") ?? fail bad { if shared_target(item,id,name) { linked = true } }
+        if linked { users.push(clean(c.summary.name,false)) }
+    }
+    if !users.is_empty() { fail Problem { message:"Cannot replace $name: shared settings or volumes are used by ${std.text.join(users,", ")}." } }
+}

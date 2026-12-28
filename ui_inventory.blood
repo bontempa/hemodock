@@ -1,0 +1,154 @@
+namespace hemodock
+
+const UI_INVENTORY: str = r##"<style>
+.hd-item{display:flex;align-items:center;gap:12px;width:100%;border-top:1px solid var(--divider);padding:10px 0;overflow-wrap:anywhere}
+.hd-item input{flex:none;width:18px;height:18px;min-height:0;accent-color:var(--blue)}
+.hd-item span{min-width:0}.hd-item strong{flex:none;white-space:nowrap;margin-left:auto}
+.hd-resource{margin-left:8px;vertical-align:middle}.hd-resource.tool{display:inline-flex}
+.hd-space{font-size:20px;font-variant-numeric:tabular-nums}
+</style><script>
+(() => {
+  const {el,button,api,job,dialog,can,toast,size,head} = HD;
+  const base='/api/inventory/', change=(k,a,v)=>job(base+k+'/'+a,v), field=(name,label,placeholder='',required=false)=>({name,label,placeholder,required});
+  const check=(name,label)=>({name,label,type:'checkbox'});
+  const problem=e=>toast(e.message,true);
+  function make(kind) {
+    const network=kind==='network',fields=[field('name','Name','',true),field('driver','Driver',network?'bridge':'local'),
+      {name:'labels',label:'Labels',type:'textarea',help:'One key=value per line.'}];
+    if(network)fields.push(field('subnet','Subnet','172.30.0.0/24'),field('gateway','Gateway','172.30.0.1'),check('internal','Internal only'),check('attachable','Allow standalone containers to join'));
+    dialog({title:'New '+kind,accept:'Create '+kind,fields,run(v){
+      const config={Labels:Object.create(null)};if(v.driver)config.Driver=v.driver;
+      for(const line of v.labels.split('\n').filter(Boolean)){
+        const at=line.indexOf('=');if(at<=0)throw Error('Use key=value for each label.');config.Labels[line.slice(0,at)]=line.slice(at+1);
+      }
+      if(network){
+        config.Internal=v.internal;config.Attachable=v.attachable;
+        if(v.gateway&&!v.subnet)throw Error('Add the subnet for this gateway.');
+        if(v.subnet)config.IPAM={Config:[{Subnet:v.subnet,Gateway:v.gateway}]};
+      }
+      return change(kind,'create',{name:v.name,config});
+    }});
+  }
+  function image(build){
+    const fields=[field('name',build?'New image tag':'Image','example/app:latest',true)];
+    if(build)fields.push({name:'dockerfile',label:'Dockerfile',type:'textarea',rows:10,required:true,placeholder:'FROM alpine\nCMD ["true"]'});
+    const title=build?'Build image':'Pull image';
+    dialog({title,fields,accept:title,note:(build?'No local files are sent. Do not paste secrets. ':'Uses Docker’s saved registry sign-in. ')+'A matching local tag will be replaced.',run:v=>change('image',build?'build':'pull',v)});
+  }
+  async function backups(){
+    try {
+      const {directory,files}=await api(base+'volume/backups');
+      if(!files.length)return toast('No volume backups yet.');
+      dialog({title:'Restore a volume',note:'Backups on this machine: '+directory,accept:'Restore',fields:[{name:'value',label:'Backup',type:'select',options:files},field('name','New or empty volume','',true)],run:v=>change('volume','restore',v)});
+    }catch(e){problem(e)}
+  }
+  const cards=[['Container','Start an app from a local image.',HD.newContainer],['Pull image','Download an image from a registry.',()=>image(false)],['Build image','Paste a Dockerfile to build an image.',()=>image(true)],['Volume','Keep data between replacements.',()=>make('volume')],['Network','Connect apps on a private network.',()=>make('network')],['Restore a volume','Choose a saved backup on this server.',backups]];
+  let createRoot,access;
+  function create(){
+    const root=createRoot,key=[can('manage'),can('act'),HD.server].join(':');if(!root||key===access)return;access=key;root.replaceChildren();
+    head(root,'Create','Choose what to add.',...(can('act')?[button('Manage several containers',HD.bulkContainers)]:[]));
+    if(!can('manage'))return root.append(el('p','Creating resources requires management access.','dim'));
+    const pending=el('div','','hd-tools');root.append(pending);HD.recoveryButtons(pending);
+    const grid=el('div','','hd-grid');root.append(grid);
+    for(const [label,note,run] of cards){
+      if(HD.server&&run===backups)continue;
+      const card=el('div','','card');card.append(HD.icon(label==='Volume'?'volumes':label==='Network'?'networks':label==='Container'?'containers':run===backups?'history':'images'),el('small',note),button(label,run));grid.append(card);
+    }
+  }
+  HD.addView({id:'create',title:'Create',path:'M12 3v18M3 12h18',render(root){createRoot=root;access=null;create()},update:create,leave(){createRoot=null}});
+  async function manage(kind,x){
+    const name=x.id||x.name,label=x.tags?.join(', ')||name,path=base+kind+'/';
+    try{
+      const users=await api(path+'users?name='+encodeURIComponent(name)), body=el('div','','hd-block');
+      const actions=el('div','','hd-tools');body.append(el('p',users.length?'Used by: '+users.join(', '):'No containers use this '+kind+'.'),actions);
+      function add(title,fn,danger){const b=button(title,()=>{d.close();fn()},danger?'danger':'');b.type='button';actions.append(b)}
+      if(kind==='image'){
+        const layers=await api(path+'history?name='+encodeURIComponent(name));body.append(el('h3','Layer history'));
+        for(const l of layers)body.append(el('small',HD.date(l.created)+' · '+size(l.size)+' · '+l.id.slice(0,19)));
+        if(can('manage'))add('Tag',()=>dialog({title:'Tag '+label,fields:[field('value','New image tag','',true)],note:'An existing tag with that name will be replaced.',accept:'Tag',run:v=>change(kind,'tag',{name,...v})}));
+      }
+      if(can('manage')){
+        if(kind==='volume'&&!HD.server)add('Back up',()=>change(kind,'backup',{name}).catch(problem));
+        if(kind==='network')for(const a of ['connect','disconnect']){
+          const options=HD.data.containers.map(c=>c.name).filter(n=>users.includes(n)===(a==='disconnect'));
+          if(options.length)add(HD.cap(a),()=>dialog({title:HD.cap(a)+' · '+name,fields:[{name:'value',label:'Container',type:'select',options}],accept:HD.cap(a),run:v=>change(kind,a,{name,...v})}));
+        }
+        if(!users.length){
+          const targets=x.tags?.length>1?x.tags:[name];
+          for(const target of targets)add(targets.length>1?'Remove '+target:'Remove',()=>kind==='volume'?dialog({title:'Remove '+label+'?',danger:true,note:'All data in this volume will be permanently lost.',fields:[{name:'confirm',label:'Type delete to confirm permanent data loss',required:true}],accept:'Remove',run:v=>{if(v.confirm!=='delete')throw Error('Type delete to confirm.');return change(kind,'rm',{name:target,confirm:v.confirm})}}):HD.confirm('Remove '+(targets.length>1?target:label)+'?','This removes the selected '+kind+' or tag from Docker.','Remove',()=>change(kind,'rm',{name:target})),true);
+        }
+      }
+      const d=dialog({title:label,body,accept:'Done',run(){}});
+    }catch(e){problem(e)}
+  }
+  HD.hooks.resourceAction=(cell,view,x)=>{
+    const kind=view.slice(0,-1), label=x.tags?.[0]||x.id||x.name;
+    let b=cell.querySelector('.hd-resource');
+    if(!b){b=HD.tool(button('',null,'hd-resource'),'more','Manage '+kind+' '+label);cell.append(b)}
+    b.onclick=()=>manage(kind,x);
+  };
+  let epoch=0;
+  HD.hooks.event.push((type,j)=>{
+    if(type==='job' && j.state!=='running' && ['recover','recreate'].includes(j.action)&&createRoot){access=null;create()}
+  });
+  async function disk(root,result=''){
+    const token=++epoch;root.replaceChildren();
+    head(root,'Clean up','Only checked items are removed.',button('Refresh',()=>disk(root)));
+    if(result){const summary=el('p',result,'card hd-block');summary.setAttribute('role','status');root.append(summary)}
+    const status=el('p','Measuring disk use…','dim');status.setAttribute('role','status');root.append(status);
+    try{
+      let rows;
+      for(let i=0;i<130&&token===epoch;i++){
+        rows=await api(base+'system/df'+(result&&!i?'?refresh=1':''));if(rows)break;
+        await new Promise(ok=>setTimeout(ok,400));
+      }
+      if(token!==epoch)return;if(!rows)throw Error('Measurement timed out. Try again.');
+      const sum=items=>items.reduce((n,x)=>n+Math.max(0,x.bytes),0),picked=new Map(), bar=el('div','','hd-tools'), count=el('strong','','hd-space');
+      status.textContent='Sizes are estimates. Shared image layers are excluded. Docker rechecks each item before removing it.';
+      const go=button('Remove selected',()=>{
+        const items=[...picked.values()],volumes=items.some(x=>x.kind==='volume');
+        dialog({title:'Remove '+items.length+' selected items?',accept:'Remove selected',danger:true,
+          note:items.map(x=>x.kind+': '+x.name+(x.stack?' (stack: '+x.stack+')':'')).join(' · ')+'. Container files and all data in selected volumes will be lost.',
+          fields:volumes?[{name:'confirm',label:'Type delete to confirm permanent data loss',required:true}]:[],
+          async run({confirm}){
+            if(volumes&&confirm!=='delete')throw Error('Type delete to confirm.');
+            if(token!==epoch)throw Error('This selection has changed. Review it again.');
+            const j=await change('system','clean',{ids:items.map(x=>x.id),confirm});
+            go.disabled=true;grid.querySelectorAll('input').forEach(n=>n.disabled=true);status.textContent='Removing selected items…';
+            async function follow(){
+              while(token===epoch){
+                const current=(await api('/api/jobs')).find(x=>x.id===j.id);
+                if(token!==epoch)return;
+                if(!current||current.state!=='running'){
+                  const message=!current?'Job no longer listed.':(current.state==='ok'?'Clean up complete. ':'Clean up failed. ')+current.output;
+                  return disk(root,message);
+                }
+                await new Promise(ok=>setTimeout(ok,600));
+              }
+            }
+            follow().catch(e=>status.textContent=e.message);
+          }});
+      },'danger');
+      function total(){count.textContent=picked.size+' selected · about '+size(sum([...picked.values()]));go.disabled=!picked.size}
+      total();bar.append(count);if(can('manage'))bar.append(go);root.append(bar);
+      const grid=el('div','','hd-grid');root.append(grid);
+      for(const [kind,title] of [['container','Stopped containers'],['image','Unused images'],['network','Unused networks'],['cache','Unused build cache'],['volume','Unused volumes'],['stack','Belongs to a stack that is down']]){
+        const group=rows.filter(x=>kind==='stack'?x.kind==='volume'&&x.stack:x.kind===kind&&!(kind==='volume'&&x.stack)), choices=group.filter(x=>x.available||kind==='cache'),card=el('section','','card hd-block');grid.append(card);
+        card.append(el('h3',title),el('small',size(sum(choices))+' of '+size(sum(group))+' measured'));
+        if(kind==='stack')card.append(el('p','These volumes can still hold stack data. Removing them permanently deletes that data, even if the stack is started again.','hot'));
+        if(kind==='volume')card.append(el('p','Removing a volume permanently deletes its data. Back it up first.','hot'));
+        if(kind==='cache')card.append(el('small','Read only: Docker may clear more than the selected entries.'));
+        if(kind==='image')card.append(el('small','Remove images with several tags one tag at a time under Images.'));
+        if(!choices.length)card.append(el('small','Nothing to remove.'));
+        for(const x of choices){
+          const row=el('label','','hd-item'),tick=el('input');tick.type='checkbox';tick.disabled=!x.available||!can('manage');
+          tick.onchange=()=>{if(tick.checked)picked.set(x.id,x);else picked.delete(x.id);total()};
+          const label=el('span',x.name.replace(/^sha256:([a-f0-9]{12})[a-f0-9]{52}$/, 'Untagged · $1'));label.title=x.name;if(x.stack)label.append(el('small',' · Stack: '+x.stack));
+          row.append(tick,label,el('strong',x.bytes>=0?size(x.bytes):'Unknown'));card.append(row);
+        }
+      }
+    }catch(e){if(token===epoch)status.textContent=e.message}
+  }
+  HD.addView({id:'cleanup',title:'Clean up',path:'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',render:root=>disk(root),leave(){epoch++}});
+})();
+</script>"##

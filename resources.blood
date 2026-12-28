@@ -1,0 +1,123 @@
+/// Inspect projection and resource references, including stopped containers.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Image {
+    pub id: str
+    pub tags: Vec<str>
+    pub size: u64
+    pub created: u64
+    pub used: bool
+}
+
+@derive(std.Json)
+pub struct Volume {
+    pub name: str
+    pub driver: str
+    pub stack: Option<str>
+    pub used: bool
+}
+
+@derive(std.Json)
+pub struct Network {
+    pub name: str
+    pub driver: str
+    pub internal: bool
+    pub stack: Option<str>
+    pub used: bool
+}
+
+@derive(std.Json)
+pub struct Mount {
+    pub source: str
+    pub target: str
+    pub writable: bool
+}
+
+@derive(std.Json)
+pub struct Detail {
+    pub name: str
+    pub id: str
+    pub image: str
+    pub image_id: str
+    pub state: str
+    pub started: str
+    pub finished: str
+    pub exit_code: i64
+    pub restart_policy: str
+    pub restarts: u64
+    pub command: Vec<str>
+    pub mounts: Vec<Mount>
+    pub networks: Vec<str>
+    pub environment: Vec<str>
+}
+
+priv fn strings(row: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(array) = row.opt_field(key)? else { return [] }
+    array.decode<Vec<str>>()?
+}
+
+priv fn detail(row: std.json.Cursor, name: str, id: str) -> Detail fails { std.json.Bad } {
+    let cfg = row.field("Config")?
+    let state = row.field("State")?
+    let env: Vec<str> = []
+    for item in strings(cfg,"Env")? {
+        let cut = item.find("=") ?? item.len()
+        env.push(item[0..cut].clone())
+    }
+    let mounts: Vec<Mount> = []
+    if row.opt_field("Mounts")? is .Some(items) {
+        let ms = items
+        while ms.next_elem()? is .Some(m) {
+            mounts.push(Mount { source: m.str_or("Source", "")?, target: m.field("Destination")?.as_str()?, writable: m.field("RW")?.as_bool()? })
+        }
+    }
+    let command = strings(cfg,"Cmd")?
+    Detail { name: name.clone(), id: id.clone(), image: cfg.field("Image")?.as_str()?, image_id: row.field("Image")?.as_str()?
+        state: state.field("Status")?.as_str()?, started: state.field("StartedAt")?.as_str()?, finished: state.field("FinishedAt")?.as_str()?
+        exit_code: state.field("ExitCode")?.as_i64()?, restarts: row.field("RestartCount")?.as_u64()?
+        restart_policy: row.field("HostConfig")?.field("RestartPolicy")?.field("Name")?.as_str()?
+        command, mounts, networks: networks(row)?, environment: env
+    }
+}
+
+priv fn resources(kind: str, body: [u8], rows: Vec<Record>) -> str fails { std.json.Bad } {
+    let list = std.json.Cursor.new(body)
+    let images: Vec<Image> = []
+    let volumes: Vec<Volume> = []
+    let nets: Vec<Network> = []
+    if kind == "volumes" {
+        list = list.field("Volumes")?
+        if list.kind()? is .Null { return "[]" }
+    }
+    while list.next_elem()? is .Some(x) {
+        let used = false
+        if kind == "images" {
+            let id = x.field("Id")?.as_str()?
+            for c in rows { if c.image_id == id { used = true; break } }
+            images.push(Image { id, tags: strings(x,"RepoTags")?, size: x.field("Size")?.as_u64()?, created: x.field("Created")?.as_u64()?, used })
+        } else {
+            let name = x.field("Name")?.as_str()?
+            let driver = x.field("Driver")?.as_str()?
+            let stack = label(x,"project")?
+            if kind == "volumes" {
+                for c in rows { if c.mounts.contains(name) { used = true; break } }
+                volumes.push(Volume { name, driver, stack, used })
+            } else {
+                for c in rows { if c.nets.contains(name) { used = true; break } }
+                nets.push(Network { name, driver, stack, used, internal: x.field("Internal")?.as_bool()? })
+            }
+        }
+    }
+    if kind == "images" { return std.json.encode(images) }
+    volumes.sort_by { a, b => a.name.cmp(b.name) }
+    nets.sort_by { a, b => a.name.cmp(b.name) }
+    if kind == "volumes" { return std.json.encode(volumes) }
+    std.json.encode(nets)
+}
+
+priv fn summaries(rows: Vec<Record>) -> Vec<Summary> {
+    let list: Vec<Summary> = []
+    for c in rows { list.push(c.summary.clone()) }
+    list
+}

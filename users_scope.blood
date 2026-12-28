@@ -1,0 +1,66 @@
+namespace hemodock
+
+/// An empty scope means everything, as in `sees`.
+priv fn user_rows(scope: Vec<str>, rows: Vec<Record>) -> Vec<Record> {
+    let result: Vec<Record> = []
+    for c in rows { if scope.is_empty() || scope.contains(c.summary.stack ?? "") { result.push(c.clone()) } }
+    result
+}
+
+priv fn user_job(s: Server, who: Who, job: Job) -> bool {
+    if who.stacks.is_empty() { return true }
+    if !job.server.is_empty() { return false }
+    if job.kind == "stack" { return sees(s, who, job.target) }
+    job.kind == "container" && sees(s, who, s.areas.users.job_stacks.lookup_str("${job.id}") ?? "")
+}
+
+priv fn user_topic(s: Server, who: Who, topic: str) -> bool {
+    if who.stacks.is_empty() || topic == "events" { return true }
+    if !topic.starts_with("job-") { return false }
+    let i = job_at(s,topic[4..]) ?? return false
+    user_job(s, who, s.jobs[i])
+}
+
+priv fn user_frame(s: Server, who: Who, f: Frame) -> bool {
+    if who.stacks.is_empty() { return true }
+    if f.topic != "events" { return user_topic(s, who, f.topic) }
+    let prefix = "event: job\ndata: "
+    if !f.text.starts_with(prefix) { return false }
+    let job = std.json.decode<Job>(f.text[prefix.len()..]) ?? return false
+    user_job(s, who, job)
+}
+
+priv fn user_history(s: Server, who: Who, query: str) -> Reply needs { std.sys.Fs, Journal } fails { Problem, std.json.Bad } {
+    let list: Vec<Event> = []
+    // Old container events have no immutable stack identity. Names can be reused.
+    for e in std.json.decode<Vec<Event>>(read_history(s.settings.state, query)?)? {
+        if e.kind == "stack" && sees(s, who, e.target) { list.push(e.clone()) }
+    }
+    Reply { body: std.json.encode(list) }
+}
+
+priv fn user_search(mut s: Server, req: Request, body: str) -> Reply needs { std.sys.Fs, Journal, std.sys.Clock, std.sys.Random } fails { Problem, std.json.Bad } {
+    let q = std.json.decode<Search>(body) ?? return refuse(400,"invalid search")
+    if q.query.trim().is_empty() || q.query.len() > 128 { return refuse(400,"invalid search") }
+    if q.scope == "history" { return user_history(s,req.who,std.text.lower(q.query.trim()))? }
+    if q.scope != "containers" && q.scope != "stacks" { return refuse(404,"not found") }
+    park_read(mut s,req,"search","","",body,.None)?
+}
+
+/// Runs in the child, on rows already limited to the account's stacks.
+priv fn scoped_search(rows: Vec<Record>, q: Search) -> str fails { Problem } {
+    if q.scope != "containers" && q.scope != "stacks" { fail Problem { code: 404, message: "not found" } }
+    let lines: Vec<str> = []
+    let keys: Vec<str> = []
+    for row in rows {
+        let c = row.summary
+        let stack = c.stack ?? ""
+        if q.scope == "containers" {
+            keys.push(c.name.clone()); lines.push("${c.name} $stack ${c.image}")
+        } else if !row.oneoff && !keys.contains(stack) { keys.push(stack.clone()); lines.push(stack.clone()) }
+    }
+    let hits: Vec<str> = []
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for hit in matcher.rank_lines(q.query.trim(),lines.view_of(),200,.Fuzzy) { hits.push(keys[hit.index].clone()) }
+    std.json.encode(hits)
+}

@@ -1,0 +1,45 @@
+namespace hemodock
+
+test "container action and cleanup arguments are bounded, not flags" {
+    assert control_args(["rm","app","--force","--volumes"])
+    assert !control_args(["rm","--force"])
+    assert !control_args(["kill","app","-bad"])
+    assert !inventory_args("system",["clean","all"])
+    assert !inventory_args("system",["clean","volume:../other:0"])
+    assert !inventory_args("network",["connect","target","--help"])
+    assert !archive_name("../archive.tar.gz")
+    assert image_ref("private.example:5000/team/image:latest")
+    assert !image_ref("secret:pass@example.com/image")
+}
+
+test "resource edits preserve unknown fields and network settings" {
+    let src = r#"{"Config":{"Image":"before","Future":9007199254740993},"HostConfig":{"LogConfig":{"Type":"json-file"}},"NetworkSettings":{"Networks":{"internal":{"Aliases":["app"],"IPAMConfig":{"IPv4Address":"10.0.0.7"},"EndpointID":"stale"}}}}"#
+    let edit = r#"{"Image":"after","HostConfig":{"Memory":1234}}"#
+    let result = revised_config(std.json.Cursor.new(std.bytes.of_str(src)),std.json.Cursor.new(std.bytes.of_str(edit)))?
+    assert result.contains("9007199254740993") && result.contains("after") && !result.contains("before")
+    assert result.contains("json-file") && result.contains("1234")
+    assert result.contains("10.0.0.7") && result.contains("app") && !result.contains("stale")
+}
+
+test "only progress metadata reaches shared image jobs" {
+    assert image_step("Step 2/7 : ENV TOKEN=hidden",true) == "Build step 2/7\n"
+    assert image_step("error: hidden",false).is_empty()
+    assert image_step("012345abcdef: Pull complete",false) == "012345abcdef: Pull complete\n"
+}
+
+test "remove only inherited fields on an image change" {
+    let old = r#"{"Healthcheck":{"Test":["CMD","old"],"Interval":5},"Volumes":{"/cache":{}},"ExposedPorts":{"80/tcp":{}},"Env":["A=one","B=two"],"Labels":{"app":"before"}}"#
+    let config = r#"{"Healthcheck":{"Test":["CMD","old"],"Interval":9},"Volumes":{"/cache":{},"/data":{}},"ExposedPorts":{"80/tcp":{},"90/tcp":{}},"Env":["A=one","B=override"],"Labels":{"app":"before","extra":"yes"}}"#
+    let fields = resource_fields(std.json.Cursor.new(std.bytes.of_str(config)))?
+    strip_defaults(mut fields,std.json.Cursor.new(std.bytes.of_str(old)))?
+    let out = resource_json(fields)
+    for value in ["/data","90/tcp","B=override","extra","Interval"] { assert out.contains(value) }
+    for value in ["/cache","80/tcp","A=one","before","old"] { assert !out.contains(value) }
+}
+
+test "shared namespaces and volume references match names and IDs" {
+    assert shared_target("container:server","12345678","server")
+    assert shared_target("12345678:ro","12345678","server")
+    assert shared_target("container:12345678","12345678","server")
+    assert !shared_target("container:server2","12345678","server")
+}

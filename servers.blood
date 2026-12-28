@@ -1,0 +1,130 @@
+/// SSH owns each forward; the poll loop only sees tasks, snapshots and local socket names.
+namespace hemodock
+
+pub struct ServersState {
+    pub links: Vec<LinkState> = []
+    pub pending: Map<str, Pending> = Map.new()
+    pub replies: Map<str, Completion> = Map.new()
+    pub error: str = ""
+}
+
+pub struct LinkState {
+    pub config: Remote
+    pub socket: str
+    pub connected: bool = false
+    pub error: str = ""
+    pub retry: u64 = 0
+    pub delay: u64 = 1
+    pub seen: u64 = 0
+    pub attempted: u64 = 0
+    pub at: u64 = 0
+    pub snapshot: Option<Snapshot> = .None
+    pub samples: Map<str, History> = Map.new()
+}
+
+priv fn link_at(s: Server, name: str) -> u64 fails { Problem } {
+    if !s.areas.servers.error.is_empty() { fail Problem { message: s.areas.servers.error.clone() } }
+    for i in 0..s.areas.servers.links.len() { if s.areas.servers.links[i].config.name == name { return i } }
+    fail Problem { code: 404, message: "No such server." }
+}
+
+priv fn server_socket(s: Server, name: str) -> str fails { Problem } {
+    let i = link_at(s,name)?
+    let link = s.areas.servers.links[i]
+    if !link.config.enabled { fail Problem { message: "Server is turned off." } }
+    if !link.connected {
+        if !link.error.is_empty() { fail Problem { message: link.error.clone() } }
+        fail Problem { message: "Connecting to the server. Try again shortly." }
+    }
+    link.socket.clone()
+}
+
+priv fn retry_link(mut link: LinkState, message: str) needs { std.sys.Clock, std.sys.Random } {
+    link.connected = false
+    link.error = message.clone()
+    link.at = 0
+    link.snapshot = .None
+    link.attempted = 0
+    let jitter = std.sys.Random.bytes(1) ?? [0u8]
+    link.retry = wall_seconds() + link.delay + jitter[0].to_u64() % (1+link.delay/2)
+    link.delay = std.num.min(60,2*link.delay)
+}
+
+priv fn reconcile_links(mut s: Server, rows: Vec<Remote>) {
+    let unchanged = rows.len() == s.areas.servers.links.len()
+    if unchanged {
+        for i in 0..rows.len() {
+            if std.json.encode(rows[i]) != std.json.encode(s.areas.servers.links[i].config) { unchanged = false; break }
+        }
+    }
+    if unchanged { return }
+    let old = std.mem.replace(mut s.areas.servers.links, [])
+    for r in rows {
+        let kept = false
+        for i in 0..old.len() {
+            if std.json.encode(old[i].config) != std.json.encode(r) { continue }
+            if old.try_remove(i) is .Some(link) { s.areas.servers.links.push(link.clone()); kept = true }
+            break
+        }
+        if !kept { s.areas.servers.links.push(LinkState { config: r.clone(), socket: "${s.settings.state}/run/${r.name}.sock" }) }
+    }
+    for link in old {
+        let name = link.config.name.clone()
+        stop_task(mut s,"servers","ssh:$name")
+        stop_task(mut s,"servers","collect:$name")
+    }
+}
+
+priv fn tick_servers(mut s: Server, now: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let rows = try remotes(s.settings.state)
+    if rows is .Err(e) {
+        s.areas.servers.error = e.message.clone()
+        reconcile_links(mut s,[])
+        return
+    }
+    s.areas.servers.error = ""
+    if rows is .Ok(list) { reconcile_links(mut s,list) }
+    for i in 0..s.areas.servers.links.len() {
+        let r = s.areas.servers.links[i].config.clone()
+        if !r.enabled || now < s.areas.servers.links[i].retry { continue }
+        let socket = s.areas.servers.links[i].socket.clone()
+        if !is_running(s,"servers","ssh:${r.name}") {
+            match try ssh_spec(s.settings.state,r,socket) {
+                .Ok(spec) => want(mut s,spec)
+                .Err(e) => retry_link(mut s.areas.servers.links[i],e.message)
+            }
+            continue
+        }
+        if s.kills.contains("servers:ssh:${r.name}") || !(std.sys.Fs.exists(socket) ?? false) { continue }
+        s.areas.servers.links[i].connected = true
+        let interval: u64 = if now <= s.areas.servers.links[i].seen + 30 { 5 } else { 60 }
+        if now < s.areas.servers.links[i].attempted + interval || is_running(s,"servers","collect:${r.name}") { continue }
+        s.areas.servers.links[i].attempted = now
+        want(mut s,TaskSpec { kind: "servers", key: "collect:${r.name}", socket: socket.clone(), args: ["--socket",socket,"server","collect"], seconds: 20, limit: 16777216 })
+    }
+}
+
+priv fn done_servers(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let parts = spec.key.split(":")
+    if parts.len() != 2 { return }
+    let op = parts[0].clone()
+    let name = parts[1].clone()
+    if op == "reply" {
+        s.areas.servers.replies.insert(spec.key.clone(),Completion { ok, output: output.clone() })
+        return
+    }
+    if op == "ssh" { forget_socket("${s.settings.state}/run/$name.sock") }
+    let i = link_at(s,name) ?? return
+    if op == "ssh" {
+        stop_task(mut s,"servers","collect:$name")
+        retry_link(mut s.areas.servers.links[i],ssh_problem(output))
+    } else if op == "collect" && s.areas.servers.links[i].connected {
+        if ok && (try std.json.decode<Snapshot>(output)) is .Ok(data) {
+            save_sample(mut s.areas.servers.links[i],data)
+            s.areas.servers.links[i].delay = 1
+        } else {
+            s.areas.servers.links[i].snapshot = .None
+            s.areas.servers.links[i].error = "Docker did not answer. Check the remote socket and permissions."
+        }
+    }
+}

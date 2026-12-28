@@ -1,0 +1,49 @@
+/// Search only public inventory fields. Return stable keys, never raw Engine data.
+namespace hemodock
+
+@derive(std.Json)
+pub struct Search {
+    pub scope: str
+    pub query: str
+}
+
+priv fn search(s: Settings, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Journal } fails { Problem, std.json.Bad } {
+    let bad = refuse(400,"invalid search")
+    let req = std.json.decode<Search>(body) ?? return bad
+    let q = req.query.trim()
+    if q.is_empty() || req.query.len() > 128 { return bad }
+    if req.scope == "history" { return Reply { body: read_history(s.state,std.text.lower(q))? } }
+    let keys: Vec<str> = []
+    let lines: Vec<str> = []
+    if req.scope == "containers" {
+        for row in records(s.socket)? {
+            let c = row.summary
+            let group = c.stack ?? ""
+            let service = c.service ?? ""
+            keys.push(c.name.clone())
+            lines.push("${c.name} $service $group ${c.image}")
+        }
+    } else if req.scope == "stacks" {
+        let seen: Set<str> = Set.new()
+        for row in records(s.socket)? {
+            let group = row.summary.stack ?? continue
+            if row.oneoff || group.is_empty() || seen.contains(group) { continue }
+            seen.insert(group.clone())
+            keys.push(group.clone())
+            lines.push(group.clone())
+        }
+    } else if req.scope == "images" {
+        let text = listing(s.socket,s.state,"images")?
+        for image in std.json.decode<Vec<Image>>(text)? {
+            let line = ""
+            for tag in image.tags { line.push("$tag ") }
+            line.push(image.id)
+            lines.push(line)
+            keys.push(image.id.clone())
+        }
+    } else { return bad }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let hits: Vec<str> = []
+    for hit in matcher.rank_lines(q,lines.view_of(),200,.Fuzzy) { hits.push(keys[hit.index].clone()) }
+    Reply { body: std.json.encode(hits) }
+}

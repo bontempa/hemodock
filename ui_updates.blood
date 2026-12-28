@@ -1,0 +1,153 @@
+namespace hemodock
+
+const UI_UPDATES: str = r##"<style>
+.updates{display:grid;gap:var(--gap);min-width:0;overflow-wrap:anywhere}
+.updates .u-row{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:14px;padding:14px 16px}
+.updates .u-row+.u-row{border-top:1px solid var(--divider)}
+.updates .u-cell{display:grid;gap:4px;min-width:0}
+.updates .u-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.updates .u-summary{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap;padding:14px 16px}
+.updates .u-summary strong{font-size:20px;margin-right:6px}
+.updates .u-row a,.updates .available{color:var(--blue)}
+.updates details{font-size:12px;color:var(--dim)}.updates summary{cursor:pointer}
+.updates .u-history{grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto}
+@media(max-width:800px){.updates .u-row{grid-template-columns:minmax(0,1fr);gap:9px}.updates .u-summary{gap:6px 14px}.updates .u-tools{justify-content:space-between}}
+</style><script>
+(() => {
+  const {el,button,api,date} = HD, path = '/api/updates';
+  const states = {available:'Update available',current:'Up to date',pinned:'Pinned',local:'Built here',unknown:'Unknown'};
+  const modes = {off:'Off',notify:'Notify',auto:'Automatic'};
+  const eligible = r => r.state === 'available' && !r.blocked;
+  const short = id => id?.replace(/^sha256:/,'').slice(0,12);
+  let root, timer, last, generation = 0;
+  const cell = (...items) => {
+    const n = el('div','','u-cell');
+    n.append(...items.filter(Boolean));
+    return n;
+  };
+  const number = (name,label,value,help) => ({name,label,value,help,type:'number',required:true});
+  function settings(clock) {
+    HD.dialog({title:'Check schedule',fields:[number('hours','Hours between checks',clock.hours,'0 turns off checks and automatic updates. Maximum 720.'),
+      number('timeout','Seconds to wait for health',clock.timeout,'1 to 1800. If startup fails, the previous image is restored.')],run:v=>HD.job(path+'/schedule',v)});
+  }
+  function policy(r,b) {
+    const p = b.policies.find(x=>x.name===r.target) || {mode:'off',days:'Mon,Tue,Wed,Thu,Fri,Sat,Sun',start:0,end:24,wait:0,skip:''};
+    const label = 'Policy: '+modes[r.label || p.mode];
+    if (!HD.can('manage')) return el('small',label);
+    return button(label,()=>HD.dialog({title:'Updates for '+r.target,
+      note:'Applies to this '+(r.stack?'stack':'container')+'. A container’s update label takes priority. Manual updates ignore this schedule.',
+      fields:[{type:'select',name:'mode',label:'Policy',value:p.mode,options:Object.entries(modes)},
+        {name:'days',label:'Automatic days',value:p.days,required:true,help:'Server time. Use Mon,Tue,Wed,Thu,Fri,Sat,Sun.'},
+        number('start','Start hour (0–23)',p.start),number('end','End hour (1–24)',p.end,'Use a later hour on the same day.'),
+        number('wait','Days to wait after first sighting',p.wait,'0 to 365'),
+        {name:'skip',label:'Tags to skip',value:p.skip,placeholder:'beta,rc*',help:'Separate with commas. Use * for a partial match.'}],
+      run:v=>HD.job(path+'/policy',{...v,name:r.target})}));
+  }
+  function draw({book:b,busy,error,stamp}) {
+    const list=b.rows.filter(eligible), stacks=list.filter(x=>x.stack), box=el('div','','updates');
+    const confirm=(action,target,rows)=>{
+      const verb=action==='rollback'?'Roll back':'Update';
+      const names=[...new Set(rows.flatMap(r=>[r.name,...r.dependents.map(d=>d.name)]))];
+      HD.confirm(verb+' '+(action==='batch'?'all stacks':target)+'?',
+        'These containers will restart: '+names.join(', ')+'. Services may be briefly unavailable.',verb,
+        ()=>HD.job(path+'/'+action,{target,names,stamp}));
+    };
+    const control=(title,run,disabled=false)=>{
+      const n=button(title,run); n.disabled=busy||disabled; return n;
+    };
+    const tools=[];
+    if (HD.can('manage')) tools.push(control('Schedule',()=>settings(b.clock)));
+    if (HD.can('act')) {
+      tools.push(control(busy?'Working…':'Check now',async()=>{
+        try { await api(path+'/check',{}); refresh(); } catch(e) { HD.toast(e.message,true); }
+      }));
+      const all=control('Update all',()=>confirm('batch','all',stacks),!stacks.length||!!b.pending);
+      all.classList.add('primary'); all.title='Update eligible stacks'; tools.push(all);
+    }
+    HD.head(box,'Updates',b.last?'Last checked '+date(b.last):'Not checked yet',...tools);
+    const summary=el('div','','card u-summary');
+    for (const [n,title] of [[list.length,'ready'],[b.rows.filter(x=>x.state==='current').length,'up to date'],[b.rows.length,'checked']]) {
+      const x=el('span'); x.append(el('strong',String(n)),title); summary.append(x);
+    }
+    summary.append(el('small',b.clock.hours?'Every '+b.clock.hours+' hours · '+b.clock.timeout+' s health check':'Automatic checks off','push dim'));
+    box.append(summary);
+    if (b.pending&&!busy&&HD.can('act')) box.append(control('Resolve interrupted update',()=>
+      HD.confirm('Inspect '+b.pending+'?', 'Check the running image and restore its tag if needed. No containers will restart.',
+        'Resolve',()=>HD.job(path+'/resolve',{}))));
+    if (error||b.pending) box.append(el('p',error||'Update in progress or interrupted: '+b.pending+'. Check history.','warn'));
+    const card=el('section','','card');
+    if (!b.rows.length) card.append(el('div',b.last?'No running containers.':'Check for new versions without downloading images.','kit-empty'));
+    for (const r of [...b.rows].sort((a,b)=>Number(eligible(b))-Number(eligible(a)))) {
+      const item=el('div','','u-row'), info=cell(el('strong',r.name),el('small',r.image,'dim'));
+      if (r.source) {
+        try {
+          const u=new URL(r.source);
+          if (u.protocol==='https:'&&!u.username&&!u.password&&!u.search&&!u.hash) {
+            const a=el('a','Source'); a.href=u.href; a.target='_blank'; a.rel='noopener noreferrer'; info.append(a);
+          }
+        } catch {}
+      }
+      const text=[[r.version,r.next_version].filter(Boolean).join(' → '),r.revision].filter(Boolean).join(' · '), detail=cell(text&&el('span',text));
+      if (r.old) {
+        const change=r.digest&&r.digest!==r.old;
+        const more=el('details');
+        more.append(el('summary',short(r.old)+(change?' → '+short(r.digest):'')),el('div',r.old+(change?' → '+r.digest:'')));
+        detail.append(more);
+      }
+      const actions=el('div','','u-tools'); actions.append(policy(r,b));
+      if (eligible(r)&&HD.can('act')) actions.append(control('Update',()=>confirm('apply',r.target,list.filter(x=>x.target===r.target)),!!b.pending));
+      item.append(info,cell(el('strong',r.blocked?'On hold':states[r.state],r.blocked?'warn':r.state==='current'?'ok':r.state),
+        r.reason&&el('small',r.reason,'dim'),r.label&&el('small','Label: '+modes[r.label],'dim')),detail,actions);
+      card.append(item);
+    }
+    box.append(card,el('h3','Update history'));
+    const history=el('section','','card');
+    if (!b.history.length) history.append(el('div','No updates yet.','kit-empty'));
+    const seen=new Set();
+    for (const h of [...b.history].reverse()) {
+      const item=el('div','','u-row u-history'),from=h.before,to=h.after;
+      const point=r=>[r.version,short(r.old)].filter(Boolean).join(' · ');
+      item.append(cell(el('strong',from.name),el('small',date(h.at),'dim')),cell(el('span',h.result),h.observed&&el('small',h.observed,'dim'),el('small',point(from)+' → '+point(to),'dim')));
+      if (!seen.has(to.name)&&h.result==='Updated'&&HD.can('act')) item.append(control('Roll back',()=>confirm('rollback',from.name,[to]),!!b.pending));
+      seen.add(to.name); history.append(item);
+    }
+    box.append(history); root.replaceChildren(box);
+  }
+  async function refresh() {
+    if (!root||document.hidden||!HD.signed) return;
+    const key=++generation;
+    try {
+      const data=await api(path);
+      if (generation!==key) return;
+      const stamp=JSON.stringify([data,HD.can('act'),HD.can('manage')]);
+      if (stamp!==last) { draw(data); last=stamp; }
+    } catch(e) { if (generation===key) { last=null; root.replaceChildren(el('p',e.message,'warn')); } }
+  }
+  HD.addView({id:'updates',title:'Updates',path:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+    render(n){root=n; last=null; refresh(); timer=setInterval(refresh,2500);},update:refresh,
+    leave(){generation++; clearInterval(timer); root=null;}});
+  // The action hook is cached by the host. Keep its button mounted so a
+  // completed check can change the badge without rebuilding the table.
+  let badgeTimer, badgeRevision=0;
+  function queueBadges(){
+    clearTimeout(badgeTimer);
+    badgeTimer=setTimeout(async()=>{
+      const nodes=document.querySelectorAll('[data-update-badge]'), rev=++badgeRevision;
+      if (!nodes.length) return;
+      let names=[];
+      if (HD.signed&&!HD.server&&!document.hidden) {
+        try { names=await api(path+'/available'); } catch {}
+      }
+      if (badgeRevision!==rev) return;
+      for (const node of nodes) node.hidden=!!HD.server||!names.includes(node.dataset.updateBadge);
+    },60);
+  }
+  HD.hooks.containerAction.push({icon:'updates',title:'Update available for',
+    when(x){this.name=x.name; return x.state==='running';},
+    set b(node){node.dataset.updateBadge=this.name; node.hidden=true; node.style.color='var(--blue)'; queueBadges();},
+    run(){HD.go('updates');}});
+  document.addEventListener('visibilitychange',queueBadges);
+  setInterval(queueBadges,30000);
+  HD.hooks.event.push((name,data)=>{ if (data.kind==='update'||data.area==='updates') { refresh(); queueBadges(); } });
+})();
+</script>"##

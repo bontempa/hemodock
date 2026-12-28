@@ -1,0 +1,47 @@
+/// Private token files and bounded, in-memory bearer sessions.
+namespace hemodock
+
+pub struct Session {
+    pub id: str
+    pub until: u64
+}
+
+priv fn random_hex() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(32) ?? fail Problem { message: "could not generate random bytes" }
+    std.enc.hex_str(bytes)
+}
+
+priv fn new_token(path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let token = random_hex()?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail Problem { message: "cannot create token file; use a new path" }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(token)) ?? fail Problem { message: "could not write token" }
+}
+
+priv fn token_valid(kind: std.sys.FileKind, mode: u16, text: str) -> bool {
+    kind == .File && (mode & 63) == 0 && width(text.trim()) >= 32
+}
+
+priv fn read_token(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "token needs a private regular file (0600) with at least 32 characters" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail bad
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 4096) ?? fail bad
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { fail bad }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    if !token_valid(stat.kind, stat.mode, text) { fail bad }
+    text.trim().clone()
+}
+
+priv fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+priv fn remember(mut sessions: Vec<Session>, id: str, now: u64) {
+    if sessions.len() >= 32 { let _ = sessions.try_remove(0) }
+    sessions.push(Session { id: id.clone(), until: now+43200 })
+}
+
+priv fn known(sessions: Vec<Session>, id: str, now: u64) -> bool {
+    for s in sessions { if now < s.until && same(id, s.id) { return true } }
+    false
+}

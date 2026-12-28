@@ -1,0 +1,198 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct AlertIncident {
+    pub rule: str
+    pub kind: str
+    pub target: str
+    pub since: u64
+    pub sent: u64 = 0
+    pub quiet: u64 = 0
+    pub ended: u64 = 0
+}
+
+priv fn alert_scope(r: AlertRule, name: str, stack: str) -> bool {
+    (r.containers.is_empty() && r.stacks.is_empty()) || r.containers.contains(name) || r.stacks.contains(stack)
+}
+
+priv fn alert_detect(s: Server, r: AlertRule, row: AlertRow, sample: AlertSample, now: u64) -> Option<bool> {
+    if row.off || !alert_scope(r,row.name,row.stack) { return .Some(false) }
+    if r.kind == "unhealthy" { return .Some(row.unhealthy) }
+    if r.kind == "crash" {
+        if !row.exited || row.stopped { return .Some(false) }
+        if !sample.events || !row.crash { return .None }
+        if sample.history is .Some(events) {
+            for e in events {
+                if e.action == "stop" && e.ok && !is_remote(e.kind) && (e.target == row.name || e.target == row.stack) && e.at <= row.death && e.at.saturating_add(e.seconds).saturating_add(1) >= row.death { return .Some(false) }
+            }
+        }
+        return .Some(true)
+    }
+    if r.kind == "restart" {
+        if !sample.events { return .None }
+        let count: u64 = 0
+        for i in 0..row.starts.len() { if row.starts[i]+r.minutes*60 >= now { count += 1 } }
+        let confirmed: u64 = 0
+        for at in row.confirmed { if at+r.minutes*60 >= now { confirmed += 1 } }
+        return .Some(std.num.max(count,confirmed) >= r.count)
+    }
+    if !row.running { return .Some(false) }
+    let h = s.samples.get(row.id) ?? return .None
+    if r.kind == "cpu" { return .Some((h.latest_cpu ?? return .None) > r.threshold*10) }
+    let limit = h.limit ?? s.memory
+    if limit == 0 || h.memory.is_empty() { return .None }
+    .Some(h.memory[h.memory.len()-1].to_f64()*100000.0 > limit.to_f64()*r.threshold.to_f64())
+}
+
+priv fn alert_bad(s: Server, r: AlertRule, sample: AlertSample, now: u64, mut unknown: Vec<str>) -> Vec<str> {
+    let bad: Vec<str> = []
+    if r.kind == "docker" { if !sample.online { bad.push("Docker") }; return bad }
+    if !sample.online { unknown.push("*"); return bad }
+    if r.kind == "disk" {
+        if sample.disk is .Some(percent) { if percent > r.threshold { bad.push("Docker storage") } } else { unknown.push("*") }
+    } else if r.kind == "failed" {
+        let .Some(events) = sample.history else { unknown.push("*"); return bad }
+        let seen: Vec<str> = []
+        for e in events {
+            let away = is_remote(e.kind)
+            let key = if away { "remote ${e.target}" } else { e.target.clone() }
+            if !valid_name(e.target,false) || seen.contains(key) || e.kind == "alert" { continue }
+            seen.push(key)
+            if e.ok || e.at.saturating_add(e.seconds).saturating_add(300+r.wait) < now { continue }
+            let stack = if e.kind == "stack" { e.target.clone() } else { "" }
+            let off = false
+            for row in sample.rows { if !away && row.name == e.target { stack = row.stack.clone(); off = row.off; break } }
+            let name = if away { "" } else { e.target.clone() }
+            if !off && !bad.contains(e.target) && alert_scope(r,name,stack) { bad.push(e.target.clone()) }
+        }
+    } else if r.kind == "update" {
+        let names = updates_available(s)
+        for row in sample.rows { if !row.off && names.contains(row.name) && alert_scope(r,row.name,row.stack) { bad.push(row.name.clone()) } }
+    } else {
+        for row in sample.rows {
+            if alert_detect(s,r,row,sample,now) is .Some(hit) { if hit { bad.push(row.name.clone()) } }
+            else { unknown.push(row.name.clone()) }
+        }
+    }
+    bad
+}
+
+priv fn alert_message(kind: str) -> str {
+    match kind {
+        "docker" => "Docker is unreachable"
+        "disk" => "Disk is filling up"
+        "cpu" => "High CPU use"
+        "memory" => "High memory use"
+        "restart" => "Repeated restarts"
+        "failed" => "Action failed"
+        "crash" => "Unexpected stop"
+        "update" => "Update available"
+        _ => "Unhealthy container"
+    }
+}
+
+priv fn alert_transition(mut x: AlertIncident, r: AlertRule, hit: bool, now: u64, muted: bool) -> str {
+    let text = "${alert_message(r.kind)}: ${x.target}"
+    if !hit {
+        if x.sent == 0 { x.ended = now; return "" }
+        if x.quiet == 0 { x.quiet = now }
+        if now >= x.quiet+10 {
+            x.ended = now
+            if r.clear && !muted { return "All clear — $text" }
+        }
+        return ""
+    }
+    x.quiet = 0
+    if muted || now < x.since+r.wait || (r.kind == "crash" && now < x.since+2) { return "" }
+    if x.sent == 0 { x.sent = now; return text }
+    if r.reminder > 0 && now >= x.sent+r.reminder*60 { x.sent = now; return "Reminder — $text" }
+    ""
+}
+
+priv fn alert_evaluate(mut s: Server, b: AlertBook, sample: AlertSample, now: u64) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let ledger = alert_ledger(s.settings.state)?
+    let old = ledger.incidents.clone()
+    let recent: Vec<AlertIncident> = []
+    let active: Vec<AlertIncident> = []
+    let messages: Vec<str> = []
+    for x in old { if x.ended != 0 { recent.push(x.clone()) } }
+    for r in b.rules {
+        if !r.enabled { continue }
+        let unknown: Vec<str> = []
+        let bad = alert_bad(s,r,sample,now,mut unknown)
+        let targets = bad.clone()
+        for x in old { if x.rule == r.name && x.kind == r.kind && x.ended == 0 && !targets.contains(x.target) { targets.push(x.target.clone()) } }
+        for target in targets {
+            let x = AlertIncident { rule: r.name.clone(), kind: r.kind.clone(), target: target.clone(), since: now }
+            for prior in old {
+                if prior.rule == r.name && prior.kind == r.kind && prior.target == target && prior.ended == 0 { x = prior.clone(); break }
+            }
+            if !unknown.contains("*") && !unknown.contains(target) {
+                let msg = alert_transition(mut x,r,bad.contains(target),now,b.muted > now)
+                if !msg.is_empty() { messages.push(msg.clone()) }
+                if !msg.is_empty() || (x.ended > 0 && x.sent > 0) {
+                    for c in b.channels { alert_enqueue(mut ledger,c,x,msg,now) }
+                }
+            }
+            if x.ended == 0 { active.push(x) } else if x.sent > 0 { recent.push(x) }
+        }
+    }
+    while recent.len() > 50 { let _ = recent.try_remove(0) }
+    for x in active { recent.push(x.clone()) }
+    if std.json.encode(recent) != std.json.encode(old) || !messages.is_empty() {
+        ledger.incidents = recent
+        alert_store(s.settings.state,ledger)?
+    }
+    for message in messages { publish(mut s,"events","alert",std.json.encode(message)) }
+}
+
+priv fn tick_alerts(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Random } {
+    let raw = conf_read(s.settings.state,"alert") ?? return
+    let b = alert_decode(raw) ?? return
+    let events = false
+    let disk = false
+    let any = false
+    for r in b.rules {
+        if !r.enabled { continue }
+        any = true
+        if r.kind == "crash" || r.kind == "restart" { events = true }
+        if r.kind == "disk" { disk = true }
+    }
+    if !(try alert_watch(mut s,now,events)).is_ok() { s.areas.alerts.warning = "Cannot save or read Docker event history."; return }
+    if (s.areas.alerts.sampled || !any) && !raw.is_empty() && !(try alert_dispatch(mut s,b,now)).is_ok() { s.areas.alerts.warning = "Cannot read or save waiting messages."; return }
+    if !any || now < s.areas.alerts.next || is_running(s,"alerts","scan") { return }
+    s.areas.alerts.next = now+10
+    let args: Vec<str> = ["--socket",s.settings.socket.clone(),"--state",s.settings.state.clone(),"alert","scan","$events","$disk"]
+    want(mut s,TaskSpec { kind: "alerts", key: "scan", args, seconds: 24, limit: 4194304 })
+}
+
+priv fn done_alerts(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let now = wall_seconds()
+    if spec.key == "events" { alert_disconnected(mut s.areas.alerts.watch,now); return }
+    if spec.key.starts_with("test-") {
+        let name = spec.key[5..].clone()
+        s.areas.alerts.tests.insert(name.clone(),if ok { "Test sent" } else { "Delivery failed" })
+        let person = s.areas.alerts.testers.remove(name) ?? ""
+        user_audit(s.settings.state,person,"","test-channel",name,if ok { "ok" } else { "failed" })
+        return
+    }
+    if spec.key.starts_with("send-") {
+        if !(try alert_receipt(s.settings.state,spec,ok,now)).is_ok() { s.areas.alerts.warning = "Cannot record delivery status." }
+        return
+    }
+    if !ok || spec.key != "scan" { s.areas.alerts.warning = "Could not check Docker. Retrying."; return }
+    let sample = std.json.decode<AlertSample>(output) ?? return
+    sample.events = s.areas.alerts.watch.loaded
+    if spec.args[6] == "true" {
+        for i in 0..sample.rows.len() {
+            if sample.rows[i].off { continue }
+            if alert_merge(mut s.areas.alerts.watch.journal,mut sample.rows[i],now) { s.areas.alerts.watch.dirty = true }
+        }
+    }
+    s.areas.alerts.warning = if !sample.online { "Docker is unavailable. Retrying." }
+        else if spec.args[7] == "true" && sample.disk is .None { "Cannot read Docker disk usage." } else { "" }
+    let raw = conf_read(s.settings.state,"alert") ?? return
+    let b = alert_decode(raw) ?? return
+    if (try alert_evaluate(mut s,b,sample,now)).is_ok() { s.areas.alerts.sampled = true }
+    else { s.areas.alerts.warning = "Cannot save incident history." }
+}

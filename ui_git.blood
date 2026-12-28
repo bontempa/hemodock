@@ -1,0 +1,138 @@
+namespace hemodock
+
+const UI_GIT: str = r##"<style>
+.git-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,470px),1fr))}
+.git-source,.git-copy{display:grid;gap:10px;min-width:0;overflow-wrap:anywhere}
+.git-source{padding:18px;align-content:start}
+.git-source header,.git-source footer,.git-copy div{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.git-source footer{padding-top:12px;border-top:1px solid var(--divider)}
+.git-source pre,.git-preview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;text-align:left;font-size:12px}
+.git-copy code{flex:1;min-width:12ch;user-select:all}
+.git-form form{grid-template-columns:repeat(2,minmax(0,1fr))}
+.git-form form>:not(.field),.git-form .field:has([name=url],[name=env],[type=checkbox]){grid-column:1/-1}
+.git-form .field{min-width:0}
+@media(max-width:600px){.git-form form{grid-template-columns:minmax(0,1fr)}}
+</style><script>
+(() => {
+  const { el, button, api, dialog, can } = HD;
+  const endpoint = (name, action) => '/api/git/' + encodeURIComponent(name) + '/' + action;
+  const hook = name => location.origin + '/hooks/git/' + name;
+  const short = id => id.slice(0, 10);
+  const admin = () => can('manage') && HD.data.level >= 5;
+  let root, stamp, seq = 0;
+  function copyRow(box, label, value) {
+    const row = el('div'), b = button('Copy ' + label, () => HD.copy(value, b));
+    b.type = 'button';
+    row.append(el('code', value), b);
+    box.append(row);
+  }
+  async function job(name, action, values = {}) {
+    const j = await HD.job(endpoint(name, action), values);
+    for (let i = 0; i < 120; i++) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const current = (await api('/api/jobs')).find(x => x.id === j.id);
+      if (current?.state === 'running') continue;
+      await refresh();
+      if (current?.state !== 'ok') throw Error(current?.output || 'Check history for the result.');
+      return;
+    }
+    throw Error('Still running. Check history before trying again.');
+  }
+  function edit(x) {
+    const fields = [
+      ...(!x ? [{name:'name',label:'Stack name',required:true,placeholder:'my-stack'}] : []),
+      {name:'branch',label:'Branch',value:x?.branch ?? 'main',required:true},
+      {name:'url',label:'Repository address',value:x?.url,required:true,placeholder:'https://host/team/repo.git',help:'HTTPS or SSH. Changing the address clears saved credentials and the webhook.'},
+      {name:'folder',label:'Folder to watch',value:x?.folder ?? '.',required:true,help:'Use . for the entire repository.'},
+      {name:'file',label:'Compose file in that folder',value:x?.file ?? 'compose.yaml',required:true},
+      {name:'env',label:'Environment file on this machine',value:x?.env,placeholder:'/srv/my-stack/production.env'},
+      {name:'minutes',label:'Check every (minutes)',type:'number',value:x?.minutes ?? 0,help:'0 turns off scheduled checks.'},
+      {name:'auto',label:'Deploy changes automatically after scheduled checks or pushes',type:'checkbox',value:x?.auto}
+    ];
+    if (admin()) {
+      fields.push({name:'token',type:'password',label:'HTTPS access token'}, {name:'key',type:'password',label:'SSH key path on this machine'});
+      if (x?.credential) fields.push({name:'clear',type:'checkbox',label:'Forget saved credentials'});
+      fields.push({name:'generate',type:'checkbox',label:x?.webhook ? 'Replace webhook secret' : 'Create a webhook secret'});
+      if (x?.webhook) fields.push({name:'disable',type:'checkbox',label:'Disable webhook'});
+    }
+    const {dialog:d,inputs} = dialog({title:x ? 'Edit ' + x.name : 'Add Git source',wide:true,fields,
+      note:'Only deploy repositories you trust. Their Compose files can control this machine.',
+      async run(v) {
+        const name = x?.name ?? v.name;
+        if (v.generate && v.disable) throw Error('Choose either replace or disable.');
+        if (v.generate) v.secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,'0')).join('');
+        delete v.name; delete v.generate;
+        await job(name, x ? 'edit' : 'add', v);
+        if (v.secret) {
+          const box = el('div','','git-copy');
+          copyRow(box,'URL',hook(name)); copyRow(box,'secret',v.secret);
+          d.close();
+          dialog({title:'Connect your webhook',note:'Copy this secret now. It will not be shown again. Choose push events and JSON in your repository settings.',body:box,accept:'Done',run:()=>{}});
+        }
+      }});
+    d.classList.add('git-form');
+    inputs.minutes.min = 0; inputs.minutes.max = 525600;
+  }
+  function deploy(x, back) {
+    const title = back ? 'Roll back' : 'Deploy';
+    const options = back ? x.history.slice(x.failed ? 0 : 1).map(h => [h,h]) : [[x.head,x.head]];
+    if (!back) for (const line of x.commits.split('\n')) {
+      const h = line.split(' ')[0];
+      if (/^[a-f0-9]{40}$/.test(h) && h !== x.head) options.push([h,line]);
+    }
+    const body = el('div');
+    if (!back) body.append(el('strong','Changes at the branch tip'),el('pre',x.files || 'No changes in this folder.','git-preview'));
+    dialog({title:title+' '+x.name+'?',note:'Downloads images and starts the stack. Services may restart.',body,accept:title,
+      fields:[{name:'commit',label:'Commit',type:'select',options,value:options[0][0]},
+        ...(x.conflict && can('manage') ? [{name:'confirm_replace',type:'checkbox',required:true,
+          label:`Replace the existing ${x.name} project with this source`,help:'Containers may be recreated and their data folders may change.'}] : [])],
+      run:v=>HD.job(endpoint(x.name,back?'rollback':'deploy'),v)});
+  }
+  function source(x) {
+    const card = el('article','','card git-source'), header = el('header'), buttons = el('footer');
+    const status = x.error || x.failed ? 'Failed' : !x.checked ? 'Not checked' : !x.deployed ? 'Not deployed' : !x.files ? 'Up to date' : x.behind ? `${x.behind} commit${x.behind===1?'':'s'} behind` : 'Changes available';
+    header.append(el('h3',x.name),el('strong',status,'push dot '+(status==='Failed'?'hot':status==='Up to date'?'ok':'warn')));
+    card.append(header,el('div',x.url),el('div',`${x.branch} · ${x.folder}/${x.file}`,'dim'),
+      el('small',`${x.deployed ? 'Deployed '+short(x.deployed) : 'No deployment yet'} · ${x.checked ? 'Checked '+HD.date(x.checked) : 'No checks yet'}`),
+      el('small',`${x.auto?'Automatic':'Manual'} deployment · ${x.minutes?'Every '+x.minutes+' min':'No schedule'}${x.credential?' · Credentials saved':''}`));
+    if (x.error) card.append(el('p',x.error,'hot'));
+    if (x.head) {
+      const details = el('details');
+      details.append(el('summary','Review changes · '+short(x.head)),el('pre',(x.commits+'\n'+x.files).trim() || 'No changes in this folder.'));
+      card.append(details);
+    }
+    if (x.webhook) {
+      const box = el('div','','git-copy'); copyRow(box,'URL',hook(x.name)); card.append(box);
+    }
+    if (can('act')) {
+      buttons.append(button('Check',()=>HD.job(endpoint(x.name,'check')).catch(e=>HD.toast(e.message,true))));
+      if (x.head) buttons.append(button('Deploy',()=>deploy(x,false),'primary'));
+      if (!x.conflict && x.failed && x.deployed) buttons.append(button('Restore '+short(x.deployed),()=>HD.job(endpoint(x.name,'rollback'),{commit:x.deployed}).catch(e=>HD.toast(e.message,true)),'primary'));
+      if (x.history.length > 1) buttons.append(button('Roll back',()=>deploy(x,true)));
+    }
+    if (can('manage')) buttons.append(button('Edit',()=>edit(x),'push'),button('Remove',()=>HD.confirm('Remove '+x.name+'?', 'This removes its Git settings and credentials. The stack and checked-out files stay on this machine.', 'Remove',()=>job(x.name,'remove'))));
+    if (buttons.childElementCount) card.append(buttons);
+    return card;
+  }
+  async function refresh() {
+    if (!root || HD.server || !HD.signed) return;
+    const n = ++seq;
+    try {
+      const rows = await api('/api/git');
+      if (n !== seq) return;
+      const key = JSON.stringify([rows,can('act'),can('manage'),admin()]);
+      if (key === stamp) return;
+      stamp = key; root.replaceChildren();
+      HD.head(root,'Git','Deploy stacks from a repository',...(can('manage')?[button('Add source',()=>edit(),'primary')]:[]));
+      const list = el('div','','git-grid');
+      if (!rows.length) list.append(el('div','No Git sources yet.','card kit-empty'));
+      for (const x of rows) list.append(source(x));
+      root.append(list);
+    } catch(e) { if (n === seq) { stamp = null; root.replaceChildren(el('p',e.message,'hot')); } }
+  }
+  HD.hooks.event.push((kind,j)=>{ if(kind==='job' && j.kind==='git' && j.state!=='running') refresh(); });
+  HD.addView({id:'git',title:'Git',path:'M6 8v8M18 8c0 6-12 4-12 8M3 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M15 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M3 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
+    render(node){root=node;stamp=null;if(HD.server) node.replaceChildren(el('p','Git sources are available on this machine only.'));else refresh();},
+    update:refresh,leave(){root=null;seq++;}});
+})();
+</script>"##

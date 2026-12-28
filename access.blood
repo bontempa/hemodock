@@ -1,0 +1,48 @@
+/// Who is asking, what they may do, and which server they mean.
+namespace hemodock
+
+/// Levels build on each other. The server's own options cap every person, including administrators.
+const SEE: u64 = 1
+const ACT: u64 = 2
+const MANAGE: u64 = 3
+const CONSOLE: u64 = 4
+const ADMIN: u64 = 5
+
+pub struct Who {
+    pub name: str = ""
+    pub level: u64 = 0
+    pub stacks: Vec<str> = []
+    pub key: bool = false
+}
+
+/// The person behind a request. The users area extends this with accounts and API keys.
+priv fn identify(s: Server, req: Request, now: u64) -> Who needs { std.sys.Fs } {
+    if !s.settings.lan.is_empty() { return Who { name: "lan", level: ADMIN } }
+    if same(req.bearer, s.token) || (req.bearer.is_empty() && known(s.sessions, req.cookie, now)) { return Who { name: "admin", level: ADMIN } }
+    account(s, req, now)
+}
+
+/// What the server's start-up options allow, whoever asks.
+priv fn permitted(s: Settings, level: u64) -> bool {
+    if level <= SEE { return true }
+    if !s.actions { return false }
+    if level == ACT { return true }
+    if level == CONSOLE { return s.shell }
+    s.manage
+}
+
+priv fn may(s: Server, req: Request, level: u64) -> bool { req.who.level >= level && permitted(s.settings, level) }
+
+/// The refusal to send, or none when the request may go ahead.
+priv fn gate(s: Server, req: Request, level: u64) -> Option<Reply> {
+    if may(s, req, level) { return .None }
+    if req.who.level < level { return .Some(refuse(403, "your account may not do this")) }
+    let option = if level == ACT || !s.settings.actions { "--allow-actions" } else if level == CONSOLE { "--allow-shell" } else { "--allow-manage" }
+    .Some(refuse(403, "this server was started without $option"))
+}
+
+/// The Docker socket of the server named in `?server=`, or this machine's.
+priv fn socket_for(s: Server, req: Request) -> str fails { Problem } {
+    if req.server.is_empty() { return s.settings.socket.clone() }
+    server_socket(s, req.server)?
+}

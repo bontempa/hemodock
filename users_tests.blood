@@ -1,0 +1,16 @@
+namespace hemodock
+
+test "RFC 6238 SHA-1 and replay protection" {
+    let secret = std.enc.base32_str(b"12345678901234567890", .Standard)
+    assert totp(secret, 59/30, 8) == "94287082"
+    assert totp(secret, 1111111109/30, 8) == "07081804"
+    assert totp(secret, 1111111111/30, 8) == "14050471"
+    assert totp(secret, 1234567890/30, 8) == "89005924"
+    assert totp(secret, 2000000000/30, 8) == "69279037"
+    assert totp(secret, 20000000000/30, 8) == "65353130"
+    let u = Person { secret, recovery: [fingerprint("one-use")] }
+    assert user_code(mut u, "287082", 59)
+    assert !user_code(mut u, "287082", 59)
+    assert user_code(mut u, "one-use", 59)
+    assert !user_code(mut u, "one-use", 59)
+}

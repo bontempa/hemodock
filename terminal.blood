@@ -1,0 +1,140 @@
+/// Interactive shells and read-only live streams. Only the bridge sees the command and keys.
+namespace hemodock
+
+pub struct TerminalState { pub sessions: Vec<TermOwner> = [] }
+pub struct TermOwner { pub topic: str, pub who: str, pub seq: u64 = 0, pub closing: bool = false }
+
+priv fn terminal_owner(s: Server, req: Request, topic: str) -> bool {
+    if !may(s, req, CONSOLE) { return false }
+    for t in s.areas.terminal.sessions { if t.topic == topic { return t.who == req.who.name } }
+    false
+}
+
+@derive(std.Json)
+pub struct TermOpen {
+    pub container: str
+    pub user: str = ""
+    pub shell: str = ""
+    pub command: Vec<str> = []
+    pub cols: u64 = 80
+    pub rows: u64 = 24
+}
+@derive(std.Json)
+pub struct TermFollow {
+    pub containers: Vec<str>
+    pub tail: u64 = 200
+    pub since: u64 = 0
+    pub timestamps: bool = false
+}
+@derive(std.Json)
+pub struct TermKeys { pub data: str, pub seq: u64 }
+@derive(std.Json)
+pub struct TermSize { pub cols: u64, pub rows: u64 }
+
+priv fn term_size(cols: u64, rows: u64) -> bool { cols > 0 && cols <= 1000 && rows > 0 && rows <= 500 }
+priv fn term_valid(o: TermOpen) -> bool {
+    if !valid_name(o.container,false) || !term_size(o.cols,o.rows) || o.command.len() > 128 { return false }
+    if !o.shell.is_empty() && (!o.command.is_empty() || !valid_target(o.shell)) { return false }
+    if !o.user.is_empty() {
+        let parts = o.user.split(":")
+        if parts.len() > 2 { return false }
+        for x in parts { if !valid_name(x,false) { return false } }
+    }
+    if !o.command.is_empty() && o.command[0].is_empty() { return false }
+    for x in o.command {
+        if x.len() > 8192 { return false }
+        for i in 0..x.len() { if x.byte(i) == 0 { return false } }
+    }
+    true
+}
+
+priv fn term_frame(data: str) -> str fails { Problem } {
+    let bad = Problem { code: 400, message: "expected up to 64 KiB of base64 input" }
+    if data.is_empty() || data.len() > 87384 { fail bad }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? fail bad
+    if bytes.len() > 65536 || std.enc.base64_str(bytes,.Standard) != data { fail bad }
+    "K$data\n"
+}
+
+priv fn route_terminal(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    let read = parts.len() == 4 && (parts[3] == "follow" || parts[3] == "processes")
+    if gate(s, req, if read { SEE } else { CONSOLE }) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"only available on this machine") }
+    if !req.post { return refuse(405,"use POST") }
+    let bad = refuse(400,"check the container name and options")
+    if parts.len() == 4 && (read || parts[3] == "open") {
+        let id = random_hex()?[0..32].clone()
+        let topic = if read { "log-$id" } else { "term-$id" }
+        let socket = socket_for(s,req)?
+        let spec = TaskSpec { kind: "terminal", key: id.clone(), socket: socket.clone(), topic: topic.clone(), ephemeral: true, interactive: !read, seconds: 0, limit: 0,
+            args: ["--state",s.settings.state.clone(),"--socket",socket.clone()] }
+        if s.running.len()+s.wants.len() >= TASK_LIMIT { return refuse(429,"too many background tasks") }
+        if read {
+            let opt = std.json.decode<TermFollow>(body) ?? return bad
+            if opt.containers.is_empty() || opt.containers.len() > 64 || opt.tail > 5000 || opt.since > 9999999999 { return bad }
+            if parts[3] == "processes" && opt.containers.len() != 1 { return bad }
+            spec.args.push("follow")
+            spec.args.push(if parts[3] == "processes" { "--processes" } else { "--live" })
+            spec.env.push("HEMODOCK_FOLLOW=${std.json.encode(opt)}")
+            let names: Vec<str> = []
+            for n in opt.containers {
+                if !valid_name(n,false) || names.contains(n) { return bad }
+                names.push(n.clone())
+            }
+        } else {
+            let opt = std.json.decode<TermOpen>(body) ?? return bad
+            if !term_valid(opt) || body.len() > 32768 { return bad }
+            let count: u64 = 0
+            for t in s.areas.terminal.sessions { if is_running(s,"terminal",t.topic[5..]) { count += 1 } }
+            if count >= 8 { return refuse(429,"close a terminal first") }
+            let ticket = random_hex()?
+            reserve(s.settings.state,ticket,attempt("open-shell","container",opt.container,"web"),false)?
+            user_audit(s.settings.state,req.who.name,req.peer,"open-shell",opt.container,"started")
+            spec.args.push("exec")
+            spec.args.push(opt.container.clone())
+            spec.args.push("--bridge")
+            spec.env.push("HEMODOCK_TICKET=$ticket")
+            spec.env.push("HEMODOCK_EXEC=${std.json.encode(opt)}")
+            s.areas.terminal.sessions.push(TermOwner { topic: topic.clone(), who: req.who.name.clone() })
+        }
+        want(mut s,spec)
+        return Reply { body: "{\"id\":\"$id\",\"topic\":\"$topic\"}" }
+    }
+    if parts.len() != 5 { return refuse(404,"not found") }
+    let id = parts[3].clone()
+    if !terminal_owner(s,req,"term-$id") { return refuse(403,"not your terminal") }
+    for i in 0..s.areas.terminal.sessions.len() {
+        let t = s.areas.terminal.sessions[i].clone()
+        if t.topic != "term-$id" { continue }
+        if t.closing || !is_running(s,"terminal",id) { return refuse(409,"terminal closed") }
+        if parts[4] == "close" {
+            s.areas.terminal.sessions[i].closing = true
+            stop_task(mut s,"terminal",id)
+        } else if parts[4] == "resize" {
+            let size = std.json.decode<TermSize>(body) ?? return bad
+            if !term_size(size.cols,size.rows) { return bad }
+            send_input(mut s,"terminal",id,std.bytes.of_str("R${size.cols} ${size.rows}\n"))
+        } else if parts[4] == "input" {
+            let keys = std.json.decode<TermKeys>(body) ?? return bad
+            if keys.seq != t.seq+1 { return refuse(409,"input out of order") }
+            let frame = term_frame(keys.data)?
+            s.areas.terminal.sessions[i].seq = keys.seq
+            send_input(mut s,"terminal",id,std.bytes.of_str(frame))
+        } else { return refuse(404,"not found") }
+        return Reply { body: "{}" }
+    }
+    refuse(404,"not found")
+}
+
+priv fn tick_terminal(mut s: Server, _now: u64) {
+    let i = s.areas.terminal.sessions.len()
+    while i > 0 {
+        i -= 1
+        let topic = s.areas.terminal.sessions[i].topic.clone()
+        if topic_at(s,topic) is .None && !is_running(s,"terminal",topic[5..]) { let _ = s.areas.terminal.sessions.try_remove(i) }
+    }
+}
+
+priv fn done_terminal(mut s: Server, spec: TaskSpec, ok: bool, _output: str) needs { std.sys.Clock, std.sys.Fs, Journal } {
+    if !ok && spec.interactive { let _ = try complete(s.settings.state,spec.env[0][16..],false,0) }
+}

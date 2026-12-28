@@ -1,0 +1,109 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct Profile {
+    pub name: str = ""
+    pub role: str = "viewer"
+    pub stacks: Vec<str> = []
+    pub created: u64 = 0
+    pub last: u64 = 0
+    pub disabled: bool = false
+    pub two_step: bool = false
+}
+
+@derive(std.Json)
+pub struct Person {
+    pub info: Profile = Profile {}
+    pub revision: str = ""
+    pub salt: str = ""
+    pub hash: str = ""
+    pub secret: str = ""
+    pub used: u64 = 0
+    pub recovery: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct KeyInfo {
+    pub name: str
+    pub role: str
+    pub expires: u64
+    pub last: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UserKey { pub owner: str, pub info: KeyInfo, pub hash: str }
+
+@derive(std.Json)
+pub struct Accounts { pub people: Vec<Person> = [], pub keys: Vec<UserKey> = [] }
+
+priv fn user_level(role: str) -> u64 {
+    match std.text.lower(role) {
+        "viewer" => SEE
+        "operator" => ACT
+        "manager" => MANAGE
+        "shell" => CONSOLE
+        "administrator" => ADMIN
+        _ => 0
+    }
+}
+
+priv fn user_name(name: str) -> bool { name.len() <= 32 && valid_name(name, true) && name != "lan" && name != "admin" }
+
+priv fn user_slot(db: Accounts, name: str) -> Option<u64> {
+    for i in 0..db.people.len() { if db.people[i].info.name == name { return .Some(i) } }
+    .None
+}
+
+priv fn accounts(dir: str) -> Accounts needs { std.sys.Fs } fails { Problem } {
+    let text = conf_read(dir, "users")?
+    if text.is_empty() && !(std.sys.Fs.exists("$dir/conf/users.json") ?? true) { return Accounts {} }
+    std.json.decode<Accounts>(text) ?? fail Problem { message: "could not read account settings" }
+}
+
+priv fn account_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    private_dir(dir)?
+    let bad = Problem { message: "account settings busy or unavailable" }
+    let lock = std.sys.Fs.try_lock_path("$dir/users.lock") ?? fail bad
+    move lock ?? fail bad
+}
+
+priv fn save_accounts(dir: str, db: Accounts) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let text = std.json.encode(db)
+    if text.len() > 4194304 { fail Problem { message: "account storage full" } }
+    conf_write(dir,"users",text)?
+}
+
+priv fn user_profiles(db: Accounts) -> str {
+    let list: Vec<Profile> = []
+    for u in db.people { list.push(u.info.clone()) }
+    std.json.encode(list)
+}
+
+@derive(std.Json)
+pub struct AuditRow { pub at: u64, pub person: str, pub address: str, pub action: str, pub target: str, pub outcome: str }
+
+// History export checks the exact encoded bytes of old rows, so keep attribution separate.
+priv fn user_audit(dir: str, person: str, address: str, action: str, target: str, outcome: str) needs { std.sys.Fs, std.sys.Clock } {
+    private_dir(dir) ?? return
+    let path = "$dir/audit.jsonl"
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.kind != .File || (st.mode & 63) != 0 || st.nlink != 1 { return }
+        if st.len >= 1048576 { std.sys.Fs.rename(path, "$path.1") ?? return }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let row = AuditRow { at: wall_seconds(), person: person.clone(), address: address.clone(), action: action.clone(), target: target.clone(), outcome: outcome.clone() }
+    std.sys.Fs.write_all(fd,std.bytes.of_str("${std.json.encode(row)}\n")) ?? return
+}
+
+priv fn user_audits(dir: str) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let rows: Vec<AuditRow> = []
+    let bad = Problem { message: "audit unavailable" }
+    let path = "$dir/audit.jsonl"
+    if std.sys.Fs.exists(path) ?? fail bad {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,1052672) ?? fail bad
+        let text = bytes.to_str() ?? fail bad
+        for line in text.lines() { if !line.is_empty() { rows.push(std.json.decode<AuditRow>(line) ?? fail bad) } }
+    }
+    Reply { body: std.json.encode(rows) }
+}

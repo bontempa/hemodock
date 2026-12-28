@@ -1,0 +1,271 @@
+/// Local wall-clock schedules. Each run gets an immutable plan on stdin.
+namespace hemodock
+
+pub struct SchedulesState {
+    pub last: u64 = 0
+    pub warning: str = ""
+}
+
+@derive(std.Json)
+pub struct TimedStep {
+    pub action: str
+    pub target: str = ""
+    pub stack: bool = false
+    pub seconds: u64 = 0
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Timetable {
+    pub name: str
+    pub cron: str
+    pub steps: Vec<TimedStep>
+    pub enabled: bool = true
+    pub catchup: bool = false
+    pub keepGoing: bool = false
+    pub due: u64 = 0
+    pub retryUntil: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TimedRun { pub at: u64, pub result: str }
+
+@derive(std.Json)
+pub struct TimedView { pub plan: Timetable, pub runs: Vec<TimedRun>, pub times: Vec<str> }
+
+priv fn machine_offset(ns: i64) -> i32 needs { std.sys.Clock } fails { Problem } {
+    (std.sys.Clock.zone_offset(std.time.Timestamp { ns }) ?? fail Problem { message: "Cannot read the machine clock." }).to_i32()
+}
+
+priv fn timed_next(expr: str, after: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    let bad = Problem { code: 400, message: "Enter a valid five-part cron expression." }
+    let cron = schedule.CronSchedule.parse(expr) ?? fail bad
+    let start = after.to_i64()*1000000000
+    // The package expects a pure offset function. Discover its UTC probes lazily.
+    let probes: Vec<i64> = []
+    let offsets: Vec<i32> = []
+    while probes.len() < 256 {
+        let missing: Option<i64> = .None
+        let next = cron.next_after_with_offset(start, { ns =>
+            for i in 0..probes.len() { if probes[i] == ns { return offsets[i] } }
+            if missing is .None { missing = .Some(ns) }
+            0i32
+        }, .ShiftForward, .First)
+        if missing is .Some(ns) { probes.push(ns); offsets.push(machine_offset(ns)?); continue }
+        return ((next ?? fail bad)/1000000000).to_u64()
+    }
+    fail bad
+}
+
+priv fn timed_times(expr: str) -> Vec<str> needs { std.sys.Clock } fails { Problem } {
+    let at = wall_seconds()
+    let times: Vec<str> = []
+    for _ in 0..3 {
+        at = timed_next(expr, at)?
+        let t = std.time.local(std.time.Timestamp { ns: at.to_i64()*1000000000 }) ?? fail Problem { message: "Cannot read the machine clock." }
+        times.push(std.time.format_civil(t, "%Y-%m-%d %H:%M"))
+    }
+    times
+}
+
+priv fn timed_level(p: Timetable) -> u64 fails { Problem } {
+    if !valid_name(p.name,false) || p.name.len() > 48 { fail Problem { code: 400, message: "Use a short name with letters, numbers, dots, dashes or underscores." } }
+    if p.steps.is_empty() || p.steps.len() > 32 { fail Problem { code: 400, message: "Choose between 1 and 32 steps." } }
+    let level = ACT
+    for x in p.steps {
+        let bad = Problem { code: 400, message: "Check the step, its target and any arguments." }
+        if x.action != "exec" && !x.args.is_empty() { fail bad }
+        if is_action(x.action,x.stack) {
+            if !valid_name(x.target,x.stack) { fail bad }
+            continue
+        }
+        if x.stack { fail bad }
+        match x.action {
+            "wait" => if x.seconds < 1 || x.seconds > 86400 { fail bad }
+            "check" => ()
+            "backup" => {
+                if !valid_name(x.target,false) { fail bad }
+                level = std.num.max(level,MANAGE)
+            }
+            "exec" => {
+                if !valid_name(x.target,false) || x.args.is_empty() || x.args.len() > 64 { fail bad }
+                for arg in x.args { if !valid_target(arg) { fail bad } }
+                level = CONSOLE
+            }
+            _ => fail bad
+        }
+    }
+    level
+}
+
+priv fn timed_decode(raw: str) -> Vec<Timetable> fails { Problem } {
+    if raw.is_empty() { return [] }
+    let bad = Problem { message: "Cannot read schedules. Check the settings file." }
+    let plans = std.json.decode<Vec<Timetable>>(raw) ?? fail bad
+    for p in plans {
+        let _ = timed_level(p) ?? fail bad
+        if p.due == 0 || !(try schedule.CronSchedule.parse(p.cron)).is_ok() { fail bad }
+    }
+    plans
+}
+
+priv fn timed_at(plans: Vec<Timetable>, name: str) -> u64 fails { Problem } {
+    for i in 0..plans.len() { if plans[i].name == name { return i } }
+    fail Problem { code: 404, message: "Schedule not found." }
+}
+
+priv fn timed_change(raw: str, action: str, body: str, shell: bool) -> AutomationEdit needs { std.sys.Clock } fails { Problem } {
+    let plans = timed_decode(raw)?
+    if action == "remove" {
+        let i = timed_at(plans,body)?
+        let _ = plans.try_remove(i)
+    } else {
+        let p = std.json.decode<Timetable>(body) ?? fail Problem { code: 400, message: "Expected a schedule with a name, cron and steps." }
+        if timed_level(p)? == CONSOLE && !shell { fail Problem { code: 403, message: "Running a command needs shell access." } }
+        p.retryUntil = 0
+        p.due = timed_next(p.cron,wall_seconds())?
+        if action == "add" {
+            if (try timed_at(plans,p.name)).is_ok() || plans.len() >= 64 { fail Problem { code: 409, message: "Name taken or schedule limit reached." } }
+            plans.push(p)
+        } else {
+            let i = timed_at(plans,p.name)?
+            plans[i] = p
+        }
+    }
+    let after = std.json.encode(plans)
+    if after.len() > 1048576 { fail Problem { code: 413, message: "Too many steps." } }
+    AutomationEdit { before: fingerprint(raw), after }
+}
+
+priv fn timed_log(name: str) -> str {
+    let key = fingerprint(name)
+    let text = "runs-"
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c < 128 && alnum(c,false) { text.push_byte(c) }
+    }
+    std.text.lower(text)
+}
+
+priv fn timed_runs(state: str, name: str) -> Vec<TimedRun> needs { std.sys.Fs } fails { Problem } {
+    let raw = conf_read(state,timed_log(name))?
+    if raw.is_empty() { return [] }
+    std.json.decode<Vec<TimedRun>>(raw) ?? fail Problem { message: "Cannot read recent runs." }
+}
+
+priv fn timed_note(state: str, name: str, at: u64, result: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let key = timed_log(name)
+    let bad = Problem { message: "Cannot lock recent runs." }
+    let lock = std.sys.Fs.try_lock_path("$state/conf/$key.json") ?? fail bad
+    let .Some(held) = move lock else { fail bad }
+    defer std.sys.Fs.Lock.release(move held)
+    let rows = timed_runs(state,name)?
+    rows.push(TimedRun { at, result: result.clone() })
+    while rows.len() > 50 { let _ = rows.try_remove(0) }
+    conf_write(state,key,std.json.encode(rows))?
+}
+
+priv fn timed_list(state: str, plans: Vec<Timetable>, shell: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let out: Vec<TimedView> = []
+    for p in plans {
+        let plan = p.clone()
+        if !shell { for i in 0..plan.steps.len() { plan.steps[i].args = [] } }
+        out.push(TimedView { plan, runs: timed_runs(state,p.name)?, times: timed_times(p.cron)? })
+    }
+    std.json.encode(out)
+}
+
+// Step headers are emitted by our worker; a wait ends at the next step or job exit.
+priv fn timed_waiting(x: Job) -> bool {
+    x.kind == "schedule-run" && x.output.ends_with(": wait\n")
+}
+
+priv fn timed_room(s: Server, name: str) -> bool {
+    let active: u64 = 0
+    let waiting: u64 = 0
+    for job in s.jobs {
+        if job.state != "running" { continue }
+        if job.kind == "schedule-run" && job.target == name { return false }
+        if timed_waiting(job) { waiting += 1 } else { active += 1 }
+    }
+    active < JOB_LIMIT && waiting < 16 && s.running.len()+s.wants.len() < TASK_LIMIT-4
+}
+
+priv fn timed_job(mut s: Server, p: Timetable, by: str, peer: str = "") -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { Problem } {
+    if !timed_room(s,p.name) { return refuse(409,"Schedule already running or no free places.") }
+    start_job(mut s, JobSpec { peer: peer.clone(), kind: "schedule-run", action: "run", target: p.name.clone(), source: "schedule", by: by.clone(), args: ["schedule", "execute"], input: std.json.encode(p) })?
+}
+
+priv fn route_schedules(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Schedules run on this machine only.") }
+    if !req.post && parts.len() == 4 && parts[3] == "status" { return Reply { body: std.json.encode(s.areas.schedules.warning) } }
+    let raw = conf_read(s.settings.state,"schedule")?
+    let shell = may(s,req,CONSOLE)
+    if !req.post && parts.len() == 3 { return Reply { body: timed_list(s.settings.state,timed_decode(raw)?,shell)? } }
+    if !req.post || parts.len() < 4 { return refuse(405,"Choose a schedule action.") }
+    let action = parts[3].clone()
+    if action == "next" && parts.len() == 4 {
+        let expr = std.json.decode<str>(body) ?? return refuse(400,"Enter a cron expression.")
+        return Reply { body: std.json.encode(timed_times(expr)?) }
+    }
+    if action == "run" && parts.len() == 5 {
+        if gate(s,req,ACT) is .Some(no) { return no.clone() }
+        let plans = timed_decode(raw)?
+        let p = plans[timed_at(plans,segment(parts[4],false)?)?].clone()
+        if gate(s,req,timed_level(p)?) is .Some(no) { return no.clone() }
+        return timed_job(mut s,p,req.who.name,req.peer)?
+    }
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    let data = if action == "remove" && parts.len() == 5 { segment(parts[4],false)? }
+        else if (action == "add" || action == "edit") && parts.len() == 4 { body.clone() }
+        else { return refuse(404,"Unknown schedule action.") }
+    let change = timed_change(raw,action,data,shell)?
+    automation_edit(mut s,req,"schedule",action,raw,change.after)?
+}
+
+priv fn timed_tick(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { Problem } {
+    let last = s.areas.schedules.last
+    let raw = conf_read(s.settings.state,"schedule")?
+    let plans = timed_decode(raw)?
+    for i in 0..plans.len() {
+        let p = plans[i].clone()
+        if !p.enabled || p.due > now { continue }
+        let offline = p.retryUntil == 0 && ((last == 0 && p.due < now) || now-p.due > 60)
+        let expired = p.retryUntil != 0 && now >= p.retryUntil
+        let skip = expired || (offline && !p.catchup) || !permitted(s.settings,timed_level(p)?)
+        if !skip && !timed_room(s,p.name) {
+            if p.retryUntil != 0 { continue }
+            plans[i].retryUntil = if offline { now+900 } else { p.due+900 }
+        } else {
+            plans[i].retryUntil = 0
+            plans[i].due = timed_next(p.cron,now)?
+        }
+        // Persist both a backlog deadline and the eventual claim across restarts.
+        let next = std.json.encode(plans)
+        automation_save(s.settings.state,"schedule",AutomationEdit { before: fingerprint(raw), after: next.clone() })?
+        raw = next
+        if plans[i].retryUntil != 0 { continue }
+        if skip { timed_note(s.settings.state,p.name,p.due,"missed")?; continue }
+        let launched = try timed_job(mut s,p,"clock")
+        if launched is .Ok(reply) { if reply.status == "202 Accepted" { continue } }
+        // A detached job from the previous server may still hold its reservation.
+        plans[i] = p.clone()
+        if p.retryUntil == 0 { plans[i].retryUntil = now+900 }
+        let retry = std.json.encode(plans)
+        automation_save(s.settings.state,"schedule",AutomationEdit { before: fingerprint(raw), after: retry.clone() })?
+        raw = retry
+        if launched is .Err(e) { if e.code != 409 { fail e.clone() } }
+    }
+}
+
+priv fn tick_schedules(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } {
+    if (try timed_tick(mut s,now)) is .Err(e) {
+        let message = "Schedules need attention: ${e.message}"
+        if s.areas.schedules.warning.is_empty() { publish(mut s,"events","alert",std.json.encode(message)) }
+        s.areas.schedules.warning = message
+    } else { s.areas.schedules.warning = "" }
+    s.areas.schedules.last = now
+}
+
+priv fn done_schedules(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) {}

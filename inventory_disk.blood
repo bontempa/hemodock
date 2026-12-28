@@ -1,0 +1,130 @@
+/// Disk usage is measured off the request loop. Never use cached measurements for a removal.
+namespace hemodock
+
+@derive(std.Json)
+pub struct DiskItem {
+    pub kind: str
+    pub id: str
+    pub name: str
+    pub bytes: i64
+    pub available: bool
+    pub stack: str = ""
+}
+
+priv fn resource_users(rows: Vec<Record>, kind: str, name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for c in rows {
+        if (kind == "image" && c.image_id == name) || (kind == "volume" && c.mounts.contains(name)) || (kind == "network" && c.nets.contains(name)) {
+            names.push(c.summary.name.clone())
+        }
+    }
+    names
+}
+
+priv fn disk_items(socket: str) -> Vec<DiskItem> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let bytes = resource_request(socket,"/system/df","")?
+    let df = std.json.Cursor.new(bytes)
+    let rows = records(socket)?
+    let list: Vec<DiskItem> = []
+    if df.opt_field("Containers")? is .Some(cursor) {
+        let cs = cursor
+        while cs.next_elem()? is .Some(c) {
+            let id = c.field("Id")?.as_str()?
+            let name = own_name(c,id)?
+            let state = c.str_or("State","")?
+            if !is_container_id(id) || !valid_name(name,false) { continue }
+            let stopped = false
+            for row in rows {
+                if row.id == id && row.summary.name == name && row.summary.state == state && (state == "exited" || state == "created" || state == "dead") { stopped = true }
+            }
+            list.push(DiskItem { kind:"container",id:"container:$id",name,bytes:c.field("SizeRw")?.as_i64()?,available:stopped })
+        }
+    }
+    if df.opt_field("Images")? is .Some(cursor) {
+        let images = cursor
+        while images.next_elem()? is .Some(x) {
+            let id = x.field("Id")?.as_str()?
+            if !image_id(id) { continue }
+            let tags = strings(x,"RepoTags")?
+            let name = if tags.is_empty() { id.clone() } else { std.text.join(tags,", ") }
+            let shared = x.field("SharedSize")?.as_i64()?
+            let size = x.field("Size")?.as_i64()?
+            let unique = if shared >= 0 && size >= shared { size-shared } else { -1 }
+            let unused = x.field("Containers")?.as_i64()? == 0 && resource_users(rows,"image",id).is_empty()
+            list.push(DiskItem { kind:"image",id:"image:$id",name,bytes:unique,available:unused && tags.len() <= 1 })
+        }
+    }
+    if df.opt_field("Volumes")? is .Some(cursor) {
+        let volumes = cursor
+        while volumes.next_elem()? is .Some(v) {
+            let name = v.field("Name")?.as_str()?
+            if !valid_name(name,false) { continue }
+            let .Some(info) = v.opt_field("UsageData")? else { continue }
+            let free = info.field("RefCount")?.as_i64()? == 0 && resource_users(rows,"volume",name).is_empty()
+            let born = v.str_or("CreatedAt","")?
+            list.push(DiskItem { kind:"volume",stack:label(v,"project")? ?? "",id:"volume:$name:$born",name,bytes:info.field("Size")?.as_i64()?,available:free })
+        }
+    }
+    if df.opt_field("BuildCache")? is .Some(cursor) {
+        let cache = cursor
+        while cache.next_elem()? is .Some(x) {
+            let id = x.field("ID")?.as_str()?
+            if !valid_name(id,false) || x.field("InUse")?.as_bool()? { continue }
+            list.push(DiskItem { kind:"cache",id:"cache:$id",name:id,bytes:x.field("Size")?.as_i64()?,available:false })
+        }
+    }
+    let data = engine(socket,"/networks",false)?
+    let nets = std.json.Cursor.new(data)
+    while nets.next_elem()? is .Some(n) {
+        let id = n.field("Id")?.as_str()?
+        let name = n.field("Name")?.as_str()?
+        if !is_container_id(id) || !valid_name(name,false) || name == "host" || name == "none" || name == "bridge" { continue }
+        let free = n.str_or("Scope","")? == "local" && resource_users(rows,"network",name).is_empty()
+        list.push(DiskItem { kind:"network",stack:label(n,"project")? ?? "",id:"network:$id",name,bytes:0,available:free })
+    }
+    list
+}
+
+/// Refresh references and inspect the exact selected identity. Docker also refuses in-use deletion.
+priv fn clean_one(s: Settings, key: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let bad = Problem { message:"That item is no longer eligible. Refresh the list." }
+    let parts = key.split(":")
+    let kind = parts[0].clone()
+    let id = if kind == "volume" { parts[1].clone() } else { key[kind.len()+1..].clone() }
+    let rows = records(s.socket)?
+    let path = if kind == "container" || kind == "image" { "/${kind}s/$id/json" } else { "/${kind}s/$id" }
+    let data = engine(s.socket,path,false) ?? fail bad
+    let row = std.json.Cursor.new(data)
+    let name = row.str_or("Name","") ?? fail bad
+    if kind != "volume" && (row.str_or("Id","") ?? fail bad) != id { fail bad }
+    let args: Vec<str> = [kind.clone(),"rm"]
+    match kind {
+        "container" => {
+            let state = row.field("State") ?? fail bad
+            let status = state.str_or("Status","") ?? fail bad
+            if status != "exited" && status != "created" && status != "dead" { fail bad }
+            if !name.starts_with("/") || resolve(rows,name[1..])? != id { fail bad }
+            for pending in pending_swaps(s.state,s.socket)? {
+                let x = read_swap(s.state,pending)?
+                if x.old == id || x.fresh == id || name == "/${x.stage}" { fail bad }
+            }
+        }
+        "image" => {
+            if !(resource_users(rows,kind,id).is_empty()) || (strings(row,"RepoTags") ?? fail bad).len() > 1 { fail bad }
+            args.push("--no-prune")
+        }
+        "network" => {
+            if !valid_name(name,false) || name == "host" || name == "none" || name == "bridge" || (row.str_or("Scope","") ?? fail bad) != "local" { fail bad }
+            if !resource_users(rows,kind,name).is_empty() { fail bad }
+            if (row.opt_field("Containers") ?? fail bad) is .Some(users) { if !resource_fields(users)?.is_empty() { fail bad } }
+        }
+        "volume" => {
+            let born = row.str_or("CreatedAt","") ?? fail bad
+            if name != id || born.is_empty() || key != "volume:$name:$born" || !resource_users(rows,kind,name).is_empty() { fail bad }
+        }
+        _ => fail bad
+    }
+    args.push("--"); args.push(id.clone())
+    docker_quiet(s.socket,args)?
+    emit("Removed $kind: $id\n")
+}

@@ -1,0 +1,196 @@
+/// The page sends opaque file IDs. Jobs and checks repeat discovery in their own process.
+namespace hemodock
+
+pub struct FilesState { pub results: Vec<FileCheck> = [] }
+pub struct FileCheck { pub key: str, pub at: u64, pub ok: bool, pub message: str }
+
+@derive(std.Json)
+pub struct FileItem { pub id: str, pub name: str }
+
+priv fn file_items(p: FileProject) -> Vec<FileItem> {
+    let out: Vec<FileItem> = []
+    for f in p.files { out.push(FileItem { id: file_digest("${p.dir}/$f"), name: f.clone() }) }
+    out
+}
+
+priv fn file_pick(p: FileProject, id: str) -> str fails { Problem } {
+    for item in file_items(p) { if item.id == id { return item.name.clone() } }
+    fail file_bad()
+}
+
+priv fn file_catalog(s: Settings) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = []
+    let dir = "${s.state}/conf"
+    if std.sys.Fs.exists(dir) ?? fail file_io() {
+        for e in std.sys.Fs.list(dir) ?? fail file_io() {
+            if !e.name.starts_with("files-") || !e.name.ends_with(".json") { continue }
+            let id = e.name[0..e.name.len()-5].clone()
+            let p = std.json.decode<FileProject>(conf_read(s.state,id)?) ?? fail file_io()
+            if valid_name(p.name,true) && file_index(p.name) == id && (!p.managed || p.dir == "${file_root(s)?}/${p.name}") { names.push(p.name.clone()) }
+        }
+    }
+    names
+}
+
+priv fn file_volumes(socket: str, name: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let data = engine(socket,"/volumes",false)?
+    let volumes = resources("volumes",data,[]) ?? fail file_io()
+    let names: Vec<str> = []
+    for v in std.json.decode<Vec<Volume>>(volumes) ?? fail file_io() {
+        if (v.stack ?? "") == name && valid_name(v.name,false) { names.push(v.name.clone()) }
+    }
+    names
+}
+
+// Only the selector and body travel down the private pipe. In particular we never
+// retain the authenticated request or put Compose text in a command line.
+@derive(std.Json)
+pub struct FileLookup {
+    pub name: str
+    pub op: str
+    pub post: bool
+    pub listing: bool
+    pub id: str
+    pub version: str
+    pub body: str
+}
+
+priv fn route_files(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Random } fails { Problem } {
+    if gate(s,req,SEE) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Edit files on the machine running this stack.") }
+    if req.post || parts.len() > 4 {
+        if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+        if parts.len() != 5 { return refuse(404,"Not found.") }
+    }
+    let name = if parts.len() == 3 { "" } else { segment(parts[3],true)? }
+    let op = if parts.len() == 5 { parts[4].clone() } else { "" }
+    if !req.post && op == "result" {
+        let key = req.query.lookup_str("key") ?? ""
+        for item in s.areas.files.results {
+            if item.key == key {
+                if !item.ok { return refuse(422,item.message) }
+                return Reply { body: "{\"ok\":true}" }
+            }
+        }
+        if is_running(s,"files",key) { return Reply { body: "{\"pending\":true}" } }
+        return refuse(404,"Check expired. Try again.")
+    }
+    let query = FileLookup { name: name.clone(), op: op.clone(), post: req.post, listing: parts.len() == 4,
+        id: req.query.lookup_str("id") ?? "", version: req.query.lookup_str("version") ?? "", body: body.clone() }
+    let args: Vec<str> = ["--state",s.settings.state.clone(),"--socket",socket_for(s,req)?]
+    if !s.settings.stacks.is_empty() { args.push("--stacks"); args.push(s.settings.stacks.clone()) }
+    args.push("file"); args.push("preflight")
+    let pending = Pending { op: "files", who: req.who.clone() }
+    if req.post {
+        pending.job = .Some(JobSpec { kind: "stack", action: op, target: name, args: [], input: body.clone(), by: req.who.name.clone(), peer: req.peer.clone() })
+    }
+    park(mut s,pending,args,std.json.encode(query))?
+}
+
+// No writes here. resume_files receives only validated command words for a POST.
+priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Problem, std.json.Bad } {
+    let input = std.sys.Stdio.read_all_bytes(6 * (BODY_LIMIT + HEAD_LIMIT)) ?? fail file_bad()
+    let q = std.json.decode<FileLookup>(input.to_str() ?? fail file_bad()) ?? fail file_bad()
+    let name = q.name.clone()
+    let op = q.op.clone()
+    if !q.post && name.is_empty() { return ReadResult { body: std.json.encode(file_catalog(s)?) } }
+    if !valid_name(name,true) { fail file_bad() }
+    if !q.post && op == "volumes" { return ReadResult { body: std.json.encode(file_volumes(s.socket,name)?) } }
+    let id = q.id.clone()
+    let version = q.version.clone()
+    let create = op == "create" || op == "check-new" || op == "create-deploy"
+    let p = file_project(s,name,create)?
+    if !q.post && q.listing {
+        return ReadResult { body: "{\"files\":${std.json.encode(file_items(p))},\"managed\":${p.managed},\"active\":${p.active},\"external_env\":${file_external(p)}}" }
+    }
+    let file = if create || op == "down" || op == "delete" { "compose.yaml" } else { file_pick(p,id)? }
+    if !q.post {
+        let dir = file_versions_dir(s,p,file)?
+        if op == "versions" { return ReadResult { body: std.json.encode(file_versions(dir)?) } }
+        if op != "show" { fail Problem { code: 405, message: "Use POST for changes." } }
+        let text = ""
+        if version.is_empty() { text = file_read(p.dir,file,!p.configs.contains(file))? }
+        else {
+            if !file_versions(dir)?.contains(version) { fail file_bad() }
+            text = file_read(dir,version,false)?
+        }
+        return ReadResult { body: "{\"text\":${std.json.encode(text)},\"sha\":\"${file_digest(text)}\"}" }
+    }
+    let bytes = std.bytes.of_str(q.body)
+    let data = std.json.Cursor.new(bytes)
+    let verify = data
+    verify.skip_value() ?? fail file_bad()
+    if !verify.at_end() { fail file_bad() }
+    let args: Vec<str> = ["--stacks",file_root(s)?,"file",op.clone(),name.clone()]
+    if op == "delete" {
+        if !p.managed || p.active { fail Problem { code: 409, message: "Only a managed stack that is down can be deleted." } }
+        if data.str_or("confirm","")? != name { fail file_bad() }
+    } else if op == "down" {
+        if data.opt_field("volumes")? is .Some(v) {
+            let names = v.decode<Vec<str>>()?
+            if data.str_or("confirm","")? != "delete" { fail Problem { code: 400, message: "Type delete to confirm volume data loss." } }
+            if names.is_empty() || names != file_volumes(s.socket,name)? { fail Problem { code: 409, message: "Volume list changed. Check it again." } }
+            args.push("--volumes")
+            args.push(file_digest(std.json.encode(names)))
+        }
+        if data.str_or("confirm_invalid","")? == name { args.push("--confirm-invalid") }
+    } else {
+        if !create {
+            let sha = data.str_or("sha","")?
+            if !is_container_id(sha) { fail Problem { code: 400, message: "Reload the file before saving." } }
+            if file_digest(file_read(p.dir,file,!p.configs.contains(file))?) != sha { fail file_changed() }
+            args.push(id.clone())
+            args.push(sha)
+        }
+        if op == "restore" {
+            if !file_versions(file_versions_dir(s,p,file)?)?.contains(version) { fail file_bad() }
+            args.push(version.clone())
+        } else {
+            if !create && op != "save" && op != "deploy" && op != "check" { fail file_bad() }
+            let text = (data.field("text") ?? fail file_bad()).as_str() ?? fail file_bad()
+            if text.len() > FILE_LIMIT { fail file_large() }
+        }
+    }
+    ReadResult { body: std.json.encode(args) }
+}
+
+priv fn file_preflight(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let result = file_lookup(s) catch {
+        Problem { code, message } => ReadResult { code, body: message.clone() }
+        std.json.Bad { .. } => ReadResult { code: 503, body: BAD_REPLY }
+    }
+    emit(std.json.encode(result))
+}
+
+priv fn resume_files(mut s: Server, pending: Pending, read: ReadResult) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    let .Some(job) = pending.job else { return Reply { body: read.body.clone() } }
+    let spec = job.clone()
+    let args = std.json.decode<Vec<str>>(read.body) ?? fail file_io()
+    if args.len() < 5 || args[0] != "--stacks" || args[2] != "file" || args[3] != spec.action || args[4] != spec.target { fail file_io() }
+    let op = spec.action.clone()
+    let input = ""
+    if op != "down" && op != "delete" && op != "restore" {
+        let bytes = std.bytes.of_str(spec.input)
+        input = (std.json.Cursor.new(bytes).field("text") ?? fail file_bad()).as_str() ?? fail file_bad()
+    }
+    if op == "check" || op == "check-new" {
+        let key = random_hex()?
+        let cmd: Vec<str> = ["--state",s.settings.state.clone(),"--socket",s.settings.socket.clone()]
+        for x in args { cmd.push(x.clone()) }
+        want(mut s,TaskSpec { kind: "files", key: key.clone(), args: cmd, input, seconds: 45, limit: 4096 })
+        return Reply { status: "202 Accepted", body: "{\"key\":\"$key\"}" }
+    }
+    spec.args = args
+    spec.input = input
+    start_job(mut s,spec)?
+}
+
+priv fn done_files(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    let message = if output.trim().is_empty() { "Compose did not finish." } else { clean(output.trim(),true) }
+    s.areas.files.results.push(FileCheck { key: spec.key.clone(), at: wall_seconds(), ok, message })
+    if s.areas.files.results.len() > 64 { let _ = s.areas.files.results.try_remove(0) }
+}
+
+priv fn tick_files(mut s: Server, now: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    while !s.areas.files.results.is_empty() && s.areas.files.results[0].at + 90 < now { let _ = s.areas.files.results.try_remove(0) }
+}

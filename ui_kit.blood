@@ -1,0 +1,198 @@
+/// Shared widgets for the feature screens: dialogs, tables, live streams and page headings.
+namespace hemodock
+
+const UI_KIT: str = r##"<style>
+#custom{display:grid;gap:var(--gap)}
+.screen-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.screen-head h2+small{align-self:end}
+.kit{border:0;width:min(560px,100%);max-height:92dvh;overflow:auto}
+.kit::backdrop{background:#05070bb8}
+.kit form{display:grid;gap:14px}
+.kit.wide{width:min(980px,100%)}
+.field{display:grid;gap:5px}
+.field>span{font-weight:550}
+.field input:not([type=checkbox]),.field select,.field textarea{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 11px;font:inherit;color:inherit}
+.field textarea{min-height:110px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical;tab-size:2}
+.field.check{grid-template-columns:auto 1fr;align-items:center;gap:9px}
+.field.check input{width:18px;height:18px;min-height:0;accent-color:var(--blue)}
+.field.check small{grid-column:2}
+.kit .buttons{display:flex;justify-content:flex-end;gap:9px}
+button.danger,button.danger:hover:enabled{background:#5b2430;border-color:#8d3b4a;color:#ffdfe3}
+.kit-toast{position:fixed;left:50%;translate:-50% 0;bottom:calc(24px + var(--nav) + var(--tray) + var(--bottom));z-index:9;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:9px 16px;box-shadow:0 8px 30px #0008}
+.kit-toast.bad{border-color:#8d3b4a;color:var(--red)}
+.kit-table{width:100%;border-collapse:collapse}
+.kit-table :is(th,td){text-align:left;padding:9px 12px;border-top:1px solid var(--divider);vertical-align:middle}
+.kit-table thead th{border-top:0;color:var(--dim);font-weight:550;font-size:12px}
+.kit-table .num{text-align:right}
+.kit-table .actions{justify-content:flex-end}
+.kit-empty{padding:34px 16px;text-align:center;color:var(--dim)}
+.kit-empty button{margin:14px auto 0}
+@media(max-width:800px){.kit-table thead{display:none}.kit-table tr{display:grid;gap:3px;padding:10px 12px;border-top:1px solid var(--divider)}.kit-table td{border:0;padding:0;display:flex;gap:10px;justify-content:space-between;text-align:right}.kit-table td:before{content:attr(data-label);color:var(--dim);text-align:left}.kit-table td:first-child{font-weight:600;text-align:left}.kit-table td:first-child:before,.kit-table td.actions:before{content:none}}
+</style><script>
+(() => {
+  'use strict';
+  const { el, button, text, api } = HD;
+  const kit = {
+    toast(message, bad) {
+      const n = el('div', message, 'kit-toast' + (bad ? ' bad' : ''));
+      n.setAttribute('role', bad ? 'alert' : 'status');
+      (document.querySelector('dialog[open]') || document.body).append(n);
+      setTimeout(() => n.remove(), bad ? 6000 : 2600);
+    },
+    // POST something that starts a job, and show it in the tray.
+    async job(path, body = {}) {
+      const j = await api(path, body);
+      HD.showJob(j);
+      return j;
+    },
+    // Event stream. Handlers: out(Uint8Array), end(code), and any other event by name (parsed JSON).
+    // Returns a function that closes it. Browsers allow about six connections, so close what is not on screen.
+    stream(topic, on) {
+      const s = new EventSource('/api/stream?topic=' + encodeURIComponent(topic));
+      s.addEventListener('out', (e) => on.out?.(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0))));
+      s.addEventListener('end', (e) => {
+        s.close();
+        on.end?.(JSON.parse(e.data).code);
+      });
+      for (const k of Object.keys(on)) if (!['out', 'end', 'error'].includes(k)) s.addEventListener(k, (e) => on[k](JSON.parse(e.data)));
+      s.onerror = () => {
+        if (s.readyState === 2) on.error?.();
+      };
+      return () => s.close();
+    },
+    // fields: {name,label,type,value,options,help,required,placeholder,rows}. type: text, password, number,
+    // textarea, select, checkbox. run(values) may return a promise; a thrown Error stays on the form.
+    dialog({ title, note, fields = [], accept = 'Save', danger, wide, body, run }) {
+      const d = el('dialog', '', 'card kit' + (wide ? ' wide' : '')),
+        form = el('form'),
+        error = el('p'),
+        inputs = {},
+        cancel = button('Cancel', () => d.close()),
+        go = el('button', accept, danger ? 'danger' : 'primary');
+      cancel.type = 'button';
+      error.setAttribute('role', 'alert');
+      const h = el('h2', title);
+      h.id = 'kit-title';
+      d.setAttribute('aria-labelledby', 'kit-title');
+      form.append(h);
+      if (note) form.append(el('p', note, 'dim'));
+      for (const f of fields) {
+        const box = el('label', '', 'field' + (f.type === 'checkbox' ? ' check' : '')),
+          n = el(f.type === 'textarea' ? 'textarea' : f.type === 'select' ? 'select' : 'input');
+        if (f.type === 'select')
+          for (const o of f.options) {
+            const [v, label] = Array.isArray(o) ? o : [o, o],
+              opt = el('option', label);
+            opt.value = v;
+            n.append(opt);
+          }
+        else if (f.type !== 'textarea') n.type = f.type || 'text';
+        n.name = f.name;
+        n.required = !!f.required;
+        if (f.placeholder) n.placeholder = f.placeholder;
+        if (f.rows) n.rows = f.rows;
+        n.spellcheck = false;
+        n.autocomplete = f.type === 'password' ? 'new-password' : 'off';
+        if (f.type === 'checkbox') n.checked = !!f.value;
+        else if (f.value != null) n.value = f.value;
+        inputs[f.name] = n;
+        const label = el('span', f.label);
+        if (f.type === 'checkbox') box.append(n, label);
+        else box.append(label, n);
+        if (f.help) box.append(el('small', f.help));
+        form.append(box);
+      }
+      if (body) form.append(body);
+      const row = el('div', '', 'buttons');
+      row.append(cancel, go);
+      form.append(error, row);
+      d.append(form);
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const v = {};
+        for (const k in inputs) v[k] = inputs[k].type === 'checkbox' ? inputs[k].checked : inputs[k].type === 'number' ? +inputs[k].value : inputs[k].value;
+        go.disabled = true;
+        text(error, '');
+        try {
+          await run(v);
+          d.close();
+        } catch (x) {
+          text(error, x.message || 'Request failed.');
+        } finally {
+          go.disabled = false;
+        }
+      };
+      d.onclose = () => d.remove();
+      document.body.append(d);
+      d.showModal();
+      return { dialog: d, inputs, error, close: () => d.close() };
+    },
+    confirm: (title, note, accept, run) => kit.dialog({ title, note, accept, danger: true, run }),
+    // columns: {title, get(row) -> text or Node, num}. Returns a node with update(rows).
+    table({ columns, rows = [], key = (r) => r.name, empty = 'Nothing here yet.' }) {
+      const box = el('div', '', 'card records'),
+        t = el('table', '', 'kit-table'),
+        tr = el('tr'),
+        none = el('div', empty, 'kit-empty');
+      t.createTHead().append(tr);
+      for (const c of columns) {
+        const th = el('th', c.title, c.num ? 'num' : '');
+        th.scope = 'col';
+        tr.append(th);
+      }
+      const body = t.createTBody();
+      box.append(t, none);
+      box.update = (list) => {
+        t.hidden = !list.length;
+        none.hidden = !!list.length;
+        HD.sync(body, list, key, () => {
+          const r = el('tr');
+          for (const c of columns) {
+            const td = el('td', '', c.num ? 'num' : '');
+            td.dataset.label = c.title;
+            r.append(td);
+          }
+          return r;
+        }, (r, x) => {
+          const stamp = JSON.stringify(x);
+          if (r.stamp === stamp) return;
+          r.stamp = stamp;
+          columns.forEach((c, i) => {
+            const v = c.get(x);
+            r.cells[i].replaceChildren(v instanceof Node ? v : document.createTextNode(v ?? '—'));
+          });
+        });
+      };
+      box.update(rows);
+      return box;
+    },
+    // Heading for a feature screen; returns the row so buttons can be appended.
+    head(root, title, note, ...tools) {
+      const row = el('div', '', 'screen-head');
+      row.append(el('h2', title), el('small', note || '', 'dim'));
+      tools.forEach((b, i) => {
+        if (!i) b.classList.add('push');
+        row.append(b);
+      });
+      root.append(row);
+      return row;
+    }
+  };
+  Object.assign(HD, kit);
+  // One page-wide stream carries job, alert and inventory events to hooks.event listeners: (name, data).
+  let close = null;
+  const names = ['job', 'alert', 'change', 'server'];
+  function listen() {
+    close?.();
+    close = null;
+    if (document.hidden || !HD.signed) return;
+    close = HD.stream('events', Object.fromEntries(names.map((n) => [n, (d) => {
+      if (n === 'job' && d.state !== 'running') HD.refresh();
+      for (const h of HD.hooks.event) h(n, d);
+    }])));
+  }
+  document.addEventListener('visibilitychange', listen);
+  addEventListener('load', () => setTimeout(listen, 1500));
+  HD.listen = listen;
+})();
+</script>"##

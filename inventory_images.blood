@@ -1,0 +1,64 @@
+/// Never forward registry errors, commands or Dockerfile lines to the public job stream.
+namespace hemodock
+
+priv fn image_step(line: str, build: bool) -> str {
+    let words = line.trim().split(" ")
+    if words.len() < 2 { return "" }
+    if build {
+        let label = if words[0] == "Step" { words[1].clone() } else { words[0].clone() }
+        if words[0] != "Step" && !label.starts_with("#") { return "" }
+        if label.len() > 14 { return "" }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if (c < '0' || c > '9') && c != '#' && c != '/' { return "" }
+        }
+        let status = if line.contains(" DONE") { " done" } else if line.contains(" CACHED") { " cached" } else if line.contains(" ERROR") { " failed" } else { "" }
+        return "Build step $label$status\n"
+    }
+    let layer = words[0].clone()
+    if layer.len() != 13 && layer.len() != 12 { return "" }
+    for i in 0..12 {
+        let c = layer.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" }
+    }
+    for step in ["Pulling fs layer","Waiting","Downloading","Verifying Checksum","Download complete","Extracting","Already exists","Pull complete"] {
+        if line.contains(step) { return "${layer[0..12]}: $step\n" }
+    }
+    ""
+}
+
+priv fn image_progress(socket: str, name: str, build: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let args: Vec<str> = if build { ["build","-t",name.clone(),"-"] } else { ["pull","--",name.clone()] }
+    let body = if build { resource_input()? } else { "" }
+    let bad = Problem { message:"Image operation failed. Check the image name, registry sign-in or build instructions." }
+    let cmd = command("docker",args,socket,0,"")
+    let options = std.sys.SpawnOptions { stdin:if build { .Pipe } else { .Null },stdout:.Capture,stderr:.MergeStdout,own_group:true,reset_sigpipe:false,detached:false }
+    let .Ok(child) = try std.sys.spawn_io(cmd,options) else { fail bad }
+    let c = move child
+    let until = std.sys.Clock.now()+3600000000000
+    let sent:u64 = 0
+    let pending = ""
+    let last = ""
+    emit("Working on $name\n")
+    while true {
+        if std.sys.Clock.now() >= until { std.sys.IoChild.abort(move c); fail bad }
+        if sent < body.len() {
+            let n = c.write_some(std.bytes.of_str(body)[sent..]) ?? 0
+            sent += n
+            if sent == body.len() { std.sys.IoChild.close_stdin(mut c) }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = c.read_stdout_within(mut chunk,10000000) ?? continue
+        if n == 0 { break }
+        pending.push(std.text.from_utf8_lossy(chunk.view_of()))
+        while !pending.is_empty() {
+            let i = pending.find("\n") ?? break
+            let step = image_step(pending[0..i],build)
+            if !step.is_empty() && last != step { emit(step); last = step.clone() }
+            pending = pending[i+1..].clone()
+        }
+        if pending.len() > 8192 { pending = "" }
+    }
+    let status = std.sys.IoChild.wait(move c) ?? fail bad
+    if status != .Code(0) || sent != body.len() { fail bad }
+}

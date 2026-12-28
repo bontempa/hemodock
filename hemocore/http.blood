@@ -1,0 +1,24 @@
+namespace hemocore.http
+
+pub struct Reply {
+    pub status: u64
+    pub body: str
+    pub content_type: str = "application/json; charset=utf-8"
+    pub cache_control: str = "no-store"
+}
+
+pub fn json<T: std.Json>(status: u64, value: T) -> Option<Reply> {
+    if status < 200 || status > 599 || status == 204 || status == 205 || status == 304 { return .None }
+    .Some(Reply { status, body: std.json.encode(value) })
+}
+
+pub fn health(ready: bool) -> Reply {
+    if ready { return Reply { status: 200, body: "{\"ok\":true}" } }
+    Reply { status: 503, body: "{\"ok\":false}" }
+}
+
+/// Reject a declared oversized or malformed body before allocation.
+/// The host still enforces streamed bytes and HTTP framing.
+pub fn content_length(raw: str, limit: u64) -> Option<u64> {
+    hemocore.config.bounded(raw, 0, limit)
+}

@@ -1,0 +1,29 @@
+namespace hemodock
+
+test "server connection fields cannot change SSH options or add a forward" {
+    assert ssh_host("lab-2.example.org") && ssh_host("::1")
+    for h in ["-F", "x@evil", "a,b", "bad\nname", "host;id", "*", "a..b", "1.2.3.4:22"] { assert !ssh_host(h) }
+    assert ssh_path("/home/me/.ssh/id_ed25519")
+    for p in ["-o", "../key", "/x/../key", "/x:80", "/x%h", "/x\n", "/a b"] { assert !ssh_path(p) }
+}
+
+test "remote defaults and server identity" {
+    let r = std.json.decode<Remote>(r##"{"name":"lab","user":"test","host":"localhost"}"##)?
+    assert r.enabled && r.port == 22 && r.socket == "/var/run/docker.sock" && r.key.is_empty()
+    assert (try validate_remote(r)).is_ok()
+    r.name = "../lab"
+    assert !(try validate_remote(r)).is_ok()
+}
+
+test "Docker one-shot stats share local sample units" {
+    let data = r##"{"cpu_stats":{"cpu_usage":{"total_usage":123000}},"memory_stats":{"usage":9000,"limit":16384,"stats":{"inactive_file":1000}}}"##
+    let c = counter("id","app",std.bytes.of_str(data))?
+    assert c.usec == 123 && c.memory == 8 && c.limit == .Some(16384)
+}
+
+test "remote stack labels never enable a deploy or open local files" {
+    let c = sample_record()?
+    let groups = remote_stacks([c])
+    assert groups.len() == 1 && groups[0].deploy_blocked == .Some(SSH_DEPLOY)
+    assert groups[0].files.is_empty() && groups[0].directory is .None
+}

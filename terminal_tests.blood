@@ -1,0 +1,54 @@
+namespace hemodock
+
+test "terminal input gap belongs to isolated Esc and cursor reports only" {
+    assert term_gap([27])
+    assert term_gap([27,91,49,59,53,82])
+    assert !term_gap([27,91,65]) && !term_gap([27,120]) && !term_gap([27,79,82])
+}
+
+test "terminal input is canonical and cannot smuggle resize frames" {
+    assert term_frame("AApSMTAgMjAK")? == "KAApSMTAgMjAK\n"
+    assert !(try term_frame("QQ==\nR10 20")).is_ok()
+    assert !term_size(0,24) && !term_size(80,501)
+    assert !term_valid(TermOpen { container: "../name" })
+    assert !term_valid(TermOpen { container: "one", user: "-x" })
+    let opt = std.json.decode<TermOpen>("{\"container\":\"one\"}")?
+    assert term_valid(opt) && opt.cols == 80
+}
+
+test "only the named console owner can subscribe" {
+    let s = Server { settings: Settings { actions: true, shell: true },host: "host",token: "" }
+    s.areas.terminal.sessions.push(TermOwner { topic: "term-a", who: "one" })
+    let req = Request { post: false, path: "/api/stream", who: Who { name: "one", level: CONSOLE } }
+    assert terminal_owner(s,req,"term-a")
+    assert !terminal_owner(s,req,"term-b")
+    req.who.name = "two"
+    assert !terminal_owner(s,req,"term-a")
+    req.who = Who { name: "one", level: SEE }
+    assert !terminal_owner(s,req,"term-a")
+}
+
+test "partial log frames and inclusive timestamp replay" {
+    let r = TermReader { name: "one", id: "test", tty: true }
+    r.buf.push_str("2025-01-01T00:00:01.000000123Z hello")
+    assert term_lines(mut r,false,false,false)?.is_empty()
+    r.buf.push_str(" world\n")
+    assert term_lines(mut r,false,false,false)?.contains("hello world")
+    assert r.last == 1735689601000000123
+    r.skip = r.equal
+    r.buf.push_str("2025-01-01T00:00:01.000000123Z hello world\n2025-01-01T00:00:01.000000123Z another\n")
+    let out = term_lines(mut r,false,false,false)?
+    assert out.contains("another") && !out.contains("hello")
+}
+
+test "live lines arriving out of order are kept, replayed ones are not" {
+    let r = TermReader { name: "one", id: "test", tty: true }
+    r.buf.push_str("2025-01-01T00:00:02Z second\n2025-01-01T00:00:01Z first\n")
+    let out = term_lines(mut r,false,false,false)?
+    assert out.contains("second") && out.contains("first")
+    r.skip = r.equal
+    r.replay = true
+    r.buf.push_str("2025-01-01T00:00:01Z first\n2025-01-01T00:00:02Z second\n2025-01-01T00:00:03Z third\n2025-01-01T00:00:02Z late\n")
+    let again = term_lines(mut r,false,false,false)?
+    assert again.contains("third") && again.contains("late") && !again.contains("first") && !again.contains("second")
+}

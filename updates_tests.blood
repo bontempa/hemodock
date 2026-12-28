@@ -1,0 +1,39 @@
+namespace hemodock
+
+test "update references keep registry ports and reject options and interpolation" {
+    assert update_repo("localhost:5000/a:v2") == "localhost:5000/a"
+    assert update_repo("localhost:5000/a") == "localhost:5000/a"
+    assert update_canonical("docker.io/library/alpine") == update_canonical("alpine")
+    assert update_ref("127.0.0.1:6000/a:latest")
+    for name in ["-x","a b","repo/../x","x;touch","a@b","a$","a\n"] { assert !update_ref(name) }
+    for url in ["javascript:alert(1)","https://u:p@example.org","http://x","https://x?token=bad","https:///oops"] { assert update_link(url).is_empty() }
+    assert update_link("https://example.org/a/b") != ""
+}
+
+test "update rules require local day, half-open hours, age and an eligible tag" {
+    let r = UpdateRow { target: "stack", name: "app", state: "available", first: 1, image: "localhost:5000/a:stable" }
+    let p = UpdatePolicy { name: "stack", days: "Fri", start: 2, end: 5, mode: "auto", wait: 1, skip: "dev,rc*" }
+    assert update_policy_ok(p)
+    assert !update_due(p,r,86400,"Fri",2)
+    assert !update_due(p,r,86401,"Fri",5)
+    assert !update_due(p,r,86401,"Sun",3)
+    assert update_due(p,r,86401,"Fri",2)
+    assert update_skip("app:rc1","dev,rc*") && update_skip("a","latest")
+    r.blocked = true
+    assert !update_due(p,r,86401,"Fri",2)
+    r.label = "off"
+    assert update_policy(UpdateBook { policies: [p.clone()] },r).mode == "off"
+    p.end = 25
+    assert !update_policy_ok(p)
+}
+
+test "update sharing recognizes compose references and live IDs" {
+    let owner = UpdateMember { name: "vpn-app", service: "vpn", container: std.text.repeat("a",64), id: "", image: "" }
+    for input in [r##"{"network_mode":"service:vpn"}"##,r##"{"ipc":"service:vpn"}"##,r##"{"pid":"container:vpn-app"}"##,r##"{"volumes_from":["vpn:ro"]}"##] {
+        assert update_linked(update_refs(std.json.Cursor.new(std.bytes.of_str(input)),false)?,owner)
+    }
+    for input in [r##"{"NetworkMode":"container:aaaaaaaaaaaa"}"##,r##"{"IpcMode":"container:vpn-app"}"##,r##"{"PidMode":"container:aaaaaaaaaaaa"}"##,r##"{"VolumesFrom":["vpn-app:rw"]}"##] {
+        assert update_linked(update_refs(std.json.Cursor.new(std.bytes.of_str(input)),true)?,owner)
+    }
+    assert !update_linked(["container:other","service:vpn-app","container:a"],owner)
+}

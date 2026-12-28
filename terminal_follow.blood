@@ -1,0 +1,184 @@
+/// One independent timestamp cursor and frame buffer per container.
+namespace hemodock
+
+pub struct TermReader {
+    pub name: str
+    pub id: str
+    pub tty: bool
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub last: u64 = 0
+    pub equal: u64 = 0
+    pub skip: u64 = 0
+    /// Set after a reconnect, until the log moves past the last line already shown.
+    pub replay: bool = false
+    pub due: u64 = 0
+    pub active: bool = false
+}
+
+priv fn term_line(mut r: TermReader, line: Line, web: bool, timestamps: bool) -> str {
+    if (try std.time.parse_rfc3339(line.at)) is .Ok(t) {
+        let at = t.ns.to_u64()
+        if r.replay && at < r.last { return "" }
+        if at == r.last && r.skip > 0 { r.skip -= 1; return "" }
+        if at > r.last { r.equal = 0; r.skip = 0; r.replay = false; r.last = at }
+        // Docker may deliver stdout and stderr slightly out of order. Those lines are still shown.
+        if at == r.last { r.equal += 1 }
+    }
+    let stamp = if timestamps { line.at.clone() } else { "" }
+    let msg = clean(line.text,false)
+    if !web { return "${r.name} $stamp $msg\n" }
+    let item: Vec<str> = [r.name.clone(),stamp,msg]
+    "${std.json.encode(item)}\n"
+}
+
+priv fn term_lines(mut r: TermReader, web: bool, timestamps: bool, eof: bool) -> str fails { Problem } {
+    let bad = Problem { message: BAD_REPLY }
+    let lines: Vec<Line> = []
+    let used: u64 = 0
+    let raw = r.buf.view_of()
+    if r.tty {
+        for i in 0..raw.len() { if raw[i] == 10 { used = i+1 } }
+        if eof { used = raw.len() }
+        if used > 0 { lines_of(mut lines,raw[0..used],"out") }
+    } else {
+        while used+8 <= raw.len() {
+            let n: u64 = 0
+            for j in 4..8 { n = n*256+raw[used+j].to_u64() }
+            if n > 1048576 || (raw[used] != 1 && raw[used] != 2) { fail bad }
+            if used+8+n > raw.len() { break }
+            lines_of(mut lines,raw[used+8..used+8+n],"out")
+            used += 8+n
+        }
+    }
+    r.buf.consume(used)
+    if r.buf.len() > 1048584 { fail bad }
+    let out = ""
+    for l in lines { out.push(term_line(mut r,l,web,timestamps)) }
+    out
+}
+
+priv fn term_logs(socket: str, opt: TermFollow, web: bool, mut readers: Vec<TermReader>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let fds: Vec<std.os.Fd> = []
+    defer close_listeners(move fds)
+    let keys: Vec<u64> = []
+    let bad = Problem { message: "could not follow logs" }
+    while true {
+        let busy = false
+        for i in 0..readers.len() {
+            if readers[i].active || readers[i].due > std.sys.Clock.now() { continue }
+            let r = readers[i].clone()
+            let since = if r.last > 0 { r.last/1000000000 } else { opt.since }
+            let tail = if r.last > 0 { "all" } else { "${opt.tail}" }
+            let fd = std.sys.Unix.connect(socket) ?? fail bad
+            let path = "/containers/${r.id}/logs?stdout=1&stderr=1&follow=1&timestamps=1&tail=$tail&since=$since"
+            if !(try term_http(fd,path,"",false,mut readers[i].buf)).is_ok() {
+                std.sys.Net.close_quiet(move fd)
+                fail bad
+            }
+            keys.push(i)
+            fds.push(move fd)
+            readers[i].skip = r.equal
+            readers[i].replay = r.last > 0
+            readers[i].active = true
+        }
+        let k = keys.len()
+        while k > 0 {
+            k -= 1
+            let i = keys[k]
+            let eof = false
+            if (try std.sys.Net.recv_upto(fds[k],mut readers[i].buf,65536)) is .Ok(n) { eof = n == 0; busy = true }
+            else if readers[i].buf.len() == 0 { continue }
+            if readers[i].buf.len() > 0 {
+                let out = term_lines(mut readers[i],web,opt.timestamps,eof)?
+                if !out.is_empty() && !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out)) ?? false) { return }
+            }
+            if eof {
+                readers[i].due = std.sys.Clock.now()+500000000
+                readers[i].active = false
+                readers[i].buf = std.bytes.Bytes.new()
+                let _ = keys.try_remove(k)
+                if fds.try_remove(k) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            }
+        }
+        if !busy { std.sys.Clock.sleep(std.time.Duration { ns: 40000000 }) }
+    }
+}
+
+@derive(std.Json)
+pub struct TermStats {
+    pub time: u64
+    pub incoming: u64 = 0
+    pub outgoing: u64 = 0
+    pub read: u64 = 0
+    pub written: u64 = 0
+    pub processes: Vec<Vec<str>> = []
+}
+
+priv fn term_stats(socket: str, id: str) -> TermStats needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+    let bytes = engine(socket,"/containers/$id/stats?stream=false&one-shot=true",false)?
+    let row = std.json.Cursor.new(bytes)
+    let stats = TermStats { time: std.sys.Clock.now()/1000000 }
+    if row.opt_field("networks")? is .Some(ns) {
+        let nets = ns
+        while nets.next_field()? is .Some(net) {
+            stats.incoming += net.value.u64_or("rx_bytes",0)?
+            stats.outgoing += net.value.u64_or("tx_bytes",0)?
+        }
+    }
+    if row.opt_field("blkio_stats")? is .Some(io) {
+        if io.opt_field("io_service_bytes_recursive")? is .Some(entries) {
+            let items = entries
+            while items.next_elem()? is .Some(item) {
+                let op = std.text.lower(item.str_or("op","")?)
+                if op == "read" { stats.read += item.u64_or("value",0)? }
+                if op == "write" { stats.written += item.u64_or("value",0)? }
+            }
+        }
+    }
+    // Do not expose process arguments: they can contain credentials.
+    let top = engine(socket,"/containers/$id/top?ps_args=-eo%20pid,user,pcpu,rss,comm",false)?
+    let list = std.json.Cursor.new(top).field("Processes")?
+    while list.next_elem()? is .Some(item) {
+        let fields = item.decode<Vec<str>>()?
+        if fields.len() == 5 { stats.processes.push(fields) }
+    }
+    stats
+}
+
+priv fn term_follow(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let bad = Usage { message: "use follow NAME... [--tail 0..5000]" }
+    let opt = TermFollow { containers: [] }
+    let processes = s.rest[0] == "--processes"
+    let web = processes || s.rest[0] == "--live"
+    if web { opt = std.json.decode<TermFollow>(std.sys.Env.var("HEMODOCK_FOLLOW") ?? "") ?? fail bad }
+    else {
+        let i: u64 = 0
+        while i < s.rest.len() {
+            if s.rest[i] == "--tail" {
+                if i+2 != s.rest.len() { fail bad }
+                opt.tail = number(s.rest[i+1])
+                break
+            }
+            opt.containers.push(s.rest[i].clone())
+            i += 1
+        }
+    }
+    if opt.containers.is_empty() || opt.containers.len() > 64 || opt.tail > 5000 { fail bad }
+    for n in opt.containers { if !valid_name(n,false) { fail bad } }
+    let rows = records(s.socket)?
+    let readers: Vec<TermReader> = []
+    for n in opt.containers {
+        let id = resolve(rows,n)?
+        if processes {
+            while true {
+                let sample = term_stats(s.socket,id)?
+                if !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${std.json.encode(sample)}\n")) ?? false) { return }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2000000000 })
+            }
+        }
+        let body = engine(s.socket,"/containers/$id/json",false)?
+        let tty = std.json.Cursor.new(body).field("Config")?.field("Tty")?.as_bool()?
+        readers.push(TermReader { id, name: n.clone(), tty })
+    }
+    term_logs(s.socket,opt,web,mut readers)?
+}

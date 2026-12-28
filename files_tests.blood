@@ -1,0 +1,57 @@
+namespace hemodock
+
+test "file selectors are project-specific and never paths" {
+    let p = FileProject { name: "demo", managed: true, dir: "/demo", configs: ["compose.yaml"], files: ["compose.yaml",".env"] }
+    assert file_pick(p,file_items(p)[1].id)? == ".env"
+    assert !(try file_pick(p,".env")).is_ok()
+    assert file_relative("/demo","/demo/app.env")? == "app.env"
+    for path in ["../outside","/demo2/outside","/dev/null","a/../../file",".","a//b","a\nb"] {
+        assert !(try file_relative("/demo",path)).is_ok()
+    }
+}
+
+test "file environment discovery considers only service env_file paths" {
+    let files: Vec<str> = []
+    file_envs("/demo",r##"services:
+  web:
+    image: test
+    env_file:
+      - ./web.env
+      - path: config/more.env
+        required: false
+  db:
+    env_file: db.env
+    image: test
+x-example:
+  env_file: ignored.env
+"##,mut files,true)?
+    assert files == ["web.env","config/more.env","db.env"]
+    assert !(try file_envs("/demo","services: {db: {env_file: ../private}}",mut files,true)).is_ok()
+}
+test "aliases and merge sequences respect explicit and first-map precedence" {
+    let files: Vec<str> = []
+    file_envs("/demo",r##"x-path: &path one.env
+x-first: &one {env_file: [*path]}
+x-second: &two {env_file: two.env}
+x-merge: &both {<<: [*one, *two]}
+services:
+  a: *both
+  b: {<<: *two, env_file: explicit.env}
+"##,mut files,true)?
+    assert files == ["one.env","explicit.env"]
+    for feature in ["extends","label_file","env_file"] {
+        let source = "x-default: &base {$feature: ../outside}\nservices: {a: {<<: *base}}"
+        assert !(try file_envs("/demo",source,mut files,true)).is_ok()
+    }
+    assert !(try file_envs("/demo","x-base: &b {include: out}\n<<: *b\nservices: {}",mut files,true)).is_ok()
+}
+
+test "fixed deploy diagnoses never copy values from Docker" {
+    let errors = ["port is already allocated","No such image","already in use by container","no space left on device","dependency failed to start"]
+    let expected = ["port","image","name","disk space","unhealthy"]
+    for i in 0..errors.len() {
+        let reason = file_reason("Deployment","web","${errors[i]}: PRIVATE_TOKEN")
+        assert reason.contains("Deployment failed for service web.") && reason.contains(expected[i]) && !reason.contains("PRIVATE_TOKEN")
+    }
+    assert !file_reason("Take down","<bad>","unknown failure").contains("<bad>")
+}

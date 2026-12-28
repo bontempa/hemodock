@@ -1,0 +1,132 @@
+/// Compose's service names and Docker's live namespace references can disagree.
+/// Use the union for admission, and carry immutable member IDs in the confirmation.
+namespace hemodock
+
+@derive(std.Json)
+pub struct UpdateMember {
+    pub name: str
+    pub service: str
+    pub container: str
+    pub id: str
+    pub image: str
+}
+
+pub struct UpdateLinks {
+    pub record: Record
+    pub refs: Vec<str> = []
+    pub image: str
+}
+
+priv fn update_refs(obj: std.json.Cursor, live: bool) -> Vec<str> fails { std.json.Bad } {
+    let refs: Vec<str> = []
+    let keys: Vec<str> = if live { ["NetworkMode","IpcMode","PidMode"] } else { ["network_mode","ipc","pid"] }
+    for key in keys {
+        let mode = obj.str_or(key,"")?
+        if mode.starts_with("container:") || (!live && mode.starts_with("service:")) { refs.push(mode.clone()) }
+    }
+    if obj.opt_field(if live { "VolumesFrom" } else { "volumes_from" })? is .Some(list) {
+        for v in list.decode<Vec<str>>()? {
+            let name = if v.ends_with(":ro") || v.ends_with(":rw") { v[0..v.len()-3].clone() } else { v.clone() }
+            if name.starts_with("container:") || name.starts_with("service:") { refs.push(name.clone()) }
+            else if live { refs.push("container:$name") } else { refs.push("service:$name") }
+        }
+    }
+    refs
+}
+
+priv fn update_linked(refs: Vec<str>, owner: UpdateMember) -> bool {
+    for ref in refs {
+        if ref == "service:${owner.service}" || ref == "container:${owner.name}" || ref == "container:/${owner.name}" { return true }
+        if ref.starts_with("container:") && ref.len() >= 22 && owner.container.starts_with(ref[10..]) { return true }
+    }
+    false
+}
+
+priv fn update_member(row: UpdateRow) -> UpdateMember {
+    UpdateMember { name: row.name.clone(), service: row.service.clone(), container: row.container.clone(), id: row.id.clone(), image: row.image.clone() }
+}
+
+priv fn update_validate_service(svc: std.json.Cursor, member: UpdateMember) fails { Problem } {
+    let bad = Problem { message: "Service ${member.name} changed or uses a build. Review it before deploying." }
+    if (svc.str_or("image","") ?? fail bad) != member.image || (svc.opt_field("build") ?? fail bad) is .Some(_) || (svc.u64_or("scale",1) ?? fail bad) != 1 { fail bad }
+    if (svc.str_or("container_name",member.name) ?? fail bad) != member.name { fail bad }
+    if (svc.opt_field("deploy") ?? fail bad) is .Some(deploy) { if (deploy.u64_or("replicas",1) ?? fail bad) != 1 { fail bad } }
+}
+
+priv fn update_plan(s: Settings, row: UpdateRow, rows: Vec<Record>, args: Vec<str>) -> Vec<UpdateMember> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let bad = Problem { message: "Cannot verify shared container resources. Check again." }
+    let text = r##"{"services":{}}"##
+    if row.stack {
+        let check = args.clone()
+        check.push("config"); check.push("--format"); check.push("json")
+        text = update_run(s,check,30)?
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let services = root.field("services") ?? fail bad
+    if row.stack { update_validate_service(services.field(row.service) ?? fail bad,update_member(row))? }
+    let links: Vec<UpdateLinks> = []
+    for c in rows {
+        if c.id == row.container || c.summary.state != "running" { continue }
+        let reply = try engine(s.socket,"/containers/${c.id}/json",false)
+        let .Ok(bytes) = reply else {
+            // A short-lived unrelated job may have exited since the listing.
+            for fresh in records(s.socket)? { if fresh.id == c.id && fresh.summary.state == "running" { fail bad } }
+            continue
+        }
+        let item = std.json.Cursor.new(bytes)
+        if (item.str_or("Id","") ?? fail bad) != c.id { fail bad }
+        let host = item.field("HostConfig") ?? fail bad
+        let refs = update_refs(host,true) ?? fail bad
+        if row.stack && belongs(c,row.target) {
+            if (services.opt_field(c.summary.service ?? "") ?? fail bad) is .Some(svc) {
+                for ref in update_refs(svc,false) ?? fail bad { refs.push(ref.clone()) }
+            }
+        }
+        if refs.is_empty() { continue }
+        let cfg = item.field("Config") ?? fail bad
+        links.push(UpdateLinks { record: c.clone(), refs, image: cfg.str_or("Image","") ?? fail bad })
+    }
+    let group: Vec<UpdateMember> = [update_member(row)]
+    let seen: Vec<str> = [row.container.clone()]
+    let outside = ""
+    let i: u64 = 0
+    while i < group.len() {
+        for x in links {
+            let c = x.record
+            if seen.contains(c.id) || !update_linked(x.refs,group[i]) { continue }
+            seen.push(c.id.clone())
+            if !row.stack || !belongs(c,row.target) {
+                outside.push(" ${clean(c.summary.name,false)}")
+                continue
+            }
+            let service = (c.summary.service ?? "").clone()
+            if !valid_name(service,false) || !valid_name(c.summary.name,false) || !update_digest(c.image_id) { fail bad }
+            for other in rows {
+                if other.id != c.id && belongs(other,row.target) && (other.summary.service ?? "") == service { fail bad }
+            }
+            let parts = x.image.split("@")
+            if !update_ref(parts[0]) || parts.len() > 2 || (parts.len() == 2 && !update_digest(parts[1])) { fail bad }
+            let member = UpdateMember { name: c.summary.name.clone(), container: c.id.clone(), id: c.image_id.clone(), service, image: x.image.clone() }
+            let svc = services.field(member.service) ?? fail bad
+            update_validate_service(svc,member)?
+            // An immutable ID in the source would point to a deleted namespace after recreation.
+            for ref in update_refs(svc,false) ?? fail bad {
+                if ref.starts_with("container:") && ref.len() >= 22 && group[i].container.starts_with(ref[10..]) { fail Problem { message: "Use a service name instead of a fixed container ID for ${member.name}." } }
+            }
+            group.push(member)
+        }
+        i += 1
+    }
+    if !outside.is_empty() { fail Problem { message: "Cannot restart ${row.name}. Containers outside the stack share its resources:$outside" } }
+    group[1..].to_vec()
+}
+
+priv fn update_names(rows: Vec<UpdateRow>) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in rows {
+        if !names.contains(row.name) { names.push(row.name.clone()) }
+        for x in row.dependents { if !names.contains(x.name) { names.push(x.name.clone()) } }
+    }
+    names
+}
+
