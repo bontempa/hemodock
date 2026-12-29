@@ -2,6 +2,10 @@
 
 Use **Create** with a local image. Pull it first if necessary. Check the command, user, environment, ports, restart policy, mounts and resource limits. Creation starts the container. A start failure triggers an attempt to remove it. Host mounts, devices, added capabilities and privileged mode can expose the host.
 
+## Filter container logs
+
+Open a container’s **Logs** tab and choose **stdout** or **stderr** from **All streams**. The stream filter and text search work together on the loaded lines, even when **Follow** is off. Copy and download include only the visible lines. To look further back, increase **Log lines**. A container with a TTY combines both streams, so its output appears under **stdout**.
+
 ## Change a container
 
 Use the [stack editor](stacks.md) for Compose containers. For a standalone container, **Edit and recreate** replaces the container, not just its settings. The editor can display environment values. Keep the page private.

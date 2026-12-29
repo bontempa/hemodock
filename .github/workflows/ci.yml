@@ -76,7 +76,7 @@ jobs:
           cmp LICENSE "$unpack/LICENSE"
           (cd "$unpack" && ./hemodock --version | grep -Fx "hemodock $version")
           echo "BINARY=$unpack/hemodock" >> "$GITHUB_ENV"
-      - name: Install Playwright Chromium for the search fixture
+      - name: Install Playwright Chromium for browser fixtures
         if: matrix.target == 'linux-x86_64'
         run: |
           npm install --prefix "$RUNNER_TEMP/ui" --no-audit --no-fund playwright@1.56.1
@@ -92,6 +92,9 @@ jobs:
           python3 tests/integrations.py "$BINARY"
           python3 tests/lan.py "$BINARY"
           python3 tests/hostile.py "$BINARY"
+      - name: Verify theme and log filters in Chromium
+        if: matrix.target == 'linux-x86_64'
+        run: node tests/theme-logs.cjs "$BINARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hemodock-${{ matrix.target }}

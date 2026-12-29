@@ -2,8 +2,12 @@
 namespace hemodock
 
 priv fn page() -> str {
-    let body = SHELL.clone()
+    let body = HEAD.clone()
+    body.push(hemocore.ui.STYLE)
+    body.push(hemocore.ui.SCRIPT)
     body.push(STYLE)
+    body.push(SHELL)
+    body.push("<script>Hemo.theme(document.getElementById(\"theme\"))</script>")
     body.push(SCRIPT)
     body.push(UI_KIT)
     body.push(UI_FILES)
@@ -21,10 +25,12 @@ priv fn page() -> str {
     body
 }
 
-const SHELL: str = r##"<!doctype html>
+const HEAD: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0c0e12"><title>hemodock</title><link id="favicon" rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vZG9jayI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJoZW1vZG9jay1nIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agc3RvcC1jb2xvcj0iI2E4NzlmZiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzU0MjZkOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSJ1cmwoI2hlbW9kb2NrLWcpIi8+PGcgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIuNDIiPjxyZWN0IHg9IjEyIiB5PSIxMiIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjEyIiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjM0IiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjwvZz48cGF0aCBmaWxsPSIjZmZmIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDQzIDIxKSByb3RhdGUoMCkiIGQ9Ik0wIC05LjVINy40MVE5LjUgLTkuNSA5LjUgLTcuNDFWMEE5LjUgOS41IDAgMSAxIDAgLTkuNVoiLz48L3N2Zz4=">
-</head><body>
+<meta name="theme-color" content="#101319"><title>hemodock</title><link id="favicon" rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vZG9jayI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJoZW1vZG9jay1nIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agc3RvcC1jb2xvcj0iI2E4NzlmZiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzU0MjZkOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSJ1cmwoI2hlbW9kb2NrLWcpIi8+PGcgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIuNDIiPjxyZWN0IHg9IjEyIiB5PSIxMiIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjEyIiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjM0IiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjwvZz48cGF0aCBmaWxsPSIjZmZmIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDQzIDIxKSByb3RhdGUoMCkiIGQ9Ik0wIC05LjVINy40MVE5LjUgLTkuNSA5LjUgLTcuNDFWMEE5LjUgOS41IDAgMSAxIDAgLTkuNVoiLz48L3N2Zz4=">
+"##
+
+const SHELL: str = r##"</head><body>
 <noscript>Turn on JavaScript to use hemodock.</noscript>
 <div id="harbour"><svg class="scene" aria-hidden="true" viewBox="0 0 480 210" preserveAspectRatio="none">
 <defs>
@@ -58,7 +64,7 @@ const SHELL: str = r##"<!doctype html>
 <p role="alert" id="denied"></p><button id="submit" class="primary">Sign in</button></form></section>
 <div id="app"><a id="skip" href="#main">Skip to content</a>
 <header><div class="wrap row"><h1 class="brand" translate="no">hemodock</h1><nav aria-label="Views" id="views"></nav><button id="more" aria-expanded="false" aria-controls="moreList" hidden></button><div id="moreList" class="card" hidden></div>
-<span id="state" role="status" class="push dim">Connecting…</span><button id="reload"></button><button id="logout" hidden></button></div></header>
+<span id="state" role="status" class="push dim">Connecting…</span><button id="reload"></button><button type="button" id="theme" aria-label="Theme"></button><button id="logout" hidden></button></div></header>
 <main class="wrap" tabindex="-1" id="main">
 <p class="notice" role="alert" id="offline"></p><p class="notice dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
 <p class="notice" role="alert" id="error"></p>
@@ -80,6 +86,7 @@ const SHELL: str = r##"<!doctype html>
 <section id="tabBody" hidden></section>
 <section id="facts" hidden><p role="alert" id="detailError"></p><div id="fields"></div></section>
 <section id="reader"><div class="row logbar"><label class="entry"><input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
+<select id="logStream" aria-label="Log stream"><option value="">All streams</option><option value="out" translate="no">stdout</option><option value="err" translate="no">stderr</option></select>
 <select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select>
 <label class="row"><input type="checkbox" id="auto" checked>Follow</label><button id="wrap" aria-pressed="true"></button><button id="refresh"></button><button id="copy"></button><button id="download"></button></div>
 <p id="logError" role="alert"></p><pre id="logs" tabindex="0" aria-label="Container logs"></pre><button id="jump" class="primary" hidden>Jump to latest</button></section>

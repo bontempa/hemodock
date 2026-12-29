@@ -187,7 +187,7 @@ const SCRIPT: str = r##"<script>
     $('gate').prepend($('harbour'));
     $('gate').hidden = false;
     text($('denied'), message);
-    filter.value = $('token').value = $('query').value = '';
+    filter.value = $('token').value = $('query').value = $('logStream').value = '';
     chip = 0;
     $('token').type = 'password';
     text($('reveal'), 'Show');
@@ -1415,6 +1415,7 @@ const SCRIPT: str = r##"<script>
       $('avatar').stamp = null;
       $('auto').checked = true;
       $('query').value = '';
+      $('logStream').value = '';
       pause(false);
       text($('fields'), 'Loading…');
       text(logs, 'Loading…');
@@ -1557,18 +1558,23 @@ const SCRIPT: str = r##"<script>
   });
   function drawLogs() {
     const q = $('query').value,
+      channel = $('logStream').value,
+      pool = channel ? entries.filter((line) => line.stream === channel) : entries,
       re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
     let count = 0;
     visible = q
-      ? entries.filter((l) => {
+      ? pool.filter((l) => {
           const matches = l.text.match(re);
           count += matches?.length || 0;
           return !!matches;
         })
-      : entries;
-    text($('count'), q ? fmt(count) + (count === 1 ? ' match' : ' matches') : '');
+      : pool;
+    const summary = q ? fmt(count) + (count === 1 ? ' match' : ' matches')
+      : channel ? `${fmt(visible.length)} of ${fmt(entries.length)} lines` : '';
+    text($('count'), summary);
     if (!visible.length) {
-      text(logs, q ? 'No matches.' : 'No log lines.');
+      const empty = channel ? `No ${channel === 'err' ? 'stderr' : 'stdout'} lines in this log window.` : 'No log lines.';
+      text(logs, q ? 'No matches.' : empty);
       return;
     }
     if (logs.firstChild?.nodeType === 3) logs.replaceChildren();
@@ -1612,6 +1618,7 @@ const SCRIPT: str = r##"<script>
     if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
   }
   $('query').oninput = drawLogs;
+  $('logStream').onchange = drawLogs;
   async function loadLogs(auto = false) {
     if (
       !inspect.open ||

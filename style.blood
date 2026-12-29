@@ -1,33 +1,13 @@
-/// Dark layout, responsive inventory and inspection surfaces.
+/// Themed layout, responsive inventory and inspection surfaces.
 namespace hemodock
 
 const STYLE: str = r##"<style>
-/* Shared scale and controls */
-:root{color-scheme:dark;--bg:#0c0e12;--card:#16191f;--raised:#20242c;--line:#303540;--divider:#292e37;--text:#edf2fb;--muted:#b1b8c6;--dim:#9ea8ba;--blue:#98b6ff;--purple:#ac9bf9;--cyan:#82c9f9;--green:#56d7ad;--red:#ff868d;--orange:#ffc074;--gap:18px;--edge:clamp(16px,1.5vw,26px);--pad:20px;--radius:18px;--nav:0px;--tray:0px;--bottom:env(safe-area-inset-bottom)}
-*{box-sizing:border-box;min-width:0}
-[hidden]{display:none!important}
-html{background:var(--bg);scroll-padding:84px 0 calc(15px + var(--nav) + var(--tray) + var(--bottom));-webkit-text-size-adjust:100%}
-body{margin:0;color:var(--text);font:13px/1.42 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
-::selection{background:#3d5388;color:white}
-:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-h1,h2,h3,p,pre,dl,dd{margin:0}
-h1,h2,h3{letter-spacing:-.03em;line-height:1.25;text-wrap:balance}
-h1{font-size:21px}
-h2{font-size:19px}
-h3{font-size:16px}
-small{font-size:12px;font-weight:400;letter-spacing:0}
-a,button,input,select,label{touch-action:manipulation;-webkit-tap-highlight-color:#98b6ff24}
-a{color:inherit;text-decoration:none}
-button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:9px;max-width:100%;padding:6px 12px;min-height:36px}
-button,select,label{cursor:pointer}
-button,.row,.member,.entry,.brand,.port,.actions{display:flex;align-items:center;gap:8px}
+/* Dock layout uses the shared theme tokens and control defaults. */
+.row,.member,.entry,.brand,.port,.actions{display:flex;align-items:center;gap:8px}
 .row{flex-wrap:wrap}
-button{justify-content:center;font-weight:530}
-button:hover:enabled,select:hover,.entry:hover{background:var(--raised);border-color:#556070}
-a:hover{color:var(--blue)}
-button:disabled{cursor:not-allowed;color:var(--dim)}
+.entry:hover{background:var(--raised);border-color:color-mix(in srgb,var(--line) 60%,var(--dim))}
 .push,.actions{margin-left:auto}
-.primary,button.primary:hover:enabled{background:var(--blue);color:#101623;border-color:transparent;font-weight:650}
+.primary,button.primary:hover:enabled{background:var(--blue);color:var(--on-blue);border-color:transparent;font-weight:650}
 .primary:hover:enabled{filter:brightness(1.1)}
 .primary:disabled{background:transparent;color:var(--dim);border-color:var(--line)}
 .tool{padding:0;min-width:36px;color:var(--muted)}
@@ -36,7 +16,6 @@ button:disabled{cursor:not-allowed;color:var(--dim)}
 .entry:focus-within{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
 .entry input:focus-visible{outline:2px solid transparent}
 .entry input{padding:0 8px;flex:1;height:38px;border:none;background:none;color:var(--text)}
-input::placeholder{color:var(--muted)}
 kbd{font:11px system-ui;padding:0 5px;border:1px solid var(--divider);border-radius:4px}
 .glyph{width:17px;height:17px;flex:none;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
 h2 .glyph,h3 .glyph{color:var(--blue)}
@@ -51,10 +30,10 @@ h2 .glyph,h3 .glyph{color:var(--blue)}
 /* Navigation and overview */
 #skip{position:fixed;left:10px;top:-100px;background:var(--raised);z-index:8;padding:12px}
 #skip:focus{top:8px}
-header{position:sticky;top:0;z-index:4;background:#101217f5;border-bottom:1px solid var(--divider);backdrop-filter:blur(18px);padding-top:env(safe-area-inset-top)}
+header{position:sticky;top:0;z-index:4;background:color-mix(in srgb,var(--sink) 96%,transparent);border-bottom:1px solid var(--divider);backdrop-filter:blur(18px);padding-top:env(safe-area-inset-top)}
 .wrap{max-width:1680px;margin:auto;padding-inline:max(var(--edge),env(safe-area-inset-left)) max(var(--edge),env(safe-area-inset-right))}
 header .row{height:66px;flex-wrap:nowrap;gap:10px}
-header .tool{width:42px;height:42px}
+header :is(.tool,.hc-tool){flex:none;width:42px;height:42px}
 #state{color:var(--text);margin-right:4px}
 #state.ok:before,.clear h2 .glyph{color:var(--green)}
 #state.warn:before{color:var(--orange)}
@@ -66,7 +45,7 @@ nav a[aria-current]:after,.tabs [aria-pressed=true]:after{content:"";position:ab
 nav a[aria-current] small{color:var(--blue)}
 #more{align-self:center;margin-left:clamp(8px,1.4vw,24px);background:none;border-color:transparent;color:var(--muted);font-weight:540}
 #more.on{color:var(--blue)}
-#moreList{position:absolute;z-index:6;top:calc(100% + 6px);left:clamp(16px,30vw,520px);display:grid;grid-template-columns:repeat(2,minmax(150px,1fr));gap:4px;padding:8px;box-shadow:0 12px 40px #000a}
+#moreList{position:absolute;z-index:6;top:calc(100% + 6px);left:clamp(16px,30vw,520px);display:grid;grid-template-columns:repeat(2,minmax(150px,1fr));gap:4px;padding:8px;box-shadow:var(--shadow)}
 #moreList[hidden]{display:none}
 #moreList a{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:9px;color:var(--text)}
 #moreList a:is(:hover,[aria-current]){background:var(--raised)}
@@ -86,7 +65,7 @@ main{padding-block:var(--edge) calc(32px + var(--nav) + var(--tray) + var(--bott
 .metric .glyph{color:var(--color)}
 .metric strong{font-size:24px;font-weight:590;letter-spacing:-.04em}
 .metric>div.row{align-items:baseline;gap:2px 8px}
-.plot{background:linear-gradient(var(--divider),var(--divider)) center/100% 1px no-repeat,#101319;border-radius:10px;border:1px solid var(--divider);padding:7px;flex:1;min-height:76px;position:relative;color:var(--color)}
+.plot{background:linear-gradient(var(--divider),var(--divider)) center/100% 1px no-repeat,var(--sink);border-radius:10px;border:1px solid var(--divider);padding:7px;flex:1;min-height:76px;position:relative;color:var(--color)}
 .plot svg{position:absolute;inset:7px;width:calc(100% - 14px);height:calc(100% - 14px)}
 .point:after{content:"";position:absolute;inset:4px auto 4px var(--at);border-left:1px dashed currentColor}
 .stale :is(.metric,#attention,#list,#chips){opacity:.6}
@@ -151,7 +130,7 @@ a.port:hover{color:var(--text)}
 /* Inventory */
 #chips{margin:0 0 14px}
 #chips button{border-radius:20px;color:var(--muted)}
-#chips [aria-pressed=true],.logbar [aria-pressed=true]{background:#202c46;border-color:#425379;color:var(--blue)}
+#chips [aria-pressed=true],.logbar [aria-pressed=true]{background:var(--tint);border-color:color-mix(in srgb,var(--blue) 40%,var(--line));color:var(--blue)}
 .records{padding-block:5px}
 .records table{border-collapse:collapse;width:100%;table-layout:fixed;text-align:left}
 th,td{padding:10px 8px}
@@ -160,7 +139,7 @@ td{height:53px;border-top:1px solid var(--divider)}
 td:first-child{font-weight:540}
 th:first-child,td:first-child{padding-left:0;width:38%}
 th:last-child,td:last-child{padding-right:0;text-align:right}
-tr:hover td,.line:hover{background:#ffffff03}
+tr:hover td,.line:hover{background:color-mix(in srgb,var(--text) 3%,transparent)}
 th button{border:none;background:none;padding:0}
 th[aria-sort] button{color:var(--blue)}
 th[aria-sort] button:after{content:"↓"}
@@ -179,9 +158,8 @@ th[aria-sort=ascending] button:after{content:"↑"}
 .skeleton,.loading>*{background:var(--card);border-radius:var(--radius)}
 .skeleton{height:350px;background:repeating-linear-gradient(var(--card) 0 74px,var(--bg) 74px 90px)}
 /* Dialogs, logs and tray */
-html:has(dialog[open]){overflow:hidden}
 dialog{overscroll-behavior:contain;scroll-padding:10px 0 calc(var(--tray) + 12px)}
-dialog::backdrop{background:#05080fcc}
+dialog::backdrop{background:rgb(0 0 0 / 75%)}
 #ask{width:min(440px,94vw)}
 #ask p{margin-block:16px}
 #ask ul{padding-left:20px;color:var(--muted);max-height:34dvh;overflow:auto}
@@ -211,6 +189,10 @@ pre{background:var(--bg);white-space:pre-wrap;font:12px/1.65 ui-monospace,monosp
 #logs time,#logs b{margin-right:10px;color:var(--dim);font-weight:400}
 #logs .hot b{color:var(--red)}
 #logs mark{background:var(--orange);color:var(--bg)}
+/* Keep the terminal's ANSI canvas dark while theming the plain log viewer. */
+#tabBody .hd-vt{color-scheme:dark}
+#tabBody .hd-log{background:var(--sink);color:var(--text)}
+#tabBody .hd-console button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
 #jump,.toast{position:absolute;bottom:12px;left:50%;transform:translateX(-50%)}
 .toast{position:fixed;bottom:32px;background:var(--raised);padding:8px 14px;border-radius:8px}
 #fields h3{margin:20px 0 10px}
@@ -219,7 +201,7 @@ dd{white-space:pre-wrap;display:flex;gap:8px;align-items:center}
 dd button{margin-left:auto}
 #fields ul{padding:0;list-style:none}
 #fields li{padding:6px 0;border-bottom:1px solid var(--divider)}
-#job{position:fixed;z-index:3;right:var(--edge);bottom:calc(var(--nav) + var(--bottom) + 12px);width:min(480px,100% - 2 * var(--edge));box-shadow:0 8px 36px #0009;background:#1b2029;border-color:#465266}
+#job{position:fixed;z-index:3;right:var(--edge);bottom:calc(var(--nav) + var(--bottom) + 12px);width:min(480px,100% - 2 * var(--edge));box-shadow:var(--shadow);background:var(--raised);border-color:var(--line)}
 #inspect #job{bottom:calc(var(--bottom) + 12px)}
 #result{color:var(--green);flex:1}
 .running #result{color:var(--blue)}
@@ -231,7 +213,7 @@ dd button{margin-left:auto}
 #gate #harbour:before{content:"";position:absolute;inset:0;background:radial-gradient(1px 1px at 17px 61px,#ffffff88,transparent),radial-gradient(1px 1px at 165px 16px,#ffffffad,transparent),radial-gradient(1.5px 1.5px at 70px 123px,#ffffff77,transparent);background-size:235px 131px,341px 215px,285px 304px}
 #gate #harbour:after{content:"";position:absolute;inset:0;background:linear-gradient(#060a1812,#060a182b)}
 #gate .scene{min-width:900px;mask-image:linear-gradient(transparent,#000 14%);left:50%;transform:translateX(-50%);height:min(88vh,54vw);min-height:480px;top:auto;bottom:0}
-#login{width:min(360px,100%);box-shadow:0 25px 70px #05091599;padding:26px}
+#login{width:min(360px,100%);box-shadow:var(--shadow);padding:26px}
 #login label{display:block;margin:20px 0 7px}
 #login .entry{padding:3px;background:var(--bg)}
 #submit{width:100%;margin-top:18px;min-height:42px}
@@ -240,7 +222,7 @@ dd button{margin-left:auto}
 @media(pointer:fine){html{overscroll-behavior:none}}
 @media(max-width:1200px){:root{--pad:15px;--gap:13px}
 .line{grid-template-columns:1fr 85px 49px 73px 48px 23px;gap:6px}
-nav{font-size:12px;gap:13px}
+nav{font-size:12px;gap:13px;margin-left:clamp(6px,1.5vw,16px)}
 #overview{grid-template-columns:1.44fr 1fr 1fr 1.12fr}
 #overview h2:not(#host){font-size:16px}
 .metric strong{font-size:21px}
@@ -266,18 +248,18 @@ button,.tool,.port,th button{min-width:42px}
 @media(max-width:800px){
  :root{--nav:60px;--edge:10px;--pad:14px;--radius:12px;--gap:10px}
 input,select{font-size:16px}
-header{backdrop-filter:none;background:#101217}
+header{backdrop-filter:none;background:var(--sink)}
 header .row{height:53px}
 .brand{gap:6px}
 .brand img{width:24px;height:24px}
 #state{margin-right:2px;font-size:12px}
- nav{position:fixed;inset:auto 0 0;height:calc(var(--nav) + var(--bottom));padding:0 env(safe-area-inset-right) var(--bottom) env(safe-area-inset-left);background:#101217fa;backdrop-filter:blur(16px);margin:0;border-top:1px solid var(--line);gap:0;justify-content:space-evenly}
+ nav{position:fixed;inset:auto 0 0;height:calc(var(--nav) + var(--bottom));padding:0 env(safe-area-inset-right) var(--bottom) env(safe-area-inset-left);background:color-mix(in srgb,var(--sink) 98%,transparent);backdrop-filter:blur(16px);margin:0;border-top:1px solid var(--line);gap:0;justify-content:space-evenly}
 nav a{flex-direction:column;gap:5px;justify-content:center;font-size:clamp(9px,2.7vw,12px);flex:1}
 nav .glyph{display:block;width:20px;height:20px}
 nav a[aria-current]{color:var(--blue)}
 nav a[aria-current]:after{top:-1px;bottom:auto}
 nav{right:14%}
-#more{position:fixed;z-index:2;right:env(safe-area-inset-right);bottom:var(--bottom);width:14%;height:var(--nav);margin:0;padding:0;flex-direction:column;gap:5px;justify-content:center;font-size:clamp(9px,2.7vw,12px);border-radius:0;background:#101217fa;border-top:1px solid var(--line)}
+#more{position:fixed;z-index:2;right:env(safe-area-inset-right);bottom:var(--bottom);width:14%;height:var(--nav);margin:0;padding:0;flex-direction:column;gap:5px;justify-content:center;font-size:clamp(9px,2.7vw,12px);border-radius:0;background:color-mix(in srgb,var(--sink) 98%,transparent);border-top:1px solid var(--line)}
 #more .glyph{width:20px;height:20px}
 #moreList{position:fixed;inset:auto var(--edge) calc(var(--nav) + var(--bottom) + 8px)}
  #machine,#attention{grid-column:1/-1}
@@ -379,7 +361,12 @@ dl{grid-template-columns:76px 1fr}
 #attention h2 .glyph{display:none}
 #signals{gap:4px 9px}
 #signals a{gap:6px}}
-@media(max-width:370px){#overview .metric{padding:9px}
+@media(max-width:370px){header .row{gap:4px}
+header .brand{font-size:14px;gap:4px}
+header .brand img{width:20px;height:20px}
+#state{font-size:11px;margin-right:0}
+#state:before{display:none}
+#overview .metric{padding:9px}
 .metric h2 .glyph,.metrics .glyph,.stack>div.row>.tile{display:none}
 .line{grid-template-columns:1fr 44px 61px 42px}
 .stack .meta h3{font-size:13px}
