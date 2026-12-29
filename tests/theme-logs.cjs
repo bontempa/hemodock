@@ -145,6 +145,8 @@ async function run() {
         assert.deepEqual(problems, [], `${rendered} at ${width}px`);
       }
       await page.locator('#views a[href="#containers"]').click();
+      // Overview also links to this container. Wait for hashchange to reset the old filter first.
+      await page.locator('#views a[href="#containers"][aria-current="page"]').waitFor({ state: 'attached' });
       await page.getByRole('link', { name: names[0], exact: true }).waitFor();
       await page.locator('#filter').fill('fictional draft');
       for (let i = 0; i < 3; i++) await theme.click();
