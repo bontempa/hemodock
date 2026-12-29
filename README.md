@@ -4,7 +4,11 @@
 [![Version](https://img.shields.io/github/v/release/bontempa/hemodock)](https://github.com/bontempa/hemodock/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-hemodock manages Docker containers and Compose stacks on Linux. One program, written in [Blood](https://github.com/anomalyco/blood), serves the web page and API and runs the command line. It keeps action history in embedded SQLite. You don't need a separate database service.
+Inspect and manage Docker containers and Compose stacks on Linux from a web dashboard, the command line or an API. hemodock is one [Blood](https://github.com/anomalyco/blood) executable and stores action history in embedded SQLite, with no separate database service.
+
+[Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
+
+[Start on loopback](#quick-start) · [Sign-in and Docker access](#sign-in-and-security)
 
 ![The stacks page: machine summary, CPU and memory, and one card per stack](docs/stacks.png)
 
