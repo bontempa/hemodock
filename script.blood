@@ -952,7 +952,8 @@ const SCRIPT: str = r##"<script>
     text(meta.lastChild.lastChild, x.directory || 'No directory recorded');
     meta.lastChild.title = x.directory || '';
     if (!x.loose) actions(buttons, x, 'stack');
-    const drift = x.drift && x.drift !== 'none observed' ? 'Compose drift: ' + x.drift : '';
+    const drift = x.drift === 'unknown' ? 'Compose configuration not verified'
+      : x.drift && x.drift !== 'none observed' ? 'Compose drift: ' + x.drift : '';
     text(reason, [x.deploy_blocked && 'Deploy unavailable: ' + x.deploy_blocked, drift].filter(Boolean).join(' · '));
     sync(
       members,

@@ -233,7 +233,7 @@ priv fn stacks(rows: Vec<Record>) -> Vec<Stack> needs { std.sys.Fs } fails { Pro
         let name = c.summary.stack ?? ""
         if !c.oneoff && !name.is_empty() && !seen.contains(name) {
             let group = stack_info(rows, name)?
-            group.drift = .Some(drift(rows,group))
+            group.drift = .Some(label_drift(rows,name))
             out.push(group)
             seen.push(name.clone())
         }

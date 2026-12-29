@@ -37,7 +37,7 @@ priv fn remote_stacks(rows: Vec<Record>) -> Vec<Stack> {
             total += 1
             if c.summary.state == "running" { running += 1 }
         }
-        groups.push(Stack { name: name.clone(), total, running, files: [], directory: .None, deploy_blocked: .Some(SSH_DEPLOY),
+        groups.push(Stack { name: name.clone(), total, running, files: [], directory: .None, deploy_blocked: .Some(SSH_DEPLOY), drift: .Some(label_drift(rows,name)),
             state: if running == total { "running" } else if running == 0 { "stopped" } else { "partial" } })
     }
     groups.sort_by { a,b => a.name.cmp(b.name) }

@@ -25,6 +25,7 @@ pub struct ReadResult {
     pub body: str = ""
     pub keys: Vec<SampleKey> = []
     pub groups: Vec<Stack> = []
+    pub drift_keys: Map<str,str> = Map.new()
     pub feed: Option<Feed> = .None
 }
 
@@ -102,6 +103,11 @@ priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
         let data = engine(s.socket,"/version",false)?
         result.body = std.json.Cursor.new(data).field("Version")?.as_str()?
         result.groups = stacks(rows)?
+        for group in result.groups {
+            if group.drift == .Some("unknown") && group.deploy_blocked.is_none() && (!limited || scope.contains(group.name)) {
+                result.drift_keys.insert(group.name.clone(),drift_key(rows,group.name))
+            }
+        }
         if feed { result.feed = .Some(fetch_feed(std.sys.Env.var_non_empty("HEMODOCK_HEALTH_URL") ?? "")) }
     }
     result
@@ -156,7 +162,19 @@ priv fn resume_read(mut s: Server, pending: Pending, result: Completion) -> Repl
         s.feed.retry = std.sys.Clock.now() + 15000000000
     }
     let req = Request { post: false, path: "/api/overview", who: pending.who.clone() }
-    Reply { body: overview(mut s,req,rows,read.body,read.groups) }
+    let groups = read.groups.clone()
+    if pending.server.is_empty() {
+        let now = std.sys.Clock.now()
+        if !read.drift_keys.is_empty() { want_compose_drift(mut s,now) }
+        if now < s.areas.servers.drift_at + DRIFT_MAX_AGE {
+            for i in 0..groups.len() {
+                let key = read.drift_keys.lookup_str(groups[i].name) ?? continue
+                let observation = s.areas.servers.drift.lookup_str(groups[i].name) ?? continue
+                if observation.key == key { groups[i].drift = .Some(observation.status.clone()) }
+            }
+        }
+    }
+    Reply { body: overview(mut s,req,rows,read.body,groups) }
 }
 
 /// Forget abandoned work before delivering any completion, including same-batch disconnects.

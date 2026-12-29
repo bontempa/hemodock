@@ -87,6 +87,7 @@ priv fn command_servers(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.
     let bad = Usage { message: "server list [--json] | add NAME USER HOST | edit NAME USER HOST | remove NAME | test NAME" }
     if args.is_empty() { fail bad }
     let action = args[0].clone()
+    if action == "compose-drift" && args.len() == 1 { emit(std.json.encode(check_compose_drift(s)?)); return }
     if action == "collect" { emit(std.json.encode(collect_server(s.socket)?)); return }
     if action == "read" && args.len() >= 4 { read_command(s); return }
     if action == "stack" && args.len() == 3 { remote_action(s.socket,s.state,args[2],args[1])?; return }

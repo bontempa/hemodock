@@ -19,7 +19,7 @@ Conversion replaces the editor text. It doesn't run the command. Check the resul
 
 **Save and deploy** saves first, then runs Compose up in detached mode. A failed deployment can leave the edited file on disk. A normal `stack deploy` instead reads the current files, pulls images while ignoring buildable services, then runs up without building. Pull failure stops the up step. Some images may already have downloaded. New and stopped services can start. Missing, unreadable or inconsistent project files can block deployment.
 
-Drift warnings compare labels, replica configuration hashes and file timestamps without reading contents. A touched file can trigger a warning. No warning doesn't prove the files match the running project.
+Drift warnings compare project labels, replica hashes, and (on the configured local Docker socket) the service hashes from `docker compose config --hash '*'`. The Overview checks in the background at most once a minute; it does not treat timestamps as evidence or show rendered configuration. **Compose configuration not verified** means no current comparison is available, such as during the first scan, on SSH servers, for unsupported Compose inputs (such as imports, label files or unverified environment file paths), or when hashes are missing. **None observed** means all observed regular containers matched their service hash. This does not check new services without containers, image freshness, mounted files or runtime overrides.
 
 ## Take down or delete
 

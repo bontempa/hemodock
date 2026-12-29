@@ -95,29 +95,53 @@ test "replacement compares real samples only and tolerates a gap" {
     assert t.events.len() == 100 && t.events[0].at == 20
 }
 
-test "timestamp and exit hints require evidence" {
-    assert file_signal(0,42) == "unknown"
-    assert file_signal(42000000001,42) == "none observed"
-    assert file_signal(43000000000,42) == "file newer than a container"
+test "exit hints require evidence" {
     assert !failed_exit("Exited (0) yesterday") && !failed_exit("Exited (bad)")
     assert failed_exit("Exited (1) 2 seconds ago")
 }
 
-test "Compose drift is advisory and scoped to replicas" {
-    provide { std.sys.MemFs } {
-        let a = sample_record()?
-        let b = a.clone()
-        a.config_hash = "one"
-        b.config_hash = "two"
-        let group = stack_info([a.clone(),b.clone()],"sample")?
-        assert drift([a.clone(),b.clone()],group) == "unknown"
-        group.deploy_blocked = .None
-        assert drift([a.clone(),b.clone()],group) == "replica configurations differ"
-        b.summary.service = .Some("other")
-        assert drift([a.clone(),b.clone()],group) == "unknown"
-        b.directory = "/other"
-        let conflict = stack_info([a.clone(),b.clone()],"sample")?
-        assert stacks([a.clone(),b.clone()])?[0].drift == .Some("conflicting project labels")
-        assert drift([a,b],conflict) == "conflicting project labels" && conflict.deploy_blocked.is_some()
-    }
+test "Compose drift keeps label and replica evidence without reading project files" {
+    let a = sample_record()?
+    let b = a.clone()
+    a.config_hash = "one"
+    b.config_hash = "two"
+    assert label_drift([a.clone(),b.clone()],"sample") == "replica configurations differ"
+    b.oneoff = true
+    assert label_drift([a.clone(),b.clone()],"sample") == "unknown"
+    b.oneoff = false
+    b.summary.service = .Some("other")
+    assert label_drift([a.clone(),b.clone()],"sample") == "unknown"
+    b.directory = "/other"
+    assert label_drift([a,b],"sample") == "conflicting project labels"
+}
+
+test "Compose hash evidence covers each regular container regardless of timestamps" {
+    let a = sample_record()?
+    let b = a.clone()
+    let aa = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bb = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    a.summary.service = .Some("app")
+    a.config_hash = aa.clone()
+    b.summary.service = .Some("db")
+    b.config_hash = bb.clone()
+    b.summary.created = 0
+    let hashes = parse_drift_hashes("app $aa\ndb $bb\nfuture $aa\n") ?? fail Problem { message: "expected Compose hashes" }
+    assert service_drift([a.clone(),b.clone()],"sample",hashes) == "none observed"
+    hashes.insert("db",aa.clone())
+    assert service_drift([a.clone(),b.clone()],"sample",hashes) == "configuration differs for db"
+    b.oneoff = true
+    assert service_drift([a.clone(),b.clone()],"sample",hashes) == "none observed"
+    b.oneoff = false
+    b.config_hash = ""
+    assert service_drift([a.clone(),b.clone()],"sample",hashes) == "unknown"
+    assert service_drift([a.clone()],"sample",Map.new()) == "unknown"
+    assert parse_drift_hashes("db $aa\ndb $aa\n").is_none()
+    assert parse_drift_hashes("db not-a-hash\n").is_none()
+    assert parse_drift_hashes("not hash output\napp $aa\n").is_none()
+    assert drift_key([a.clone(),b.clone()],"sample") == drift_key([b.clone(),a.clone()],"sample")
+    b.id = "replacement"
+    assert drift_key([a.clone(),b.clone()],"sample") != drift_key([a.clone()],"sample")
+    let k = drift_key([a.clone(),b.clone()],"sample")
+    b.env = .Some("/fictional/other.env")
+    assert drift_key([a,b],"sample") != k
 }

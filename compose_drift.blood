@@ -1,0 +1,177 @@
+/// Compare Compose's service hashes, never file/container timestamps. Only the configured local
+/// engine may supply project paths; SSH snapshots remain metadata-only.
+namespace hemodock
+
+const DRIFT_INTERVAL: u64 = 60000000000
+const DRIFT_MAX_AGE: u64 = 75000000000
+const DRIFT_SCAN_NS: u64 = 8000000000
+const DRIFT_PROJECT_NS: u64 = 2000000000
+const DRIFT_PROJECTS: u64 = 8
+const DRIFT_OUTPUT: u64 = 65536
+
+@derive(std.Json)
+pub struct DriftCheck { pub key: str, pub status: str }
+
+priv fn hash_label(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn label_drift(rows: Vec<Record>, name: str) -> str {
+    let first: Option<Record> = .None
+    let hashes: Map<str,str> = Map.new()
+    let replica_conflict = false
+    for row in rows {
+        if !belongs(row,name) { continue }
+        if first is .Some(a) {
+            if a.directory != row.directory || a.configs != row.configs || a.env != row.env { return "conflicting project labels" }
+        } else { first = .Some(row.clone()) }
+        let service = row.summary.service ?? continue
+        if service.is_empty() || row.config_hash.is_empty() { continue }
+        if hashes.lookup_str(service) is .Some(hash) {
+            if hash != row.config_hash { replica_conflict = true }
+        } else { hashes.insert(service.clone(),row.config_hash.clone()) }
+    }
+    if replica_conflict { "replica configurations differ" } else { "unknown" }
+}
+
+// Keep cache results bound to the exact project inputs and replica inventory. Do not send labels
+// through the cache pipe; new containers/labels must wait for a new observation.
+priv fn drift_key(rows: Vec<Record>, name: str) -> str {
+    let keys: Vec<str> = []
+    for r in rows {
+        if belongs(r,name) {
+            let fields: Vec<str> = [r.id.clone(), r.directory.clone(), r.configs.clone(), (r.env ?? "").clone(), (r.summary.service ?? "").clone(), r.config_hash.clone()]
+            keys.push(std.json.encode(fields))
+        }
+    }
+    keys.sort_by { a,b => a.cmp(b) }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(keys))))
+}
+
+priv fn parse_drift_hashes(text: str) -> Option<Map<str,str>> {
+    let hashes: Map<str,str> = Map.new()
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let parts = line.trim().split(" ")
+        if parts.len() != 2 || !valid_name(parts[0],false) || !hash_label(parts[1]) || hashes.contains_str(parts[0]) { return .None }
+        hashes.insert(parts[0].clone(),parts[1].clone())
+    }
+    if hashes.len() == 0 { .None } else { .Some(hashes) }
+}
+
+priv fn service_drift(rows: Vec<Record>, name: str, hashes: Map<str,str>) -> str {
+    let checked = false
+    let incomplete = false
+    for r in rows {
+        if !belongs(r,name) { continue }
+        let service = r.summary.service ?? ""
+        let hash = hashes.lookup_str(service) ?? ""
+        if !valid_name(service,false) || !hash_label(r.config_hash) || hash.is_empty() { incomplete = true; continue }
+        if r.config_hash != hash { return "configuration differs for $service" }
+        checked = true
+    }
+    if checked && !incomplete { "none observed" } else { "unknown" }
+}
+
+priv fn drift_local_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains(":") && !path.contains("\\") && valid_target(path)
+}
+
+priv fn drift_file(path: str) -> bool needs { std.sys.Fs } {
+    if !drift_local_path(path) { return false }
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind == .File && st.len <= 1048576
+}
+
+// Use the public editor's strict YAML subset: no include, extends or label_file.
+// Service env_file paths must be static, within the project and bounded regular files.
+priv fn drift_config(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    if !drift_file(path) || path.ends_with(".git") || path.contains(".git#") { return false }
+    let text = (std.sys.Fs.read_regular_bounded(path,1048576) ?? return false).to_str() ?? return false
+    let inputs: Vec<str> = []
+    file_envs(dir,text,mut inputs,true) ?? return false
+    for name in inputs {
+        let resolved = file_path(dir,name) ?? return false
+        if !drift_file(resolved) { return false }
+    }
+    true
+}
+
+priv fn hash_args(group: Stack, env: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let dir = group.directory ?? return .None
+    if !valid_name(group.name,true) || !drift_local_path(dir) || group.files.is_empty() || group.files.len() > 8 || env.len() > 8 { return .None }
+    let args: Vec<str> = ["compose","-p",group.name.clone(),"--project-directory",dir.clone()]
+    for e in env {
+        if e != "/dev/null" && !drift_file(e) { return .None }
+        args.push("--env-file"); args.push(e.clone())
+    }
+    if env.is_empty() {
+        let dot = "$dir/.env"
+        if (std.sys.Fs.exists(dot) ?? true) && !drift_file(dot) { return .None }
+    }
+    for f in group.files {
+        if !drift_config(f,dir) { return .None }
+        args.push("-f"); args.push(f.clone())
+    }
+    args.push("config"); args.push("--hash"); args.push("*")
+    .Some(args)
+}
+
+priv fn run_drift_hash(s: Settings, args: Vec<str>, dir: str, until: u64) -> Option<Map<str,str>> needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if std.sys.Clock.now() >= until { return .None }
+    let cmd = command("docker",args,s.socket,0,"")
+    cmd.cwd = dir.clone()
+    cmd.stderr = .Null
+    let options = std.sys.SpawnOptions { stdin:.Null, stdout:.Capture, stderr:.Null, own_group:true, reset_sigpipe:false }
+    let .Ok(child) = try std.sys.spawn_io(cmd,options) else { return .None }
+    let c = move child
+    defer std.sys.IoChild.abort(move c)
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        let n = c.read_stdout_within(mut bytes,10000000) ?? continue
+        if bytes.len() > DRIFT_OUTPUT { return .None }
+        if n == 0 { break }
+    }
+    let now = std.sys.Clock.now()
+    if now >= until || (c.wait_within(until-now) ?? return .None) != .Some(.Code(0)) { return .None }
+    parse_drift_hashes(bytes.view_of().to_str() ?? return .None)
+}
+
+priv fn check_compose_drift(s: Settings) -> Map<str,DriftCheck> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let out: Map<str,DriftCheck> = Map.new()
+    if !(std.sys.Env.var("HEMODOCK_REMOTE") ?? "").is_empty() { return out }
+    let rows = records(s.socket)?
+    let until = std.sys.Clock.now() + DRIFT_SCAN_NS
+    for group in stacks(rows)? {
+        if out.len() >= DRIFT_PROJECTS || std.sys.Clock.now() >= until { break }
+        if group.drift != .Some("unknown") || group.deploy_blocked.is_some() { continue }
+        let env: Vec<str> = []
+        let comparable = for row in rows {
+            if !belongs(row,group.name) { continue }
+            if valid_name(row.summary.service ?? "",false) && hash_label(row.config_hash) {
+                env = env_files(row)
+                break true
+            }
+        } else { false }
+        if !comparable { continue }
+        // These fallback paths are not present in the container labels. Don't pass an
+        // unverified list to Compose when no explicit --env-file would override it.
+        if env.is_empty() && (std.sys.Env.var_non_empty("COMPOSE_ENV_FILES")).is_some() { continue }
+        let args = hash_args(group,env) ?? continue
+        let deadline = std.num.min(until,std.sys.Clock.now() + DRIFT_PROJECT_NS)
+        let hashes = run_drift_hash(s,args,group.directory ?? "",deadline)
+        out.insert(group.name.clone(),DriftCheck { key:drift_key(rows,group.name), status:if hashes is .Some(h) { service_drift(rows,group.name,h) } else { "unknown" } })
+    }
+    out
+}
+
+priv fn want_compose_drift(mut s: Server, now: u64) {
+    if now < s.areas.servers.drift_next || is_running(s,"servers","drift:local") { return }
+    s.areas.servers.drift_next = now + DRIFT_INTERVAL
+    want(mut s,TaskSpec { kind:"servers", key:"drift:local", args:["--state",s.settings.state.clone(),"--socket",s.settings.socket.clone(),"server","compose-drift"], seconds:14, limit:16384 })
+}

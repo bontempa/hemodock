@@ -6,6 +6,9 @@ pub struct ServersState {
     pub pending: Map<str, Pending> = Map.new()
     pub replies: Map<str, Completion> = Map.new()
     pub error: str = ""
+    pub drift: Map<str,DriftCheck> = Map.new()
+    pub drift_at: u64 = 0
+    pub drift_next: u64 = 0
 }
 
 pub struct LinkState {
@@ -105,6 +108,11 @@ priv fn tick_servers(mut s: Server, now: u64) needs { std.sys.Clock, std.sys.Fs,
 }
 
 priv fn done_servers(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if spec.key == "drift:local" {
+        s.areas.servers.drift = if ok { std.json.decode<Map<str,DriftCheck>>(output) ?? Map.new() } else { Map.new() }
+        s.areas.servers.drift_at = std.sys.Clock.now()
+        return
+    }
     let parts = spec.key.split(":")
     if parts.len() != 2 { return }
     let op = parts[0].clone()

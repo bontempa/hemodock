@@ -45,6 +45,12 @@ stack(card, {name:'example', running:1, total:1, state:'running', drift:'replica
 assert.match(card.textContent, /Compose drift: replica configurations differ/);
 assert.match(card.textContent, /App: failed for 2 min.*Last success/);
 assert.equal(card.firstChild.lastChild.children.length, 0);
+stack(card, {name:'example', running:1, total:1, state:'running', drift:'unknown', children:[c]});
+assert.match(card.textContent, /Compose configuration not verified/);
+assert.doesNotMatch(card.textContent, /Compose drift/);
+stack(card, {name:'example', running:1, total:1, state:'running', drift:'none observed', children:[c]});
+assert.doesNotMatch(card.textContent, /Compose (drift|configuration)/);
+
 const tr = row('containers', c);
 assert.match(tr.textContent, /App: failed for 2 min/);
 assert.equal(tr.cells[2].textContent, 'Healthy');
