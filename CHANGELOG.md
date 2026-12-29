@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Publish Linux amd64 and arm64 container images from the tested native release binaries. The image starts in token mode without Docker Engine access by default.
+
 ## 0.3.1
 
 - The optional updater now requests explicit digest approval for a broader range of sensitive service names. Check the matching rules in `updater/README.md` before enabling automatic updates.

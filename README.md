@@ -8,7 +8,7 @@ Inspect and manage Docker containers and Compose stacks on Linux from a web dash
 
 [Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
 
-[Start on loopback](#quick-start) · [Sign-in and Docker access](#sign-in-and-security)
+[Start on loopback](#quick-start) · [Try the container image](#container-image) · [Sign-in and Docker access](#sign-in-and-security)
 
 ![The stacks page: machine summary, CPU and memory, and one card per stack](docs/stacks.png)
 
@@ -41,9 +41,27 @@ Install Docker with its Compose plugin. Run hemodock as a user with access to th
 
 ## Releases
 
-CI builds and tests native Linux x86_64 and arm64 archives on pushes and pull requests. It runs Chromium on x86_64 against a fake Docker Engine. A `vX.Y.Z` tag matching the package and binary versions publishes both archives and `SHA256SUMS` after the tests pass.
+CI builds and tests native Linux x86_64 and arm64 archives on pushes and pull requests. It runs Chromium on x86_64 against a fake Docker Engine. On each architecture CI builds an image from the tested archive and checks startup and health without an Engine socket. A matching `vX.Y.Z` tag in `bontempa/hemodock` publishes both archives, `SHA256SUMS` and a multi-architecture image tagged `X.Y.Z`.
 
 Download the archive for your CPU and `SHA256SUMS` into an empty directory. Run `sha256sum --check --ignore-missing SHA256SUMS` before extracting `hemodock` and `LICENSE`.
+
+## Container image
+
+Run the image on Linux amd64 or arm64. This example publishes the dashboard on host loopback and stores the demo state in memory:
+
+```sh
+docker run --rm -d --name hemodock-demo \
+  -p 127.0.0.1:9121:9121 \
+  --tmpfs /state:uid=10001,gid=10001,mode=0700 \
+  ghcr.io/bontempa/hemodock:0.3.2
+curl --retry 8 --retry-connrefused -fsS http://127.0.0.1:9121/health
+```
+
+Open [the dashboard](http://127.0.0.1:9121) and sign in with the token from `docker exec hemodock-demo cat /state/token`. Don't put the token in command arguments, configuration files or logs. Stop the demo with `docker stop hemodock-demo` to discard its state.
+
+The image runs as `10001:10001`. For persistent state, mount a private writable volume at `/state` owned by that identity. The default command creates `/state/token` if it doesn't exist. To supply an existing token, set `HEMODOCK_TOKEN_FILE` to its path inside the container. Use a private regular file (0600), readable by UID `10001`, with at least 32 characters.
+
+The default command uses a disconnected Docker socket path under `/state` and doesn't enable actions, management or shell access. Keep it disconnected for demos. `HEMODOCK_SOCKET` selects a socket path inside the container; giving access to a real Docker socket grants control of its daemon. The image doesn't include Docker CLI, Compose, Git or SSH. For full host management use the native executable. Passing a command to the image bypasses the default launcher and requires the complete native argument list.
 
 ## Quick start
 
