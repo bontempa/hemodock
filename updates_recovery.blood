@@ -56,6 +56,9 @@ priv fn update_resolve_pending(s: Settings, mut b: UpdateBook, expected: str) ne
     let h = b.history[n].clone()
     if !expected.is_empty() && expected != fingerprint(std.json.encode(h)) { fail Problem { message: "The interrupted update changed. Review it again." } }
     let before = h.before.clone()
+    // During rollback `before` is the intended restore image, and `after`
+    // can be the group that was healthy before we even touched its tag.
+    let rolling_back = h.result == "Rolling back" || h.result == "Rollback failed"
     if b.pending != before.name || !valid_name(before.name,false) || !update_ref(before.image) || !update_digest(before.id) { fail Problem { message: "Invalid recovery record." } }
     if !before.stack && (std.sys.Fs.exists(swap_path(s.state,before.name)) ?? fail swap_error()) {
         fail Problem { message:"Run container recover ${before.name} first, then update resolve." }
@@ -89,7 +92,9 @@ priv fn update_resolve_pending(s: Settings, mut b: UpdateBook, expected: str) ne
         expected_group.container = before.container.clone()
         if (update_ready(s,expected_group,rows,!old && h.result == "Checking health") ?? .None) is .Some(healthy) {
             current.dependents = healthy.dependents.clone()
-            if old { result = "Still on the old image" } else {
+            if rolling_back {
+                result = if old { "Rolled back" } else { "Rollback not completed" }
+            } else if old { result = "Still on the old image" } else if h.result == "Checking health" {
                 current.state = "current"; current.digest = actual.old.clone()
                 result = "Updated"
                 b.history[n].after = current.clone()

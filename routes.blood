@@ -101,6 +101,12 @@ priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { std.sys
         if topic.starts_with("term-") && !terminal_owner(s, req, topic) { return refuse(403, "not your terminal") }
         return Reply { kind: "text/event-stream", body: topic_start(s, topic), stream: topic, reader: .Some(req.clone()) }
     }
+    if kind == "job" && parts.len() == 3 && !req.post {
+        if req.query.lookup_str("id") is .Some(id) {
+            return Reply { body: std.json.encode(visible_job(s,req.who,id)) }
+        }
+        return Reply { body: std.json.encode(latest_job(s,req.who)) }
+    }
     if kind == "jobs" && !req.post { return Reply { body: std.json.encode(job_list(s,req.who)) } }
     if kind != "containers" && kind != "stacks" && parts.len() > 3 || is_area_path(kind) { return area_route(mut s, req, parts, body)? }
     if !req.server.is_empty() && kind != "icons" && kind != "job" && kind != "history" {
@@ -117,7 +123,6 @@ priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { std.sys
             return park_read(mut s,req,kind,"","","",.None)?
         }
         if kind == "icons" { return Reply { body: icons(s.settings.icons) } }
-        if kind == "job" { return Reply { body: std.json.encode(latest_job(s,req.who)) } }
         if kind == "history" {
             return Reply { body: listing(socket, s.settings.state, kind)? }
         }

@@ -84,7 +84,7 @@ const UI_TEMPLATES: str = r##"<style>
       for(let i=0;i<100;i++){
         await new Promise(ok=>setTimeout(ok,250));
         const x=(await api('/api/jobs')).find(x=>x.id===j.id);
-        if(x?.state==='ok'){HD.showJob(x);if(box.isConnected) await show(root);return;}
+        if(x?.state==='ok'){if(box.isConnected) await show(root);return;}
         if(x?.state==='failed')throw Error('Could not save. See the action result.');
       }
       throw Error('Still saving. Check the action before trying again.');

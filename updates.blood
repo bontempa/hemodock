@@ -177,7 +177,7 @@ priv fn update_pick(b: UpdateBook, action: str, target: str) -> Vec<UpdateRow> n
             let h = b.history[i]
             if seen.contains(h.after.name) { continue }
             seen.push(h.after.name.clone())
-            if h.result == "Updated" && (target.is_empty() || h.after.target == target || h.after.name == target) {
+            if h.result == "Updated" && h.before.id != h.after.id && (target.is_empty() || h.after.target == target || h.after.name == target) {
                 out.push(h.after.clone())
                 break
             }

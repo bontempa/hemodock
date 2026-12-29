@@ -16,6 +16,8 @@ python3 tests/fixture.py ./hemodock-update
 d=$(mktemp -d)
 cc -Wall -Wextra -Werror journal.c tests/mount.c -Wl,--wrap=stat,--wrap=statx,--wrap=realpath,--wrap=open,--wrap=close,--wrap=fstat,--wrap=fstatfs,--wrap=ioctl -o "$d/hdu-mount-test"
 "$d/hdu-mount-test"
+cc -Wall -Wextra -Werror journal.c tests/journal.c -Wl,--wrap=fsync -o "$d/hdu-journal-test"
+"$d/hdu-journal-test" "$d"
 ```
 
 The default black-box suite supplies an absolute synthetic engine executable and two
@@ -109,8 +111,10 @@ must run at the scheduled time.
 Each run creates a new fsynced `session-*.jsonl` file, also printed to stdout.
 `at` is Unix seconds. Inspect each target's outcome; a missing final `completed`
 is not a success. Raw engine output and rendered environment are not logged.
-A durable `pending` marker precedes recreation. Interrupted or failed recovery
-blocks the next session instead of replaying the action. Inspect that session's
-`replacing` record, verify the old and candidate IDs, tag, mounts and actual
-service health, repair manually if necessary, then remove **only** `pending`
+A durable `pending` hard link to the session receipt precedes recreation.
+Interrupted or failed recovery blocks the next session instead of replaying the
+action. Read the latest `replacing` record in `pending` (on older versions the
+marker is empty; find the original session log), verify the old and candidate
+IDs, tag, mounts and actual service health, repair manually if necessary, then
+remove **only** `pending`
 when the service is known good. Archive receipts separately as needed.

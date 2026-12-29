@@ -22,10 +22,13 @@ A job response of 202 means accepted, not finished. Check jobs or subscribe to t
 | `GET /api/containers/NAME/logs` | Viewer | Optional `tail` from 1 to 5000. |
 | `GET /api/metrics`, `GET /api/history` | Viewer | Prometheus text or completed actions. |
 | `POST /api/search` | Viewer | Send `scope` (containers, stacks, images or history) and `query` (1 to 128 bytes). |
-| `GET /api/job`, `GET /api/jobs` | Viewer | One current or recent job, or the list. |
+| `GET /api/job`, `GET /api/jobs` | Viewer | One current or recent job, or the list. Use `GET /api/job?id=ID` to track the ID returned with `202`; it returns `null` if no job is visible under that ID. |
 | `GET /api/stream` | Viewer | Server-sent events. Set `topic` to `events` or a job, log or terminal topic. Terminal requires shell and ownership. |
 | `POST /api/containers/NAME/start`, `POST /api/containers/NAME/stop`, `POST /api/containers/NAME/restart` | Operator | One container. |
 | `POST /api/stacks/NAME/start`, `POST /api/stacks/NAME/stop`, `POST /api/stacks/NAME/restart`, `POST /api/stacks/NAME/deploy` | Operator | One stack. Deploy locally only. |
+
+The browser tracks one accepted action at a time per tab. Other tabs can
+submit actions independently, subject to server admission.
 
 ## Accounts and SSH connections
 
@@ -46,7 +49,7 @@ A job response of 202 means accepted, not finished. Check jobs or subscribe to t
 | Method and path | Permission | Purpose |
 |---|---|---|
 | `GET /api/control/pending`, `GET /api/control/config/NAME` | Manager | Interrupted replacements or local editor settings. |
-| `POST /api/control/start`, `POST /api/control/stop`, `POST /api/control/restart` | Operator | Send `name` and optional `others`. |
+| `POST /api/control/start`, `POST /api/control/stop`, `POST /api/control/restart` | Operator | Send `name` and optional `others`. A batch stops at the first failure. |
 | `POST /api/control/pause`, `POST /api/control/unpause`, `POST /api/control/kill` | Operator | Suspend, resume or signal (`value`). |
 | `POST /api/control/create`, `POST /api/control/recreate`, `POST /api/control/recover`, `POST /api/control/rename`, `POST /api/control/rm` | Manager | Create, replace, recover, rename or remove. |
 | `POST /api/terminal/follow`, `POST /api/terminal/processes` | Viewer | Send `containers`. Processes accepts one name. Returns a stream topic. |

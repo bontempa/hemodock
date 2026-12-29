@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdlib.h>
+#include <errno.h>
 // Single process, single session. Descriptors close on exec and at exit.
 #include <fcntl.h>
 #include <limits.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 static int dirfd_ = -1, logfd = -1;
+static char session_name[128];
 static int path_copy(char *s, const uint8_t *p, size_t n) {
     if (!n || n >= PATH_MAX || p[0] != '/' || memchr(p,0,n)) return -1;
     memcpy(s,p,n);
@@ -29,29 +31,29 @@ int32_t hdu_path(const uint8_t *p, size_t n) {
     return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) ? 0 : -1;
 }
 int32_t hdu_lock(const uint8_t *p, size_t n) {
-    char path[PATH_MAX], name[128];
+    char path[PATH_MAX];
     struct stat st;
     struct timespec ts;
     if (path_copy(path,p,n)) return -1;
     dirfd_ = open(path,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
     if (dirfd_<0 || fstat(dirfd_,&st) || st.st_uid!=geteuid() || (st.st_mode&077)
         || flock(dirfd_,LOCK_EX|LOCK_NB) || clock_gettime(CLOCK_REALTIME,&ts)) return -1;
-    snprintf(name,sizeof name,"session-%ld-%09ld-%ld.jsonl",(long)ts.tv_sec,ts.tv_nsec,(long)getpid());
-    logfd = openat(dirfd_, name,O_CREAT|O_EXCL|O_APPEND|O_WRONLY|O_CLOEXEC,0600);
+    snprintf(session_name,sizeof session_name,"session-%ld-%09ld-%ld.jsonl",(long)ts.tv_sec,ts.tv_nsec,(long)getpid());
+    logfd = openat(dirfd_, session_name,O_CREAT|O_EXCL|O_APPEND|O_WRONLY|O_CLOEXEC,0600);
     if (logfd<0 || fsync(dirfd_)) return -1;
     return 0;
 }
 // A hard interruption during replacement blocks later runs pending operator review.
 int32_t hdu_record(const uint8_t *p,size_t n,int32_t phase) {
-    if (phase==1) {
-        int fd=openat(dirfd_,"pending",O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
-        if (fd<0) return -1;
-        close(fd);
-        if (fsync(dirfd_)) return -1;
+    if (phase==3) {
+        struct stat st;
+        if (!fstatat(dirfd_,"pending",&st,AT_SYMLINK_NOFOLLOW) || errno!=ENOENT) return -1;
     }
     if (!n || write(logfd,p,n)!=(ssize_t)n || fsync(logfd)) return -1;
+    // Publish a second name for the already durable receipt. A visible hold
+    // always points to its own session, even if directory sync fails or we die.
+    if (phase==1 && (linkat(dirfd_,session_name,dirfd_,"pending",0) || fsync(dirfd_))) return -1;
     if (phase==2 && (unlinkat(dirfd_,"pending",0) || fsync(dirfd_))) return -1;
-    if (phase==3 && !faccessat(dirfd_,"pending",F_OK,AT_SYMLINK_NOFOLLOW)) return -1;
     return 0;
 }
 

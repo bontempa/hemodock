@@ -30,6 +30,11 @@ A second listener on `127.0.0.1` at the same port is mandatory. Only requests fr
 
 Recorded actions reserve tickets before execution. History shows completed events only. A pending non-terminal job can block another non-terminal job of the same kind and target even after restart. Don't assume the queue protects related resources or CLI work.
 
+For a completed batch, history records each target separately: success, failure, or
+skipped (`container-skipped`, prefixed by `remote-` on remote servers). Skipped
+means the action was not sent. A worker interrupted before recording its batch
+outcomes can still leave a pending ticket; inspect every target before resolving it.
+
 1. If completion is uncertain, **don't repeat the action**. Docker may already have succeeded. Stop submissions, wait for detached workers and recheck `history` and `history-pending`. The latter shows whether a worker claimed each ticket.
 2. Inspect Docker independently. Use [container recovery](containers.md) before [update recovery](updates.md) if both apply. Check the pending list again.
 3. Only for a known remaining outcome run `history-resolve TICKET ok` or `history-resolve TICKET failed` locally. This records the outcome once without executing it. Elapsed time includes recovery. Resolution refuses while a worker holds a lease. Leave unknowns pending.
@@ -87,4 +92,4 @@ Scrape `GET /api/metrics` on the administrative listener with unrestricted viewe
 
 Local cgroup v2 samples run every five seconds. The graph retains 120 readings. One CPU core is 100%. Memory excludes inactive file cache.
 
-`history` and `GET /api/history` show up to 200 completed actions. `history --search TEXT` matches a literal case-insensitive substring before limiting results. Search target, action, kind, source, result (`ok`, `done`, `failed`), timestamp or duration. If server search fails, local filtering can only see loaded rows.
+`history` and `GET /api/history` show up to 200 completed actions. `history --search TEXT` matches a literal case-insensitive substring before limiting results. Search target, action, kind, source, result (`ok`, `done`, `failed`, `skipped`), timestamp or duration. If server search fails, local filtering can only see loaded rows.

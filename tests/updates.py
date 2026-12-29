@@ -328,7 +328,7 @@ def test():
             side=network()
             docker('tag',five,stable)
             p=c.cli('update','resolve')
-            require(b'Still on the old image' in p.stdout,'wrong old-image outcome')
+            require(b'Rolled back' in p.stdout,'wrong restored-image outcome')
             require(docker('image','inspect','-f','{{.Id}}',stable)==slow,'old image tag not restored')
             require(docker('inspect','-f','{{.Id}}',APP)==ident and network()==side,'resolve restarted group')
             require(not c.cli('history-pending').stdout,'interrupted rollback claim still pending')

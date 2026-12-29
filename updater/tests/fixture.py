@@ -145,7 +145,11 @@ def test(binary, case, event, rc=0, ups=0):
             assert not any(a[0]=='pull' for a in data['calls'])
         if ups==2: assert data['running']==OLD and data['tag']==OLD
         if ups==1 and rc==0: assert data['running']==NEW
-        assert (state/'pending').exists()==(case=='rollback-failed')
+        pending = state/'pending'
+        assert pending.exists()==(case=='rollback-failed')
+        if case=='rollback-failed':
+            replacing, = (r for r in map(json.loads, pending.read_text().splitlines()) if r['event']=='replacing')
+            assert (replacing['target'], replacing['old'], replacing['candidate'], replacing['digest']) == ('fixture/dashboard', OLD, NEW, DIGEST)
         if case in ('rollback-failed','success'):
             if case=='success':
                 data.update(case='success')

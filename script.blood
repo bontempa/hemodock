@@ -505,32 +505,38 @@ const SCRIPT: str = r##"<script>
   }
   new ResizeObserver(traySpace).observe($('job'));
   $('cancel').onclick = () => ask.close();
-  async function run(a, kind, name) {
-    if (!online || busy() || !data.actions_allowed) return;
+  async function submitJob(path, body = {}) {
+    if (busy()) throw Error('Wait for the current job to finish.');
     posting = true;
     revision++;
     lock();
+    try {
+      const j = await api(path, body);
+      dismissed = null;
+      showJob(j);
+      return j;
+    } finally {
+      posting = false;
+      revision++;
+      lock();
+      if (signed) poll();
+    }
+  }
+  async function run(a, kind, name) {
+    if (!online || busy() || !data.actions_allowed) return;
     const error = inspect.open ? $('actionError') : $('error');
     text(error, '');
     const key = session;
     try {
-      const j = await api(`/api/${kind}s/${encodeURIComponent(name)}/${a}`, {});
-      dismissed = null;
-      showJob(j);
+      await submitJob(`/api/${kind}s/${encodeURIComponent(name)}/${a}`);
     } catch (e) {
       if (key === session) {
         text(error, e.message);
         error.scrollIntoView({ block: 'nearest' });
       }
-    } finally {
-      posting = false;
-      revision++;
-      lock();
-      if (signed) {
-        poll();
-      }
     }
   }
+  const jobLabel = (j) => `${cap(j.action)} ${j.kind} “${j.target}”${j.count > 1 ? ` + ${j.count - 1} more` : ''}`;
   function showJob(j) {
     if (!j || (dismissed === j.id && j.state !== 'running')) return;
     if (j.state === 'running') dismissed = null;
@@ -542,7 +548,7 @@ const SCRIPT: str = r##"<script>
     $('job').classList.toggle('running', running);
     $('job').classList.toggle('failed', j.state === 'failed');
     $('job').classList.toggle('done', j.state === 'ok');
-    text($('result'), `${cap(j.action)} ${j.kind} “${j.target}” · ${j.state === 'ok' ? 'done' : j.state}`);
+    text($('result'), `${jobLabel(j)} · ${j.state === 'ok' ? 'done' : j.state}`);
     text($('elapsed'), j.seconds + ' s');
     text($('transcript'), j.output || 'No output yet.');
     text($('joberror'), '');
@@ -560,12 +566,12 @@ const SCRIPT: str = r##"<script>
     if (document.hidden || !signed || checking || job?.state !== 'running') return;
     checking = true;
     const key = session,
-      rev = revision;
+      rev = revision, id = job.id;
     try {
-      const j = await api('/api/job');
-      if (key !== session || rev !== revision) return;
-      if (!j) {
-        text($('result'), `${cap(job.action)} ${job.kind} “${job.target}” · unknown`);
+      const j = await api(`/api/job?id=${id}`);
+      if (key !== session || rev !== revision || job?.id !== id) return;
+      if (!j || j.id !== id) {
+        text($('result'), `${jobLabel(job)} · unknown`);
         text($('joberror'), 'Job no longer available. Check history.');
         job.state = 'unknown';
         $('job').classList.remove('running');
@@ -1062,14 +1068,16 @@ const SCRIPT: str = r##"<script>
       return;
     }
     if (view === 'history') {
-      text(a, `${cap(x.action)} ${(x.kind || 'container').replaceAll('-', ' ')} “${x.target}”`);
+      const kind = (x.kind || 'container').replace(/-skipped$/, '');
+      text(a, `${cap(x.action)} ${kind.replaceAll('-', ' ')} “${x.target}”`);
       const detail = comparison(x);
       if (detail) a.append(el('small', detail, 'app-note dim'));
       text(b, age(x.at));
       b.title = date(x.at);
       text(c, cap(x.source));
       text(d, x.seconds == null ? dash : x.seconds + ' s');
-      if (x.result) mark(e, x.result, cap(x.result));
+      if (x.kind?.endsWith('-skipped')) mark(e, 'skipped', 'Skipped');
+      else if (x.result) mark(e, x.result, cap(x.result));
       else mark(e, x.ok ? 'ok' : 'failed', x.ok ? 'Done' : 'Failed');
       return;
     }
@@ -1229,9 +1237,7 @@ const SCRIPT: str = r##"<script>
         (matches instanceof Map && matches.has(x.id ?? x.name)) ||
         lower(JSON.stringify(Object.values(x))).includes(q) ||
         (view === 'history'
-          ? x.result || (x.ok
-            ? 'ok done'
-            : 'failed')
+          ? x.result || (x.kind?.endsWith('-skipped') ? 'skipped' : x.ok ? 'ok done' : 'failed')
           : x.used == null
             ? ''
             : x.used
@@ -1293,8 +1299,8 @@ const SCRIPT: str = r##"<script>
       connection('connected');
       // A result nobody was waiting for belongs in the history, not over the page.
       const last = o.job;
-      if (last && last.state !== 'running' && job?.id !== last.id && o.now - last.started - last.seconds > 60) dismissed = last.id;
-      if (!posting && rev === revision && job?.state !== 'running') showJob(last);
+      if (!posting && rev === revision && !job && dismissed == null && last &&
+          (last.state === 'running' || o.now - last.started - last.seconds <= 60)) showJob(last);
       if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
       render();
       findMatches(true);
@@ -1349,6 +1355,7 @@ const SCRIPT: str = r##"<script>
     }
   }
   let detail = 0,
+    detailIdentity = null,
     logRequest = 0,
     fetching = false;
   function url(name) {
@@ -1357,6 +1364,7 @@ const SCRIPT: str = r##"<script>
   function closePanel() {
     if (openTab) switchTab(false);
     detail++;
+    detailIdentity = null;
     logRequest++;
     fetching = false;
     entries = visible = [];
@@ -1423,7 +1431,14 @@ const SCRIPT: str = r##"<script>
       inspect.showModal();
       inspect.scrollTop = 0;
       switchTab(false);
-      details(selected);
+    }
+    const identity = c ? (c.container_id || JSON.stringify([c.created, c.image])) : null;
+    if (detailIdentity !== identity) {
+      detailIdentity = identity;
+      detail++;
+      text($('fields'), c ? 'Loading…' : '');
+      text($('detailError'), '');
+      if (c) details(selected, c.container_id);
     }
     appNote($('appStatus'), c?.name);
     if (!c) {
@@ -1463,11 +1478,16 @@ const SCRIPT: str = r##"<script>
     inspect.append(note);
     setTimeout(() => note.remove(), 1800);
   }
-  async function details(name) {
+  async function details(name, expectedId) {
     const key = ++detail;
     try {
       const f = await api(url(name));
       if (key !== detail || !inspect.open) return;
+      if (expectedId && f.id !== expectedId) {
+        // The detail lookup raced another replacement. Wait for its overview.
+        detailIdentity = null;
+        return;
+      }
       const fields = $('fields'),
         c = data.containers.find((x) => x.name === name);
       fields.replaceChildren();
@@ -1523,6 +1543,7 @@ const SCRIPT: str = r##"<script>
       if (key === detail) {
         text($('fields'), '');
         text($('detailError'), e.message);
+        detailIdentity = null;
       }
     }
   }
@@ -1670,12 +1691,16 @@ const SCRIPT: str = r##"<script>
     }
   });
   window.HD = {
-    $, el, text, button, tool, label, icon, paths, svg, cap, date, age, size, value, spark, mark, sync, copy, api, tile, state, showJob, hooks,
+    $, el, text, button, tool, label, icon, paths, svg, cap, date, age, size, value, spark, mark, sync, copy, api, tile, state, job: submitJob, hooks,
     get data() { return data; },
     get server() { return server; },
     set server(name) {
+      if (name === server) return;
+      resetSearch();
+      placed.clear();
+      closePanel();
       server = name;
-      data = { };
+      data = {};
       usage.clear();
       session++;
       lastSeen = 0;

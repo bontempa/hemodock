@@ -11,6 +11,7 @@ pub struct Job {
     pub kind: str
     pub target: str
     pub state: str
+    pub count: u64 = 1
     pub started: u64
     pub seconds: u64
     pub output: str
@@ -25,6 +26,7 @@ pub struct JobSpec {
     pub target: str
     pub action: str
     pub args: Vec<str>
+    pub count: u64 = 1
     pub input: str = ""
     pub server: str = ""
     pub source: str = "web"
@@ -87,7 +89,7 @@ priv fn start_job(mut s: Server, j: JobSpec) -> Reply needs { std.sys.Clock, std
     let id = s.next_job
     s.next_job += 1
     let job = Job { id, action: j.action.clone(), kind: j.kind.clone(), target: j.target.clone(), state: "running", started: wall_seconds(), seconds: 0, output: ""
-        server: j.server.clone(), source: j.source.clone(), by: j.by.clone() }
+        count: j.count, server: j.server.clone(), source: j.source.clone(), by: j.by.clone() }
     s.jobs.push(job.clone())
     if !j.stack.is_empty() { s.areas.users.job_stacks.insert("$id",j.stack.clone()) }
     if s.jobs.len() > 50 {
@@ -98,10 +100,14 @@ priv fn start_job(mut s: Server, j: JobSpec) -> Reply needs { std.sys.Clock, std
             break
         }
     }
-    user_audit(s.settings.state,j.by,j.peer,j.action,j.target,"started")
+    user_audit(s.settings.state,j.by,j.peer,j.action,job_audit_target(job),"started")
     want(mut s, TaskSpec { kind: "job", key: "$id", args, input: j.input.clone(), socket, seconds: 0, topic: "job-$id", env: ["HEMODOCK_TICKET=$ticket", "HEMODOCK_CONTAINER_ID=${j.container_id}", "HEMODOCK_REMOTE=${j.server}"] })
     publish(mut s, "events", "job", std.json.encode(job))
     Reply { status: "202 Accepted", body: std.json.encode(job) }
+}
+
+priv fn job_audit_target(job: Job) -> str {
+    if job.count > 1 { "${job.target} + ${job.count-1} others" } else { job.target.clone() }
 }
 
 priv fn job_at(s: Server, key: str) -> Option<u64> {
@@ -124,8 +130,16 @@ priv fn job_done(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { s
     // A child that never claimed its ticket did nothing, so the attempt is closed as failed.
     if !ok && !spec.env.is_empty() { let _ = try complete(s.settings.state, spec.env[0][16..], false, 0) }
     let job = s.jobs[i].clone()
-    user_audit(s.settings.state,job.by,"",job.action,job.target,job.state)
+    user_audit(s.settings.state,job.by,"",job.action,job_audit_target(job),job.state)
     publish(mut s, "events", "job", std.json.encode(job))
+}
+
+priv fn visible_job(s: Server, who: Who, key: str) -> Option<Job> needs { std.sys.Clock } {
+    let i = job_at(s,key) ?? return .None
+    let j = s.jobs[i].clone()
+    if !user_job(s,who,j) { return .None }
+    if j.state == "running" { j.seconds = elapsed(j.started) }
+    .Some(j)
 }
 
 /// The newest job, with its running time brought up to date.

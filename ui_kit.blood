@@ -6,7 +6,7 @@ const UI_KIT: str = r##"<style>
 .screen-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .screen-head h2+small{align-self:end}
 .kit{border:0;width:min(560px,100%);max-height:92dvh;overflow:auto}
-.kit::backdrop{background:#05070bb8}
+.kit::backdrop{background:rgb(0 0 0 / .62)}
 .kit form{display:grid;gap:14px}
 .kit.wide{width:min(980px,100%)}
 .field{display:grid;gap:5px}
@@ -17,9 +17,9 @@ const UI_KIT: str = r##"<style>
 .field.check input{width:18px;height:18px;min-height:0;accent-color:var(--blue)}
 .field.check small{grid-column:2}
 .kit .buttons{display:flex;justify-content:flex-end;gap:9px}
-button.danger,button.danger:hover:enabled{background:#5b2430;border-color:#8d3b4a;color:#ffdfe3}
-.kit-toast{position:fixed;left:50%;translate:-50% 0;bottom:calc(24px + var(--nav) + var(--tray) + var(--bottom));z-index:9;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:9px 16px;box-shadow:0 8px 30px #0008}
-.kit-toast.bad{border-color:#8d3b4a;color:var(--red)}
+button.danger,button.danger:hover:enabled{background:color-mix(in srgb,var(--red) 14%,var(--card));border-color:color-mix(in srgb,var(--red) 48%,var(--line));color:var(--red)}
+.kit-toast{position:fixed;left:50%;translate:-50% 0;bottom:calc(24px + var(--nav) + var(--tray) + var(--bottom));z-index:9;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:9px 16px;box-shadow:var(--shadow)}
+.kit-toast.bad{border-color:var(--red);color:var(--red)}
 .kit-table{width:100%;border-collapse:collapse}
 .kit-table :is(th,td){text-align:left;padding:9px 12px;border-top:1px solid var(--divider);vertical-align:middle}
 .kit-table thead th{border-top:0;color:var(--dim);font-weight:550;font-size:12px}
@@ -38,12 +38,6 @@ button.danger,button.danger:hover:enabled{background:#5b2430;border-color:#8d3b4
       n.setAttribute('role', bad ? 'alert' : 'status');
       (document.querySelector('dialog[open]') || document.body).append(n);
       setTimeout(() => n.remove(), bad ? 6000 : 2600);
-    },
-    // POST something that starts a job, and show it in the tray.
-    async job(path, body = {}) {
-      const j = await api(path, body);
-      HD.showJob(j);
-      return j;
     },
     // Event stream. Handlers: out(Uint8Array), end(code), and any other event by name (parsed JSON).
     // Returns a function that closes it. Browsers allow about six connections, so close what is not on screen.

@@ -67,7 +67,7 @@ priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -
     let name = row.str_or("name","") ?? fail resource_bad()
     let args: Vec<str> = [action.clone(),name.clone()]
     let input = ""
-    let bulk = false
+    let count: u64 = 1
     if action == "create" || action == "recreate" {
         let id = row.str_or("id","") ?? fail resource_bad()
         if !id.is_empty() && !is_container_id(id) { fail resource_bad() }
@@ -81,7 +81,7 @@ priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -
     } else if is_action(action,false) || action == "rm" {
         for x in strings(row,"others") ?? fail resource_bad() {
             if !valid_name(x,false) { fail resource_bad() }
-            bulk = true
+            count += 1
             args.push(x.clone())
         }
         if action == "rm" {
@@ -92,10 +92,10 @@ priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -
     if !control_args(args) { fail resource_bad() }
     let cmd: Vec<str> = ["container"]
     for x in args { cmd.push(x.clone()) }
-    let job = JobSpec { kind:if action == "recover" { "recovery" } else { "container" },target:name,action,args:cmd,input,server:req.server.clone(),by:req.who.name.clone(),peer:req.peer.clone() }
+    let job = JobSpec { kind:if action == "recover" { "recovery" } else { "container" },target:name,count,action,args:cmd,input,server:req.server.clone(),by:req.who.name.clone(),peer:req.peer.clone() }
     // A recovery may have no container under the public name. Bulk jobs must
     // not become visible to an account limited to just the first stack.
-    if job.action == "create" || job.action == "recover" || bulk {
+    if job.action == "create" || job.action == "recover" || count > 1 {
         return start_job(mut s,job)?
     }
     park_read(mut s,req,"container",job.target,job.action,"",.Some(job.clone()))?
@@ -114,27 +114,59 @@ priv fn resource_id(rows: Vec<Record>, name: str) -> str needs { std.sys.Env } f
     id
 }
 
-priv fn control_run(s: Settings, ticket: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+priv fn control_target(s: Settings, a: Vec<str>, name: str, rows: Vec<Record>) needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let id = resource_id(rows,name)?
+    let action = a[0].clone()
+    let args: Vec<str> = ["container",action.clone()]
+    if action == "rm" {
+        if a.contains("--force") { args.push("--force") }
+        if a.contains("--volumes") { args.push("--volumes") }
+    }
+    if action == "kill" && a.len() == 3 { args.push("--signal"); args.push(a[2].clone()) }
+    args.push("--")
+    args.push(id)
+    if action == "rename" { args.push(a[2].clone()) }
+    docker_quiet(s.socket,args)?
+}
+
+priv fn control_names(a: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    let finish = if a[0] == "rename" || a[0] == "kill" { 2 } else { a.len() }
+    for i in 1..finish { if !a[i].starts_with("--") { names.push(a[i].clone()) } }
+    names
+}
+
+priv fn skip_targets(names: Vec<str>, start: u64, mut outcomes: Vec<TargetOutcome>) needs { std.sys.Stdio } {
+    for i in start..names.len() {
+        outcomes.push(TargetOutcome { name:names[i].clone(), status:.Skipped })
+        emit("${names[i]}: skipped\n")
+    }
+}
+
+priv fn control_run(s: Settings, ticket: str, mut outcomes: Vec<TargetOutcome>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
     let a = s.rest.clone()
     let action = a[0].clone()
     if action == "recreate" || action == "recover" { let _ = swap_command(s,ticket,.None)?; return }
     if action == "create" { create_container(s)?; return }
-    let rows = records(s.socket)?
-    let finish = if action == "rename" || action == "kill" { 2 } else { a.len() }
-    for i in 1..finish {
-        if a[i].starts_with("--") { continue }
-        let id = resource_id(rows,a[i])?
-        let args: Vec<str> = ["container",action.clone()]
-        if action == "rm" {
-            if a.contains("--force") { args.push("--force") }
-            if a.contains("--volumes") { args.push("--volumes") }
+    let names = control_names(a)
+    let read = try records(s.socket)
+    if read is .Err(e) {
+        if names.len() > 1 { skip_targets(names,0,mut outcomes) }
+        fail e.clone()
+    }
+    let .Ok(rows) = read else { fail resource_bad() }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let result = try control_target(s,a,name,rows)
+        if result is .Err(e) {
+            if names.len() == 1 { fail e.clone() }
+            outcomes.push(TargetOutcome { name:name.clone(), status:.Failed })
+            emit("$name: $action failed\n")
+            skip_targets(names,i+1,mut outcomes)
+            fail Problem { code:e.code, message:"$name: ${e.message}" }
         }
-        if action == "kill" && a.len() == 3 { args.push("--signal"); args.push(a[2].clone()) }
-        args.push("--")
-        args.push(id)
-        if action == "rename" { args.push(a[2].clone()) }
-        docker_quiet(s.socket,args)?
-        emit("${a[i]}: $action succeeded\n")
+        if names.len() > 1 { outcomes.push(TargetOutcome { name:name.clone(), status:.Completed }) }
+        emit("$name: $action succeeded\n")
     }
 }
 
@@ -146,7 +178,8 @@ priv fn command_control(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.
     if !control_args(s.rest) { fail Usage { message:"container ACTION NAME [SIGNAL|NEW_NAME|--force|--volumes]; create and recreate [--start] [--keep-defaults] read JSON from stdin; recover NAME restores an interrupted edit" } }
     let kind = if s.rest[0] == "recover" { "recovery" } else { "container" }
     let turn = begin_turn(s.state,kind,s.rest[1],s.rest[0])?
-    let result = try control_run(s,turn.ticket)
-    end_turn(s.state,turn,result.is_ok())?
+    let outcomes: Vec<TargetOutcome> = []
+    let result = try control_run(s,turn.ticket,mut outcomes)
+    end_targets(s.state,turn,result.is_ok(),outcomes)?
     if result is .Err(e) { fail e.clone() }
 }

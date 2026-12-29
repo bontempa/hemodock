@@ -44,7 +44,7 @@ priv fn valid_target(text: str) -> bool {
 }
 
 priv fn searchable(e: Event) -> str {
-    let result = if e.ok { "ok done" } else { "failed" }
+    let result = if e.kind.ends_with("-skipped") { "skipped" } else if e.ok { "ok done" } else { "failed" }
     std.text.lower("${e.target} ${e.action} ${e.kind} ${e.source} $result ${e.at} ${e.seconds}")
 }
 
@@ -228,9 +228,21 @@ priv fn begin_turn(state: str, kind: str, target: str, action: str) -> Turn need
     Turn { ticket, lease }
 }
 
+@derive(Copy)
+pub enum TargetStatus { Completed, Failed, Skipped }
+
+pub struct TargetOutcome {
+    pub name: str
+    pub status: TargetStatus
+}
+
 priv fn end_turn(state: str, t: Turn, ok: bool) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+    end_targets(state,t,ok,[])?
+}
+
+priv fn end_targets(state: str, t: Turn, ok: bool, outcomes: Vec<TargetOutcome>) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
     defer Journal.release(t.lease)
-    if !(try complete(state,t.ticket,ok,1)).is_ok() {
+    if !(try complete_targets(state,t.ticket,ok,1,outcomes)).is_ok() {
         let outcome = if ok { "succeeded" } else { "failed" }
         fail Problem { message: "action $outcome; history commit uncertain (${t.ticket}); check history-pending, do not retry Docker" }
     }
@@ -245,6 +257,11 @@ priv fn action_lease(dir: str, exclusive: i32) -> i32 needs { std.sys.Fs, Journa
 }
 
 priv fn complete(dir: str, ticket: str, ok: bool, claimed: i64) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+    complete_targets(dir,ticket,ok,claimed,[])?
+}
+
+// Close the admission ticket and publish every outcome in one transaction.
+priv fn complete_targets(dir: str, ticket: str, ok: bool, claimed: i64, outcomes: Vec<TargetOutcome>) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
     let fd = history_lock(dir)?
     defer Journal.unlock(fd)
     let bad = history_error()
@@ -255,10 +272,22 @@ priv fn complete(dir: str, ticket: str, ok: bool, claimed: i64) needs { std.sys.
     let e = reserved(mut db,ticket,claimed)?
     e.ok = ok
     e.seconds = elapsed(e.at)
-    insert_event(mut db,e)?
+    let total = 1
+    if outcomes.is_empty() { insert_event(mut db,e)? }
+    else {
+        total = outcomes.len()
+        for outcome in outcomes {
+            let item = e.clone()
+            item.target = outcome.name.clone()
+            item.ok = outcome.status is .Completed
+            if outcome.status is .Skipped { item.kind = "${e.kind}-skipped" }
+            insert_event(mut db,item)?
+        }
+    }
     let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ticket)]
     let _ = db.exec_params("DELETE FROM reservations WHERE ticket=?",args.view_of()) ?? fail bad
-    let _ = db.exec("UPDATE hemodock_v2 SET pending=pending-1,total=total+1") ?? fail bad
+    let delta: Vec<bsqlite.OwnedVal> = [.Int(total.to_i64())]
+    let _ = db.exec_params("UPDATE hemodock_v2 SET pending=pending-1,total=total+?",delta.view_of()) ?? fail bad
     validate(mut db)?
     let _ = db.exec("COMMIT") ?? fail bad
 }

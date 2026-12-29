@@ -95,6 +95,10 @@ jobs:
           python3 tests/integrations.py "$BINARY"
           python3 tests/lan.py "$BINARY"
           python3 tests/hostile.py "$BINARY"
+          python3 tests/regressions.py "$BINARY"
+          d=$(mktemp -d)
+          cc -Wall -Wextra -Werror updater/journal.c updater/tests/journal.c -Wl,--wrap=fsync -o "$d/hdu-journal-test"
+          "$d/hdu-journal-test" "$d"
       - name: Verify theme and log filters in Chromium
         if: matrix.target == 'linux-x86_64'
         run: node tests/theme-logs.cjs "$BINARY"

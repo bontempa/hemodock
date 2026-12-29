@@ -14,7 +14,7 @@ const UI_TERMINAL: str = r##"<style>
 .hd-key{position:absolute;left:10px;bottom:65px;opacity:0;width:1px;height:1px;font-size:16px;pointer-events:none}
 .hd-key:focus+.hd-vt{border-color:var(--blue)}
 .hd-keys button{padding:6px;flex:auto;min-width:32px}
-.hd-console button[aria-pressed=true]{color:var(--blue);background:#233451}
+.hd-console button[aria-pressed=true]{color:var(--blue);background:var(--tint)}
 .hd-rates{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
 .hd-rates div{background:var(--raised);border-radius:10px;padding:12px;display:grid;gap:6px}
 .hd-rates strong{font-size:16px}
