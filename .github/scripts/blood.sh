@@ -9,9 +9,19 @@ case $(uname -m) in
 esac
 sdk=$(mktemp -d)
 url=https://github.com/anomalyco/blood/releases/download/v$version
-curl --retry 3 -fsSL "$url/blood-$version-linux-$arch.tar.gz" -o "$sdk/sdk.tgz"
-printf '%s  %s\n' "$digest" "$sdk/sdk.tgz" | sha256sum -c -
-tar xzf "$sdk/sdk.tgz" -C "$sdk"
+asset="blood-$version-linux-$arch.tar.gz"
+archive="$sdk/$asset"
+cached="${BLOOD_SDK_DOWNLOAD_DIR:-$sdk}/$asset"
+if [[ -f $cached ]] && printf '%s  %s\n' "$digest" "$cached" | sha256sum -c --status; then
+  archive=$cached
+else
+  curl --retry 3 -fsSL "$url/$asset" -o "$archive"
+  printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+  if [[ $cached != "$archive" ]]; then
+    install -D -m 0644 "$archive" "$cached"
+  fi
+fi
+tar xzf "$archive" -C "$sdk"
 export PATH="$sdk:/usr/lib/llvm-18/bin:$PATH" BLOOD_CPU=generic
 export BLOOD_CC=/usr/bin/clang-18 BLOOD_CACHE_DIR="$HOME/.cache/blood"
 mkdir -p -m 700 "$BLOOD_CACHE_DIR"

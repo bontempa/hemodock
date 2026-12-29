@@ -1,5 +1,17 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore:
+      - 'dependabot/**'
+    tags:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 permissions:
   contents: read
 
@@ -21,9 +33,25 @@ jobs:
           persist-credentials: false
       - name: Install native build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 gcc
+          missing=()
+          for package in clang-18 lld-18 gcc; do
+            if [[ $(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}' "$package" 2>/dev/null) != 'ok installed' ]]; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+      - name: Cache Blood SDK download
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-sdk
+          key: blood-sdk-linux-${{ runner.arch }}-${{ hashFiles('.github/scripts/blood.sh') }}
       - name: Check, lint, build and test
+        env:
+          BLOOD_SDK_DOWNLOAD_DIR: ${{ github.ref_type != 'tag' && format('{0}/blood-sdk', runner.temp) || '' }}
         run: |
           source .github/scripts/blood.sh
           git diff --exit-code -- package.lock
@@ -69,13 +97,18 @@ jobs:
           name: hemodock-${{ matrix.target }}
           path: hemodock-v*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+          compression-level: 0
 
   publish:
     needs: test
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Validate release tag
         run: '[[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
@@ -84,6 +117,12 @@ jobs:
           pattern: hemodock-linux-*
           merge-multiple: true
           path: dist
+      - name: Attest both release archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/hemodock-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/hemodock-${{ github.ref_name }}-linux-arm64.tar.gz
       - name: Publish both archives and checksums
         working-directory: dist
         env:
