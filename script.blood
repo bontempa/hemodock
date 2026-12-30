@@ -64,6 +64,8 @@ const SCRIPT: str = r##"<script>
     refresh: 'M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8',
     close: 'M5 5l14 14M19 5 5 19',
     search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+    up: 'M6 15l6-6 6 6',
+    down: 'M6 9l6 6 6-6',
     open: 'M14 3h7v7m0-7L10 14M9 5H4v15h15v-5',
     wrap: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4',
     copy: 'M9 9h12v12H9zM5 15H3V3h12v2',
@@ -98,6 +100,9 @@ const SCRIPT: str = r##"<script>
     ['reload', 'refresh', 'Refresh'],
     ['logout', 'logout', 'Sign out'],
     ['close', 'close', 'Close panel'],
+    ['prevLogHit', 'up', 'Previous match'],
+    ['nextLogHit', 'down', 'Next match'],
+    ['closeLogFind', 'close', 'Close find'],
     ['wrap', 'wrap', 'Wrap lines'],
     ['refresh', 'refresh', 'Refresh logs'],
     ['copy', 'copy', 'Copy logs'],
@@ -1381,7 +1386,8 @@ const SCRIPT: str = r##"<script>
   $('close').onclick = requestClose;
   inspect.oncancel = (e) => {
     e.preventDefault();
-    requestClose();
+    if (!$('reader').hidden && !$('logFind').hidden) setLogFind(false);
+    else requestClose();
   };
   inspect.onclick = (e) => {
     if (e.target === inspect && e.clientX < inspect.getBoundingClientRect().left) requestClose();
@@ -1425,6 +1431,7 @@ const SCRIPT: str = r##"<script>
       $('auto').checked = true;
       $('query').value = '';
       $('logStream').value = '';
+      resetLogFind();
       pause(false);
       text($('fields'), 'Loading…');
       text(logs, 'Loading…');
@@ -1578,11 +1585,79 @@ const SCRIPT: str = r##"<script>
     second: '2-digit',
     hourCycle: 'h23'
   });
-  function drawLogs() {
+  const logFind = $('logFind'), logNeedle = $('logNeedle'), openLogFind = $('openLogFind'),
+    prevLogHit = $('prevLogHit'), nextLogHit = $('nextLogHit');
+  let logHits = [], logHit = null, logHitIndex = 0;
+  function resetLogFind() {
+    logFind.hidden = true;
+    openLogFind.setAttribute('aria-expanded', 'false');
+    logNeedle.value = '';
+    updateLogHit([], 0);
+    logs.classList.remove('finding');
+  }
+  function setLogFind(open) {
+    if (!open) {
+      resetLogFind();
+      drawLogs();
+      openLogFind.focus();
+      return;
+    }
+    logFind.hidden = false;
+    openLogFind.setAttribute('aria-expanded', 'true');
+    logNeedle.focus();
+    logNeedle.select();
+  }
+  function updateLogHit(hits, index, reveal = false) {
+    logHits = hits;
+    logHitIndex = hits.length ? Math.min(index, hits.length - 1) : 0;
+    const next = hits[logHitIndex] || null;
+    if (next !== logHit) {
+      logHit?.classList.remove('current');
+      logHit = next;
+      logHit?.classList.add('current');
+    }
+    prevLogHit.disabled = nextLogHit.disabled = !hits.length;
+    text($('logPosition'), hits.length ? `${fmt(logHitIndex + 1)} of ${fmt(hits.length)}`
+      : logNeedle.value ? 'No matches' : '');
+    if (!reveal || !logHit) return;
+    const bounds = logs.getBoundingClientRect(), hit = logHit.getBoundingClientRect();
+    if (hit.top < bounds.top + 8 || hit.bottom > bounds.bottom - 48)
+      logs.scrollTop += hit.top - bounds.top - logs.clientHeight / 3;
+    if (hit.left < bounds.left + 8 || hit.right > bounds.right - 12)
+      logs.scrollLeft += hit.left - bounds.left - 12;
+    if ($('auto').checked) pause(logs.scrollHeight - logs.clientHeight - logs.scrollTop > 6);
+  }
+  function stepLogHit(delta) {
+    if (logHits.length) updateLogHit(logHits, (logHitIndex + delta + logHits.length) % logHits.length, true);
+  }
+  openLogFind.onclick = () => setLogFind(logFind.hidden);
+  $('closeLogFind').onclick = () => setLogFind(false);
+  prevLogHit.onclick = () => stepLogHit(-1);
+  nextLogHit.onclick = () => stepLogHit(1);
+  logNeedle.oninput = () => drawLogs(true);
+  inspect.addEventListener('keydown', (e) => {
+    if ($('reader').hidden || ask.open || e.defaultPrevented || e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      setLogFind(true);
+    } else if (e.key === 'Escape' && !logFind.hidden) {
+      e.preventDefault();
+      setLogFind(false);
+    } else if (e.target === logNeedle && e.key === 'Enter') {
+      e.preventDefault();
+      stepLogHit(e.shiftKey ? -1 : 1);
+    }
+  });
+  const literalLogExpression = (s) => s ? new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+  function drawLogs(resetFind = false) {
     const q = $('query').value,
       channel = $('logStream').value,
       pool = channel ? entries.filter((line) => line.stream === channel) : entries,
-      re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+      re = literalLogExpression(q),
+      needle = logNeedle.value,
+      highlight = needle || q,
+      markRe = needle ? literalLogExpression(needle) : re;
+    logs.classList.toggle('finding', !!needle);
     let count = 0;
     visible = q
       ? pool.filter((l) => {
@@ -1597,6 +1672,7 @@ const SCRIPT: str = r##"<script>
     if (!visible.length) {
       const empty = channel ? `No ${channel === 'err' ? 'stderr' : 'stdout'} lines in this log window.` : 'No log lines.';
       text(logs, q ? 'No matches.' : empty);
+      updateLogHit([], 0);
       return;
     }
     if (logs.firstChild?.nodeType === 3) logs.replaceChildren();
@@ -1611,11 +1687,11 @@ const SCRIPT: str = r##"<script>
       },
       (row, { l }) => {
         const [time, stream, msg] = row.children;
-        if (row.raw === l.text && row.at === l.at && row.channel === l.stream && row.q === q) return;
+        if (row.raw === l.text && row.at === l.at && row.channel === l.stream && row.highlight === highlight) return;
         row.raw = l.text;
         row.at = l.at;
         row.channel = l.stream;
-        row.q = q;
+        row.highlight = highlight;
         time.title = l.at;
         const t = Date.parse(l.at);
         text(time, Number.isFinite(t) ? clock.format(t) : l.at);
@@ -1624,23 +1700,25 @@ const SCRIPT: str = r##"<script>
         text(stream, err ? 'stderr' : 'stdout');
         row.className =
           err || /\b(error|fatal|panic|failed)\b/i.test(l.text) ? 'hot' : /\bwarn(ing)?\b/i.test(l.text) ? 'warn' : '';
-        if (!q) {
+        if (!markRe) {
           msg.replaceChildren(document.createTextNode(l.text));
           return;
         }
-        const parts = [];
+        const parts = document.createDocumentFragment();
         let offset = 0;
-        for (const m of l.text.matchAll(re)) {
-          parts.push(l.text.slice(offset, m.index), el('mark', m[0]));
+        for (const m of l.text.matchAll(markRe)) {
+          parts.append(l.text.slice(offset, m.index), el('mark', m[0]));
           offset = m.index + m[0].length;
         }
-        msg.replaceChildren(...parts, l.text.slice(offset));
+        msg.replaceChildren(parts, l.text.slice(offset));
       }
     );
     if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
+    const hits = needle ? Array.from(logs.querySelectorAll('mark')) : [];
+    const retained = resetFind ? 0 : hits.indexOf(logHit);
+    updateLogHit(hits, retained < 0 ? logHitIndex : retained, resetFind);
   }
-  $('query').oninput = drawLogs;
-  $('logStream').onchange = drawLogs;
+  $('query').oninput = $('logStream').onchange = () => drawLogs(true);
   async function loadLogs(auto = false) {
     if (
       !inspect.open ||

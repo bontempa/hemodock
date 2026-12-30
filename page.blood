@@ -85,11 +85,17 @@ const SHELL: str = r##"</head><body>
 <div class="row tabs"><button id="logTab">Logs</button><button id="detailTab">Details</button></div></div>
 <section id="tabBody" hidden></section>
 <section id="facts" hidden><p role="alert" id="detailError"></p><div id="fields"></div></section>
-<section id="reader"><div class="row logbar"><label class="entry"><input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
+<section id="reader"><div class="logbar">
+<div class="logfilters"><label class="entry"><input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
+<button id="openLogFind" aria-expanded="false" aria-controls="logFind" aria-keyshortcuts="Control+f Meta+f">Find</button></div>
+<div class="logsettings"><div class="logscope">
 <select id="logStream" aria-label="Log stream"><option value="">All streams</option><option value="out" translate="no">stdout</option><option value="err" translate="no">stderr</option></select>
-<select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select>
-<label class="row"><input type="checkbox" id="auto" checked>Follow</label><button id="wrap" aria-pressed="true"></button><button id="refresh"></button><button id="copy"></button><button id="download"></button></div>
-<p id="logError" role="alert"></p><pre id="logs" tabindex="0" aria-label="Container logs"></pre><button id="jump" class="primary" hidden>Jump to latest</button></section>
+<select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select></div>
+<div class="logactions"><label class="row"><input type="checkbox" id="auto" checked>Follow</label><button id="wrap" aria-pressed="true"></button><button id="refresh"></button><button id="copy"></button><button id="download"></button></div></div>
+</div><div id="logFind" hidden>
+<label class="entry"><input type="search" id="logNeedle" name="find" placeholder="Find in logs…" aria-label="Find in logs" spellcheck="false" autocomplete="off"></label>
+<div class="logfind-actions"><span id="logPosition" role="status"></span><button id="prevLogHit" disabled></button><button id="nextLogHit" disabled></button><button id="closeLogFind"></button></div></div>
+<p id="logError" role="alert"></p><div id="logViewport"><div id="logs" tabindex="0" role="region" aria-label="Container logs" translate="no"></div><button id="jump" class="primary" hidden>Jump to latest</button></div></section>
 </dialog>
 <aside id="job" class="card" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button id="dismiss" class="push">Dismiss</button></div><pre tabindex="0" id="transcript"></pre><p role="alert" id="joberror"></p></aside>
 <dialog class="card" id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><ul id="affected"></ul><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>

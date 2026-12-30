@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ui = require('./ui.cjs');
 
+const stack = 'fixture-mixed-stack';
 const names = ['fixture-alpha', 'fixture-beta'];
 const ids = ['a'.repeat(64), 'b'.repeat(64)];
 const at = '2025-01-01T12:00:00Z';
@@ -28,7 +29,8 @@ async function run() {
   const socket = path.join(dir, 'engine.sock');
   process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   const rows = names.map((name, i) => ({ Id: ids[i], Names: ['/' + name], Image: 'fixture',
-    ImageID: 'sha256:' + ids[i], State: 'running', Status: 'Up', Ports: [], Labels: {}, Created: 1 }));
+    ImageID: 'sha256:' + ids[i], State: i ? 'exited' : 'running', Status: i ? 'Exited' : 'Up', Ports: [],
+    Labels: { 'com.docker.compose.project': stack, 'com.docker.compose.service': name }, Created: 1 }));
   const engine = http.createServer((req, res) => {
     let data;
     if (req.method !== 'GET') writes.push(req.method + ' ' + req.url);
@@ -234,21 +236,147 @@ async function run() {
     await logs.getByText('polled stderr').waitFor();
     assert.deepEqual(await visible(), [second, 'refreshed stderr [A]', 'polled stderr [A]']);
     assert.equal(await query.inputValue(), '[a]');
+    await page.setViewportSize({ width: 1440, height: 800 });
+    const openFind = page.getByRole('button', { name: 'Find', exact: true });
+    const find = page.getByRole('searchbox', { name: 'Find in logs', exact: true });
+    const next = page.getByRole('button', { name: 'Next match', exact: true });
+    const prev = page.getByRole('button', { name: 'Previous match', exact: true });
+    const position = page.locator('#logPosition');
+    const current = logs.locator('mark.current');
+    const match = async (label, value, index) => {
+      assert.equal(await position.textContent(), label);
+      assert.equal(await current.textContent(), value);
+      assert.equal(await logs.locator('mark').nth(index).evaluate(n => n.classList.contains('current')), true);
+    };
+    await follow.uncheck();
+    const beforeFind = logRequests.length;
+    await logs.focus();
+    await page.keyboard.press('Control+f');
+    assert.equal(await find.evaluate(n => n === document.activeElement), true);
+    await find.fill('[a]');
+    assert.equal(await logs.locator('mark').count(), 4);
+    await match('1 of 4', '[A]', 0);
+    await find.press('Shift+Enter');
+    await match('4 of 4', '[A]', 3);
+    await find.press('Enter');
+    await match('1 of 4', '[A]', 0);
+    await next.click();
+    await match('2 of 4', '[A]', 1); // Two distinct matches on the same line.
+    await prev.click();
+    await match('1 of 4', '[A]', 0);
+    await find.fill('no match in window');
+    assert.equal(await position.textContent(), 'No matches');
+    assert.equal(await prev.isDisabled(), true);
+    assert.equal(await next.isDisabled(), true);
+    assert.deepEqual(await visible(), [second, 'refreshed stderr [A]', 'polled stderr [A]']);
+    await find.press('Escape');
+    assert.equal(await find.isVisible(), false);
+    assert.equal(await openFind.evaluate(n => n === document.activeElement), true);
+    assert.equal(await query.inputValue(), '[a]');
+    assert.equal(await logs.locator('mark').count(), 4); // Filter highlights restored.
+    assert.equal(logRequests.length, beforeFind, 'Find and navigation must stay local');
+
+    await page.setViewportSize({ width: 320, height: 700 });
+    await openFind.click();
+    await find.fill('stderr');
+    await next.click();
+    await match('2 of 2', 'stderr', 1);
+    await page.getByRole('button', { name: 'Copy logs', exact: true }).click();
+    // Copy still includes the first filtered line, which Find did not match.
+    const filteredExport = [second, 'refreshed stderr [A]', 'polled stderr [A]'].map(text => `${at} stderr ${text}`).join('\n');
+    await page.waitForFunction(async expected => (await navigator.clipboard.readText()) === expected, filteredExport);
+    const findDownload = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download logs' }).click();
+    assert.equal(fs.readFileSync(await (await findDownload).path(), 'utf8'), filteredExport);
+
+    let releaseSelection;
+    const selectionHold = new Promise(resolve => { releaseSelection = resolve; });
+    await page.route(url => url.origin === origin && url.pathname.endsWith('/logs') && url.search === '?tail=200', async route => {
+      await selectionHold;
+      await route.continue();
+    }, { times: 1 });
+    const unmatched = '[A] nonmatching arrival';
+    alpha.push([2, unmatched]);
+    try {
+      const requested = page.waitForRequest(r => r.url().includes('/logs?'));
+      await follow.check();
+      const request = await requested;
+      await current.evaluate(node => getSelection().selectAllChildren(node));
+      releaseSelection();
+      await (await request.response()).finished();
+      await page.clock.fastForward(3000);
+      assert.equal(await page.evaluate(() => getSelection().toString()), 'stderr');
+      assert.equal(await logs.getByText(unmatched, { exact: false }).count(), 0);
+      await match('2 of 2', 'stderr', 1);
+    } finally {
+      releaseSelection();
+    }
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.clock.fastForward(3000);
+    await logs.getByText(unmatched).waitFor();
+    await match('2 of 2', 'stderr', 1);
+    alpha.push([2, '[A] another stderr match']);
+    await page.clock.fastForward(3000);
+    await logs.getByText('another stderr match').waitFor();
+    await match('2 of 3', 'stderr', 1);
+
+    const long = [2, '[A] ' + 'x'.repeat(1600) + ' end-of-long-line'];
+    alpha.push(long);
+    await page.getByRole('button', { name: 'Refresh logs', exact: true }).click();
+    await logs.getByText('end-of-long-line').waitFor();
+    await follow.uncheck();
+    await find.fill('end-of-long-line');
+    await match('1 of 1', 'end-of-long-line', 0);
+    assert.equal(await logs.evaluate(n => n.scrollWidth - n.clientWidth), 0, 'long token wraps within the phone viewport');
+    const wrap = page.getByRole('button', { name: 'Wrap lines', exact: true });
+    await wrap.click();
+    await next.click();
+    assert.ok(await logs.evaluate(n => n.scrollLeft) > 0, 'find scrolls horizontally in no-wrap mode');
+    assert.ok(await current.evaluate(n => {
+      const hit = n.getBoundingClientRect(), viewport = n.closest('#logs').getBoundingClientRect();
+      return hit.left >= viewport.left && hit.right <= viewport.right && hit.top >= viewport.top && hit.bottom <= viewport.bottom;
+    }), 'the offscreen match was revealed on both axes');
+    await wrap.click();
+
     assert.ok(logRequests.every(url => url === '/logs?stdout=1&stderr=1&timestamps=1&tail=200'));
     for (const width of [320, 390, 800, 801, 1000, 1440]) {
       await page.setViewportSize({ width, height: 800 });
       assert.equal(await page.locator('#inspect').evaluate(n => n.scrollWidth - n.clientWidth), 0, `drawer overflow at ${width}px`);
+      assert.equal(await page.locator('#logFind').evaluate(n => n.scrollWidth - n.clientWidth), 0, `find overflow at ${width}px`);
+      const searchRect = await find.boundingBox(), previousRect = await prev.boundingBox(), logRect = await logs.boundingBox();
+      assert.ok(searchRect.width >= 64 && searchRect.x + searchRect.width <= previousRect.x, `find input has room at ${width}px`);
+      assert.ok(logRect.y >= previousRect.y + previousRect.height && logRect.height >= 180, `logs clear the toolbar at ${width}px`);
+      assert.ok(await current.isVisible());
     }
     await page.getByRole('button', { name: 'Close panel' }).click();
     await page.getByRole('link', { name: names[1], exact: true }).click();
     await logs.getByText(beta).waitFor();
     assert.equal(await stream.inputValue(), '');
     assert.equal(await query.inputValue(), '');
+    assert.equal(await find.isVisible(), false);
+    await openFind.click();
+    assert.equal(await find.inputValue(), '');
+    await page.getByRole('button', { name: 'Close find', exact: true }).click();
     await stream.selectOption('err');
     assert.equal(await logs.textContent(), 'No stderr lines in this log window.');
     await stream.selectOption('out');
     assert.deepEqual(await visible(), [beta]);
     await page.getByRole('button', { name: 'Close panel' }).click();
+
+    await page.evaluate(() => { location.hash = '#stacks'; });
+    const meta = page.locator('.stack .meta').filter({ has: page.getByRole('heading', { name: stack }) });
+    const actions = page.locator('.stack .actions').filter({ has: page.getByRole('button', { name: 'Live logs ' + stack }) });
+    await meta.waitFor();
+    await actions.waitFor();
+    assert.equal(await actions.getByRole('button').count(), 6);
+    for (const width of [320, 390, 590, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      const title = await meta.getByRole('heading').boundingBox(), status = await meta.getByText('1/2').boundingBox(),
+        tools = await actions.boundingBox();
+      assert.ok(title.width > 100 && status.width > 0, `stack title and status have room at ${width}px`);
+      if (width <= 590) assert.ok(tools.y >= Math.max(title.y + title.height, status.y + status.height),
+        `stack actions must be below the title and status at ${width}px`);
+    }
 
     await theme.click();
     await mode('auto', 'light');
@@ -262,6 +390,6 @@ async function run() {
     assert.deepEqual(await cookies(), { hemo_theme: 'auto' });
     assert.deepEqual(writes, []);
     assert.deepEqual(unavailable, [], 'unexpected unavailable API routes');
-  }, { args: ['--socket', socket], signIn: false });
+  }, { args: ['--socket', socket, '--allow-actions', '--allow-manage'], signIn: false });
 }
 run().catch(error => { console.error(error); process.exit(1); });

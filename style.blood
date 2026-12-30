@@ -130,7 +130,7 @@ a.port:hover{color:var(--text)}
 /* Inventory */
 #chips{margin:0 0 14px}
 #chips button{border-radius:20px;color:var(--muted)}
-#chips [aria-pressed=true],.logbar [aria-pressed=true]{background:var(--tint);border-color:color-mix(in srgb,var(--blue) 40%,var(--line));color:var(--blue)}
+#chips [aria-pressed=true],.logbar [aria-pressed=true],#openLogFind[aria-expanded=true]{background:var(--tint);border-color:color-mix(in srgb,var(--blue) 40%,var(--line));color:var(--blue)}
 .records{padding-block:5px}
 .records table{border-collapse:collapse;width:100%;table-layout:fixed;text-align:left}
 th,td{padding:10px 8px}
@@ -167,7 +167,7 @@ dialog::backdrop{background:rgb(0 0 0 / 75%)}
 #inspect{margin:0 0 0 auto;width:min(760px,94vw);height:100dvh;max-height:none;max-width:none;border-radius:0;padding:max(20px,env(safe-area-inset-top)) 24px calc(20px + var(--tray) + var(--bottom));border-width:0 0 0 1px}
 #inspect[open]{display:flex;flex-direction:column}
 #inspect>*{flex-shrink:0}
-#name{flex:1;font-size:21px}
+#name{flex:1;min-width:0;overflow-wrap:anywhere;font-size:21px}
 .dock>.row+.row{margin-top:10px}
 #ports{gap:12px}
 .metrics{margin:18px 0 4px}
@@ -176,25 +176,38 @@ dialog::backdrop{background:rgb(0 0 0 / 75%)}
 .tabs{border-bottom:1px solid var(--line);gap:24px}
 .tabs button{background:none;border:none;padding:12px 0;color:var(--muted);position:relative;border-radius:0}
 .tabs [aria-pressed=true]{color:var(--text)}
-#inspect #reader{position:relative;display:flex;min-height:300px;flex:1 0 300px;flex-direction:column}
-.logbar{padding:12px 0}
-.logbar .entry{flex:1;min-width:150px;background:var(--bg)}
-#count{font-size:11px;white-space:nowrap}
+#inspect #reader{display:flex;min-height:min-content;flex:1 0 300px;flex-direction:column}
+.logbar{display:grid;gap:8px;padding:12px 0}
+.logfilters,.logsettings,.logscope,.logactions,#logFind:not([hidden]),.logfind-actions{display:flex;align-items:center;gap:6px}
+.logsettings{justify-content:space-between;flex-wrap:wrap}
+.logscope{flex-wrap:wrap}
+.logactions{flex-wrap:wrap}
+.logbar .entry,#logFind .entry{flex:1;min-width:0;background:var(--bg);padding-inline:8px}
+.logbar .entry input,#logFind .entry input{min-width:0}
+#count,#logPosition{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;text-align:end}
+#count{max-width:40%}
+#logFind{margin-bottom:8px;padding:6px;border:1px solid var(--line);border-radius:10px;background:var(--sink)}
+.logfind-actions{justify-content:flex-end;flex:none}
+#logPosition{max-inline-size:12ch}
 input[type=checkbox]{width:16px;height:16px;min-height:0;margin:0;accent-color:var(--blue)}
-.logbar label.row{padding-inline:6px}
-pre{background:var(--bg);white-space:pre-wrap;font:12px/1.65 ui-monospace,monospace;border:1px solid var(--divider);padding:10px;border-radius:10px;overflow:auto}
-#logs{flex:1;height:0;min-height:180px;color:var(--text);overscroll-behavior:contain}
-#logs.nowrap{white-space:pre}
-#logs div{padding:2px 0;content-visibility:auto;contain-intrinsic-size:auto 24px}
+.logactions label.row{flex-wrap:nowrap;padding-inline:4px}
+pre,#logs{background:var(--bg);white-space:pre-wrap;font:12px/1.65 ui-monospace,monospace;border:1px solid var(--divider);padding:10px;border-radius:10px;overflow:auto}
+#logViewport{position:relative;display:flex;flex:1;min-height:180px}
+#logs{position:absolute;inset:0;color:var(--text);overscroll-behavior:contain;overflow-wrap:anywhere}
+#logs.nowrap{white-space:pre;overflow-wrap:normal}
+#logs>div{padding:2px 0}
+#logs:not(.finding)>div{content-visibility:auto;contain-intrinsic-size:auto 24px}
 #logs time,#logs b{margin-right:10px;color:var(--dim);font-weight:400}
 #logs .hot b{color:var(--red)}
 #logs mark{background:var(--orange);color:var(--bg)}
+#logs mark.current{background:var(--blue);color:var(--on-blue);outline:1px solid var(--text);border-radius:2px}
+#logs:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 /* Keep the terminal's ANSI canvas dark while theming the plain log viewer. */
 #tabBody .hd-vt{color-scheme:dark}
 #tabBody .hd-log{background:var(--sink);color:var(--text)}
 #tabBody .hd-console button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
-#jump,.toast{position:absolute;bottom:12px;left:50%;transform:translateX(-50%)}
-.toast{position:fixed;bottom:32px;background:var(--raised);padding:8px 14px;border-radius:8px}
+#jump{position:absolute;bottom:8px;right:18px}
+.toast{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);background:var(--raised);padding:8px 14px;border-radius:8px}
 #fields h3{margin:20px 0 10px}
 dl{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:8px}
 dd{white-space:pre-wrap;display:flex;gap:8px;align-items:center}
@@ -323,18 +336,18 @@ nav{right:14%}
 .metrics .plot{min-height:66px}
 .metrics h3{font-size:14px}
 .dock>.row+.row{margin-top:5px}
-.logbar{gap:5px;padding:8px 0}
-.logbar .entry{flex-basis:55%}
-.logbar label.row{margin-right:auto}
+.logbar{gap:6px;padding:8px 0}
+.logbar .tool,#logFind .tool{min-width:42px}
 #logs{padding:7px;font-size:11px}
-#logs div{contain-intrinsic-size:auto 22px}
 #logs time,#logs b{margin-right:6px}
 dl{grid-template-columns:76px 1fr}
 #job{right:0;width:100%;border-radius:14px 14px 0 0;bottom:calc(var(--nav) + var(--bottom))}
 #inspect #job{bottom:0;padding-bottom:calc(12px + var(--bottom))}
 }
 @media(max-width:590px){.stack{padding:12px 11px 4px}
-.stack>div.row{padding-bottom:9px}
+.stack>div.row{flex-wrap:wrap;gap:8px;padding-bottom:9px}
+.stack>div.row>.meta{min-width:0}
+.stack>div.row>.actions{flex:1 0 100%;justify-content:flex-end;flex-wrap:wrap}
 .stack .actions span{display:none}
 .actions{gap:3px}
 .stack .tile{width:29px;height:29px}
@@ -371,7 +384,6 @@ header .brand img{width:20px;height:20px}
 .line{grid-template-columns:1fr 44px 61px 42px}
 .stack .meta h3{font-size:13px}
 .line{font-size:11px}
-.logbar .entry{flex-basis:50%}
 #chips button{font-size:10px;padding:2px 4px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 .app-note{display:block;white-space:normal;overflow-wrap:anywhere;font-size:12px;line-height:1.5;padding-block:4px}
