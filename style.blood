@@ -34,6 +34,7 @@ header{position:sticky;top:0;z-index:4;background:color-mix(in srgb,var(--sink) 
 .wrap{max-width:1680px;margin:auto;padding-inline:max(var(--edge),env(safe-area-inset-left)) max(var(--edge),env(safe-area-inset-right))}
 header .row{height:66px;flex-wrap:nowrap;gap:10px}
 header :is(.tool,.hc-tool){flex:none;width:42px;height:42px}
+:root[data-theme=light] header #theme:not(:hover){background:var(--sink)}
 #state{color:var(--text);margin-right:4px}
 #state.ok:before,.clear h2 .glyph{color:var(--green)}
 #state.warn:before{color:var(--orange)}

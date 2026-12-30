@@ -1,0 +1,122 @@
+namespace hemodock
+
+// One attached child owns the checked Linux descriptors for the entire request.
+priv struct BrowseBridge {
+    child: std.sys.IoChild
+    pending: std.bytes.Bytes
+    archive: i32
+    client: i32
+    until: u64
+    streaming: bool = false
+}
+
+priv fn browse_u32(b: [u8]) -> u64 {
+    b[0].to_u64()*16777216 + b[1].to_u64()*65536 + b[2].to_u64()*256 + b[3].to_u64()
+}
+
+priv fn browse_fill(mut b: BrowseBridge, amount:u64) needs { std.sys.Clock } fails { Problem } {
+    while b.pending.len()<amount {
+        if std.sys.Clock.now()>b.until { fail transfer_error() }
+        if (b.child.read_stdout_within(mut b.pending,30 * 1000 * 1000 * 1000) ?? fail transfer_error())==0 { fail transfer_error() }
+    }
+}
+
+priv fn browse_send(mut b: BrowseBridge, bytes:[u8]) needs { std.sys.Clock } fails { Problem } {
+    let offset:u64=0
+    let idle=std.sys.Clock.now()+30 * 1000 * 1000 * 1000
+    while offset<bytes.len() {
+        let now=std.sys.Clock.now()
+        if now>b.until || now>idle { fail transfer_error() }
+        let n=b.child.write_some(bytes[offset..]) catch {
+            std.sys.IoError { kind:.WouldBlock,.. } => 0,
+            _ => fail transfer_error(),
+        }
+        if n==0 { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        offset+=n
+        idle=std.sys.Clock.now()+30 * 1000 * 1000 * 1000
+    }
+}
+
+priv fn browse_ask(mut b: BrowseBridge, args:str) needs { std.sys.Clock } fails { Problem } {
+    browse_send(mut b,std.bytes.of_str("[$args]\n"))?
+}
+
+priv fn browse_feed(mut b: BrowseBridge, n:u64) needs { std.sys.Clock,TransferIO } fails { Problem } {
+    if b.archive<0 || n==0 || n>65536 { fail transfer_error() }
+    let block:[u8;65536]=[0;65536]
+    if TransferIO.poll(b.archive,30000)<=0 { fail transfer_error() }
+    let got=TransferIO.read(b.archive,mut block[0..n])
+    if got<0 { fail transfer_error() }
+    let head=std.bytes.Bytes.new()
+    head.push_u32_be(got.to_u32())
+    browse_send(mut b,head.view_of())?
+    browse_send(mut b,block[0..got.to_u64()])?
+}
+
+priv fn browse_answer(mut b: BrowseBridge, mut data:std.bytes.Bytes) -> str needs { std.sys.Clock, TransferIO } fails { Problem } {
+    while true {
+        browse_fill(mut b,5)?
+        let kind=b.pending.view_of()[0]
+        let n=browse_u32(b.pending.view_of()[1..5])
+        if n>16777216 || (kind=='B' && n>65536) || (kind=='I' && n!=4) { fail transfer_error() }
+        browse_fill(mut b,5+n)?
+        let frame=b.pending.view_of()[5..5+n]
+        if kind=='J' || kind=='E' {
+            let value=std.text.from_utf8_slice(frame) ?? fail transfer_error()
+            b.pending.consume(5+n)
+            if kind=='E' { fail browse_reason(value) }
+            return value
+        }
+        if kind=='I' {
+            let count=browse_u32(frame)
+            b.pending.consume(5+n)
+            browse_feed(mut b,count)?
+            continue
+        }
+        if kind!='B' { fail transfer_error() }
+        if b.streaming {
+            if b.client>=0 { transfer_chunk(b.client,frame)? }
+            else { transfer_write(1,frame)? }
+        } else {
+            if data.len()+n>1048577 { fail browse_reason("text") }
+            data.push_bytes(frame)
+        }
+        b.pending.consume(5+n)
+    }
+    fail transfer_error()
+}
+
+priv fn browse_rpc(mut b: BrowseBridge, args:str) -> str needs { std.sys.Clock, TransferIO } fails { Problem } {
+    browse_ask(mut b,args)?
+    let empty=std.bytes.Bytes.new()
+    browse_answer(mut b,mut empty)?
+}
+
+priv fn browse_call(mut b: BrowseBridge,args:str) needs { std.sys.Clock, TransferIO } fails { Problem } {
+    let _=browse_rpc(mut b,args)?
+}
+
+priv fn browse_fact<T:std.Json>(mut b:BrowseBridge,args:str) -> T needs { std.sys.Clock, TransferIO } fails { Problem } {
+    std.json.decode<T>(browse_rpc(mut b,args)?) ?? fail transfer_error()
+}
+
+priv fn browse_download(mut b:BrowseBridge, name:str, mut started:bool) needs { TransferIO } fails { Problem } {
+    started=true
+    b.streaming=true
+    if b.client>=0 { transfer_head(b.client,name,.None)? }
+}
+
+priv fn browse_file_data(mut b:BrowseBridge,f:i32,op:str,tag:str,download:str,mut started:bool) -> str needs { std.sys.Clock,TransferIO } fails { Problem } {
+    if op=="get" {
+        browse_download(mut b,download,mut started)?
+        browse_call(mut b,"\"stream\",$f")?
+        return ""
+    }
+    browse_ask(mut b,"\"read\",$f,1048577")?
+    let data=std.bytes.Bytes.new()
+    let _=browse_answer(mut b,mut data)?
+    if data.len()>1048576 { fail browse_reason("text") }
+    for byte in data.view_of() { if byte==0 { fail browse_reason("text") } }
+    let text=data.to_str() ?? fail browse_reason("text")
+    "{\"text\":${std.json.encode(text)},\"version\":${std.json.encode(tag)}}"
+}

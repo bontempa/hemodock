@@ -1,0 +1,192 @@
+/// Template policy. Secret values and opaque import bodies are materialized by the browser host.
+namespace hemodock_client
+
+@derive(std.Json)
+struct DockField {
+    pub name: str
+    pub label: str
+    pub type: str = "text"
+    pub value: str = ""
+    pub checked: bool = false
+    pub required: bool = false
+    pub placeholder: str = ""
+    pub help: str = ""
+}
+
+@derive(std.Json)
+struct TemplateApp {
+    pub name: str
+    pub notes: str = ""
+    pub port: str = ""
+}
+
+@derive(std.Json)
+struct TemplateMark { pub at: u64, pub token: str }
+
+@derive(std.Json)
+struct TemplateForm { pub app: TemplateApp, pub zone: str, pub marks: Vec<TemplateMark> }
+
+@derive(std.Json)
+struct TemplateChoice { pub title: str, pub note: str, pub fields: Vec<DockField>, pub lan: bool, pub password_chars: str }
+
+priv fn template_tokens() -> Vec<str> { ["'127.0.0.1:", "{{PORT}}", "{{DATA}}", "{{TZ}}", "{{PASSWORD}}", "{{DBPASS}}", "{{SECRET}}"] }
+
+priv fn template_has(marks: Vec<TemplateMark>, token: str) -> bool {
+    for mark in marks { if mark.token == token { return true } }
+    false
+}
+
+priv fn dock_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn dock_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn dock_letter(b: u8) -> bool { dock_lower(b) || (b >= 65 && b <= 90) }
+
+priv fn template_slug(name: str) -> str {
+    let out = ""
+    let hyphen = false
+    let lower = std.text.lower(name)
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b < 128 && (dock_lower(b) || dock_digit(b)) {
+            if hyphen && !out.is_empty() { out.push("-") }
+            out.push_byte(b)
+            hyphen = false
+        } else { hyphen = true }
+    }
+    out
+}
+
+priv fn template_field(name: str, label: str, value: str, kind: str = "text") -> DockField {
+    DockField { name: name.clone(), label: label.clone(), value: value.clone(), type: kind.clone(), required: true }
+}
+
+priv fn template_form(d: TemplateForm) -> TemplateChoice {
+    let a = d.app
+    let fields: Vec<DockField> = [template_field("name", "Stack name", template_slug(a.name))]
+    if template_has(d.marks, "{{PORT}}") { fields.push(template_field("port", "Port on this machine", if a.port.is_empty() { "8080" } else { a.port.clone() }, "number")) }
+    let lan = !a.port.is_empty()
+    if lan {
+        fields.push(DockField { name: "lan", label: "Allow local network access", type: "checkbox",
+            help: "Other devices on your network can reach all published ports at the address below, even if the app has no password." })
+        fields.push(DockField { name: "address", label: "Server’s local IPv4 address", placeholder: "192.168.1.20" })
+    }
+    if template_has(d.marks, "{{DATA}}") { fields.push(template_field("data", "Data folder", "./data")) }
+    if template_has(d.marks, "{{TZ}}") { fields.push(template_field("tz", "Time zone", if d.zone.is_empty() { "UTC" } else { d.zone.clone() })) }
+    if template_has(d.marks, "{{PASSWORD}}") { fields.push(template_field("password", "Generated password", "", "password")) }
+    let suffix = if lan { " Only this machine can reach the published port by default." } else { "" }
+    TemplateChoice { title: a.name.clone(), note: "${a.notes}$suffix", fields, lan,
+        password_chars: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" }
+}
+
+@derive(std.Json)
+struct TemplateDraft {
+    pub marks: Vec<TemplateMark>
+    pub name: str
+    pub port: Option<f64> = .None
+    pub data: str = ""
+    pub tz: str = ""
+    pub address: str = ""
+    pub lan: bool = false
+    pub password_length: u64 = 0
+    pub password_alphabet: bool = true
+}
+
+@derive(std.Json)
+struct TemplatePiece { pub text: str = "", pub slot: str = "" }
+
+@derive(std.Json)
+struct TemplatePatch { pub at: u64, pub width: u64, pub text: str = "", pub slot: str = "" }
+@derive(std.Json)
+struct TemplatePreview { pub name: str, pub title: str, pub patches: Vec<TemplatePatch> }
+
+priv fn template_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    let bytes: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        let n = 0u64
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !dock_digit(b) { return false }
+            n = n * 10 + (b - 48).to_u64()
+        }
+        if n > 255 { return false }
+        bytes.push(n)
+    }
+    bytes[0] == 10 || (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+}
+
+priv fn template_port(value: f64) -> Option<u64> {
+    if value < 1.0 || value > 65535.0 { return .None }
+    let n = value.to_u64()
+    if n.to_f64() == value { .Some(n) } else { .None }
+}
+
+priv fn template_preview(d: TemplateDraft) -> str {
+    if d.name.is_empty() || d.name.len() > 63 { return section_error("Choose a short lowercase stack name.") }
+    for i in 0..d.name.len() {
+        let b = d.name.byte(i)
+        if !(dock_lower(b) || dock_digit(b) || (i > 0 && (b == 95 || b == 45))) { return section_error("Choose a short lowercase stack name.") }
+    }
+    let port = ""
+    if d.port is .Some(value) {
+        let n = template_port(value) ?? return section_error("Choose a port from 1 to 65535.")
+        port = "$n"
+    } else if template_has(d.marks, "{{PORT}}") { return section_error("Choose a port from 1 to 65535.") }
+    if !d.data.is_empty() {
+        let start = if d.data.starts_with("./") { 2u64 } else if d.data.starts_with("/") { 1u64 } else { 0u64 }
+        let bad = start == 0 || start == d.data.len() || d.data.contains("..")
+        for i in start..d.data.len() {
+            let b = d.data.byte(i)
+            if !(dock_letter(b) || dock_digit(b) || b == 32 || b == 95 || b == 46 || b == 47 || b == 45) { bad = true }
+        }
+        if bad { return section_error("Use a folder starting with / or ./ and no parent steps.") }
+    }
+    for i in 0..d.tz.len() {
+        let b = d.tz.byte(i)
+        if !(dock_letter(b) || dock_digit(b) || b == 95 || b == 43 || b == 47 || b == 45) { return section_error("Check the time zone.") }
+    }
+    if template_has(d.marks, "{{PASSWORD}}") && (!d.password_alphabet || d.password_length < 12 || d.password_length > 128) {
+        return section_error("Use at least 12 letters, digits, hyphens or underscores.")
+    }
+    if d.lan && !template_ipv4(d.address) { return section_error("Enter a private IPv4 address assigned to this server.") }
+    let patches: Vec<TemplatePatch> = []
+    for m in d.marks {
+        let slot = match m.token { "{{PASSWORD}}" => "PASSWORD", "{{DBPASS}}" => "DBPASS", "{{SECRET}}" => "SECRET", _ => "" }
+        let text = match m.token {
+            "{{PORT}}" => port.clone(),
+            "{{DATA}}" => d.data.clone(),
+            "{{TZ}}" => d.tz.clone(),
+            "'127.0.0.1:" => { if !d.lan { continue }; "'${d.address}:" },
+            _ => { if slot.is_empty() { continue }; "" },
+        }
+        patches.push(TemplatePatch { at: m.at, width: m.token.len(), text, slot })
+    }
+    std.sort.sort_by_key(mut patches, |p: TemplatePatch| { p.at })
+    std.json.encode(TemplatePreview { name: d.name.clone(), title: "Preview ${d.name}", patches })
+}
+
+@derive(std.Json)
+struct TemplateCard { pub name: str, pub description: str, pub category: str, pub site: str }
+@derive(std.Json)
+struct TemplateFilter { pub rows: Vec<TemplateCard>, pub query: str = "", pub category: Option<str> = .None }
+@derive(std.Json)
+struct TemplateCardRef { pub index: u64, pub guide: bool }
+@derive(std.Json)
+struct TemplateSelection { pub categories: Vec<str>, pub cards: Vec<TemplateCardRef>, pub tokens: Vec<str> }
+
+priv fn template_filter(d: TemplateFilter) -> TemplateSelection {
+    let categories: Vec<str> = []
+    let cards: Vec<TemplateCardRef> = []
+    let q = std.text.lower(d.query)
+    for i in 0..d.rows.len() {
+        let a = d.rows[i]
+        if !categories.contains(a.category) { categories.push(a.category.clone()) }
+        if (if d.category is .Some(c) { a.category == c } else { true }) &&
+            std.text.lower("${a.name} ${a.description}").contains(q) {
+            cards.push(TemplateCardRef { index: i, guide: a.site.starts_with("https://") })
+        }
+    }
+    std.sort.sort_by_key(mut categories, |a: str| { a.clone() })
+    TemplateSelection { categories, cards, tokens: template_tokens() }
+}

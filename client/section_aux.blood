@@ -1,0 +1,99 @@
+/// Small form projections shared by the other Dock sections.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionAux { pub kind: str, pub value: std.json.Value }
+
+@derive(std.Json)
+struct SectionAlertFields {
+    pub url: bool
+    pub recipient: bool
+    pub token: bool
+    pub server: bool
+    pub port: bool
+    pub sender: bool
+    pub user: bool
+    pub password: bool
+}
+
+priv fn section_alert_channel(kind: str) -> SectionAlertFields {
+    let email = kind == "email"
+    let fixed = kind == "telegram" || kind == "pushover"
+    SectionAlertFields { url: !fixed && !email, recipient: fixed || email, token: !email && kind != "slack" && kind != "discord",
+        server: email, port: email, sender: email, user: email, password: email }
+}
+
+@derive(std.Json)
+struct SectionAlertRuleFields { pub threshold: bool, pub restart: bool, pub target: bool }
+
+priv fn section_alert_rule(kind: str) -> SectionAlertRuleFields {
+    SectionAlertRuleFields { threshold: kind == "cpu" || kind == "memory" || kind == "disk", restart: kind == "restart", target: kind != "docker" && kind != "disk" }
+}
+
+priv fn section_alert_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for section in text.split(",") {
+        for name in section.split(" ") { if !name.is_empty() { names.push(name.clone()) } }
+    }
+    names
+}
+
+@derive(std.Json)
+struct SectionVariableScope { pub secret: bool, pub all: bool }
+
+@derive(std.Json)
+struct SectionVariableState { pub lock_all: bool, pub all: bool }
+
+priv fn section_variable_scope(d: SectionVariableScope) -> SectionVariableState {
+    SectionVariableState { lock_all: d.secret, all: d.all && !d.secret }
+}
+
+@derive(std.Json)
+struct SectionVariableSelection { pub text: str, pub name: str = "" }
+
+priv fn section_variable_names(d: SectionVariableSelection) -> Vec<str> {
+    let names: Vec<str> = []
+    for ch in ["\t", "\n", "\r", "\u{000b}", "\u{000c}", "\u{00a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}",
+        "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}"] {
+        if d.text.contains(ch) { return section_variable_names(SectionVariableSelection { text: std.text.join(d.text.split(ch), " "), name: d.name.clone() }) }
+    }
+    for name in section_alert_names(d.text) { if !names.contains(name) { names.push(name.clone()) } }
+    if !d.name.is_empty() && !names.contains(d.name) { names.push(d.name.clone()) }
+    names
+}
+
+@derive(std.Json)
+struct SectionBulk { pub action: str, pub manage: bool, pub names: Vec<str>, pub selected: Vec<bool> }
+
+@derive(std.Json)
+struct SectionBulkBody { pub name: str, pub others: Vec<str> }
+
+@derive(std.Json)
+struct SectionBulkConfirm { pub label: str, pub title: str, pub note: str, pub path: str, pub request: SectionBulkBody }
+
+priv fn section_bulk(d: SectionBulk) -> str {
+    let label = match d.action { "start" => "Start", "stop" => "Stop", "restart" => "Restart", "rm" => if d.manage { "Remove" } else { "" }, _ => "" }
+    if label.is_empty() { return section_error("Choose a permitted action.") }
+    let picked: Vec<str> = []
+    for i in 0..d.names.len() { if i < d.selected.len() && d.selected[i] { picked.push(d.names[i].clone()) } }
+    if picked.is_empty() { return section_error("Choose at least one container.") }
+    let others: Vec<str> = []
+    for i in 1..picked.len() { others.push(picked[i].clone()) }
+    let names = std.text.join(picked, ", ")
+    let suffix = if d.action == "rm" { ". Files outside mounts will be lost. Volumes are kept." } else { "" }
+    std.json.encode(SectionBulkConfirm { label, title: "$label selected containers?", note: "$names$suffix", path: "/api/control/${d.action}",
+        request: SectionBulkBody { name: picked[0].clone(), others: move others } })
+}
+
+priv fn section_aux(payload: SectionAux) -> str fails { std.json.Bad } {
+    let text = std.json.encode(payload.value)
+    match payload.kind {
+        "alert-channel" => std.json.encode(section_alert_channel(std.json.decode<str>(text)?)),
+        "alert-rule" => std.json.encode(section_alert_rule(std.json.decode<str>(text)?)),
+        "alert-names" => std.json.encode(section_alert_names(std.json.decode<str>(text)?)),
+        "variable-scope" => std.json.encode(section_variable_scope(std.json.decode<SectionVariableScope>(text)?)),
+        "variable-names" => std.json.encode(section_variable_names(std.json.decode<SectionVariableSelection>(text)?)),
+        "bulk" => section_bulk(std.json.decode<SectionBulk>(text)?),
+        _ => "",
+    }
+}

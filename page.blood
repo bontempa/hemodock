@@ -1,38 +1,128 @@
 /// Single-origin browser shell and original harbour illustration.
 namespace hemodock
 
-priv fn page() -> str {
+priv fn page(origin: str, passkey: bool) -> str {
     let body = HEAD.clone()
+    body.push(PAGE_FAVICON)
+    body.push("\">\n")
+    if passkey { body.push(UI_PASSKEY_FRAGMENT) }
     body.push(hemocore.ui.STYLE)
     body.push(hemocore.ui.SCRIPT)
     body.push(STYLE)
-    body.push(SHELL)
+    body.push(page_shell(origin.is_empty(), passkey))
     body.push("<script>Hemo.theme(document.getElementById(\"theme\"))</script>")
+    body.push(CLIENT_HOST)
     body.push(SCRIPT)
     body.push(UI_KIT)
     body.push(UI_FILES)
     body.push(UI_GIT)
     body.push(UI_CONTROL)
     body.push(UI_INVENTORY)
+    body.push(page_terminal_key_data())
     body.push(UI_TERMINAL)
     body.push(UI_UPDATES)
     body.push(UI_ALERTS)
     body.push(UI_SCHEDULES)
     body.push(UI_SERVERS)
-    body.push(UI_USERS)
+    if origin.is_empty() { body.push(UI_USERS) }
+    else if passkey { body.push(UI_PASSKEY) }
+    else { body.push(UI_PASSKEY_LAN); body.push("<script>HD.lanSetup(${std.json.encode(origin)})</script>") }
     body.push(UI_TEMPLATES)
+    body.push(UI_REGISTRIES)
+    body.push(UI_BROWSE)
+    body.push(UI_VARIABLES)
     body.push("<script>HD.start()</script></body></html>")
     body
 }
 
 const HEAD: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#101319"><title>hemodock</title><link id="favicon" rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vZG9jayI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJoZW1vZG9jay1nIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agc3RvcC1jb2xvcj0iI2E4NzlmZiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzU0MjZkOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSJ1cmwoI2hlbW9kb2NrLWcpIi8+PGcgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIuNDIiPjxyZWN0IHg9IjEyIiB5PSIxMiIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjEyIiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjM0IiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjwvZz48cGF0aCBmaWxsPSIjZmZmIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDQzIDIxKSByb3RhdGUoMCkiIGQ9Ik0wIC05LjVINy40MVE5LjUgLTkuNSA5LjUgLTcuNDFWMEE5LjUgOS41IDAgMSAxIDAgLTkuNVoiLz48L3N2Zz4=">
-"##
+<meta name="theme-color" content="#101319"><title>hemodock</title><link id="favicon" rel="icon" href=""##
 
-const SHELL: str = r##"</head><body>
+const PAGE_FAVICON: str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vZG9jayI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJoZW1vZG9jay1nIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agc3RvcC1jb2xvcj0iI2E4NzlmZiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzU0MjZkOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSJ1cmwoI2hlbW9kb2NrLWcpIi8+PGcgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIuNDIiPjxyZWN0IHg9IjEyIiB5PSIxMiIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjEyIiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxyZWN0IHg9IjM0IiB5PSIzNCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iNSIvPjwvZz48cGF0aCBmaWxsPSIjZmZmIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDQzIDIxKSByb3RhdGUoMCkiIGQ9Ik0wIC05LjVINy40MVE5LjUgLTkuNSA5LjUgLTcuNDFWMEE5LjUgOS41IDAgMSAxIDAgLTkuNVoiLz48L3N2Zz4="
+
+priv fn page_shell(accounts: bool, passkeys: bool) -> str {
+    let body = ""
+    body.push(r##"</head><body>
 <noscript>Turn on JavaScript to use hemodock.</noscript>
-<div id="harbour"><svg class="scene" aria-hidden="true" viewBox="0 0 480 210" preserveAspectRatio="none">
+<section id="gate" hidden><form id="login" class="card">
+<h1 class="brand" translate="no">"##)
+    body.push("<img width=\"28\" height=\"28\" alt=\"\" src=\"$PAGE_FAVICON\">")
+    body.push(r##"hemodock</h1><label for="token">Access token</label>
+<div class="entry"><input id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" required><button type="button" id="reveal">Show</button></div>
+<p role="alert" id="denied"></p><button id="submit" class="primary">Sign in</button></form></section>
+<div id="app"><a id="skip" href="#main">Skip to content</a>
+<header><div class="wrap row"><h1 class="brand" translate="no">"##)
+    body.push("<img width=\"28\" height=\"28\" alt=\"\" src=\"$PAGE_FAVICON\">")
+    body.push(r##"hemodock</h1>"##)
+    body.push(shell_navigation(accounts, passkeys))
+    body.push(r##"
+<span id="state" role="status" class="push dim">Connecting…</span>"##)
+    body.push(shell_button("reload", "refresh", "Refresh"))
+    body.push(r##"<button type="button" id="theme" aria-label="Theme"></button>"##)
+    body.push(shell_button("logout", "logout", "Sign out", " hidden"))
+    body.push(r##"</div></header>
+<main class="wrap" tabindex="-1" id="main">
+<p class="notice" role="alert" id="offline"></p><p class="notice dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
+<p class="notice" role="alert" id="error"></p>
+<div id="overview"><section id="machine">"##)
+    body.push(HARBOUR)
+    body.push(r##"<h2 id="host" translate="no"></h2><p id="health"></p><p id="engine"></p></section>
+<section class="card metric" id="cpu"></section><section class="card metric" id="memory"></section>
+<section class="card" id="attention"><h2 class="row">"##)
+    body.push(shell_icon("attention"))
+    body.push(r##"Needs attention</h2><div id="signals"></div></section></div>
+<div id="tools" class="row"><div><h2 id="title"></h2><span id="summary" class="dim"></span></div>
+<label class="entry push">"##)
+    body.push(shell_icon("search"))
+    body.push(r##"<input id="filter" name="search" type="search" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>/</kbd></label></div>
+<div id="chips" class="row"></div><p class="notice" role="alert" id="listError"></p><div id="list"></div><p id="empty" role="status"></p>
+<section id="custom" hidden></section>
+</main></div>
+<dialog id="inspect" aria-labelledby="name"><div class="dock">
+<div class="row"><span id="avatar"></span><h2 id="name" translate="no"></h2>"##)
+    body.push(shell_button("close", "close", "Close panel", " autofocus", true))
+    body.push(r##"</div>
+<div class="row"><span id="condition"></span><span id="status" class="dim"></span></div>
+<small id="appStatus"></small>
+<div class="row"><div class="row" id="ports"></div><div class="actions" id="controls"></div></div>
+<p role="alert" id="actionError"></p><div class="metrics"><section class="metric" id="panelcpu"></section><section class="metric" id="panelmemory"></section></div>
+<div class="row tabs"><button id="logTab">Logs</button><button id="detailTab">Details</button></div></div>
+<section id="tabBody" hidden></section>
+<section id="facts" hidden><p role="alert" id="detailError"></p><div id="fields"></div></section>
+<section id="reader"><div class="logbar">
+<div class="logfilters"><label class="entry">"##)
+    body.push(shell_icon("search"))
+    body.push(r##"<input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
+<button id="openLogFind" aria-expanded="false" aria-controls="logFind" aria-keyshortcuts="Control+f Meta+f">Find</button></div>
+<div class="logsettings"><div class="logscope">
+<select id="logStream" aria-label="Log stream"><option value="">All streams</option><option value="out" translate="no">stdout</option><option value="err" translate="no">stderr</option></select>
+<select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select></div>
+<div class="logactions"><label class="row"><input type="checkbox" id="auto" checked>Follow</label>"##)
+    body.push(shell_button("wrap", "wrap", "Wrap lines", " aria-pressed=\"true\""))
+    body.push(shell_button("refresh", "refresh", "Refresh logs"))
+    body.push(shell_button("copy", "copy", "Copy logs"))
+    body.push(shell_button("download", "download", "Download logs"))
+    body.push(r##"</div></div>
+</div><div id="logFind" hidden>
+<label class="entry">"##)
+    body.push(shell_icon("search"))
+    body.push(r##"<input type="search" id="logNeedle" name="find" placeholder="Find in logs…" aria-label="Find in logs" spellcheck="false" autocomplete="off"></label>
+<div class="logfind-actions"><span id="logPosition" role="status"></span>"##)
+    body.push(shell_button("prevLogHit", "up", "Previous match", " disabled"))
+    body.push(shell_button("nextLogHit", "down", "Next match", " disabled"))
+    body.push(shell_button("closeLogFind", "close", "Close find"))
+    body.push(r##"</div></div>
+<p id="logError" role="alert"></p><div id="logViewport"><div id="logs" tabindex="0" role="region" aria-label="Container logs" translate="no"></div><button id="jump" class="primary" hidden>Jump to latest</button></div></section>
+</dialog>
+<aside id="job" class="card" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button id="dismiss" class="push">Dismiss</button></div><pre tabindex="0" id="transcript"></pre><p role="alert" id="joberror"></p></aside>
+<dialog class="card" id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><ul id="affected"></ul><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>
+"##)
+    body.push(shell_glyphs())
+    body
+}
+
+const HARBOUR: str = r##"<div id="harbour"><svg class="scene" aria-hidden="true" viewBox="0 0 480 210" preserveAspectRatio="none">
 <defs>
  <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0d1530"/><stop offset=".45" stop-color="#303c79"/><stop offset=".77" stop-color="#8879a4"/><stop offset="1" stop-color="#ffc598"/></linearGradient>
  <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#545692"/><stop offset="1" stop-color="#111b3c"/></linearGradient>
@@ -57,46 +147,4 @@ const SHELL: str = r##"</head><body>
 <path stroke="#b5c9ff" opacity="0.34" d="M55 180h3M61 177h4M190 179h2M239 185h13M447 178h9M2 189h18M349 185h2M224 189h2M52 199h3M460 189h17M436 193h9M327 176h10M67 192h3M409 184h13M402 198h2M448 192h5M15 193h16M126 199h12M251 195h14M220 186h4M141 192h16M238 202h16M197 184h12M205 176h12M47 183h12M278 174h8M108 196h6M320 178h12M228 197h8M356 194h4M9 199h17M116 193h18M257 179h16M367 173h11M469 186h4M114 173h12M21 178h6M168 183h5M260 198h14M199 181h18M353 195h13M138 185h12M468 197h20M93 184h20M87 173h11M350 174h10M245 200h4M139 191h6M264 201h17M348 187h7M169 182h13M380 176h19M142 195h2M296 184h19M398 179h16M68 194h8M382 181h15M110 185h20M216 173h19M25 195h17M190 176h13M413 198h16"/>
 <path stroke="#0b1636" opacity="0.34" d="M223 185h19M50 183h20M43 195h10M454 188h17M269 184h18M6 194h9M88 174h3M366 185h12M145 181h12M152 198h3M39 198h9M232 202h3M160 184h6M452 185h18M473 197h18M77 197h3M203 181h11M213 203h7M428 179h18M255 189h10M191 195h19M7 185h3M331 202h11M476 179h8M440 173h8M237 180h10M158 191h9M5 184h15M479 190h13M326 195h12M286 183h19M348 174h6M379 186h4M24 186h2M132 201h13M180 177h5M361 199h15M90 176h9M293 182h18M293 199h13M359 185h13M370 199h3M82 193h10M234 191h11M223 200h5M29 195h9M211 189h13M231 196h4M413 199h18M373 184h4M331 180h12M216 204h2M158 200h4M199 189h8M299 203h7M311 174h9M149 173h18M60 173h8M225 179h14M259 190h7M451 177h18M268 192h6"/>
 <path stroke="#fdb58a" opacity="0.49" d="M430 184h3M192 191h7M431 193h7M376 202h2M372 203h2M17 194h2M297 182h7M306 199h6M296 173h7M192 178h6M428 183h4M24 194h6M431 196h4M64 193h7M429 194h5M23 193h7M186 189h4M20 198h5M15 199h3M299 197h5M364 186h3M425 177h2M23 191h2M299 176h5M426 183h2M186 180h3M195 196h4M65 185h5M372 185h5M434 190h5M68 178h4M187 184h2M373 197h3M302 180h6M23 197h5M377 194h3M67 188h4M374 178h2M11 196h6M300 187h7M303 173h7M299 194h3M186 191h3M194 183h5M11 188h6M74 174h7M426 177h7M297 199h7M435 190h6M431 177h5M66 179h7M366 182h5M368 173h4M20 191h7M11 187h5M375 183h6M437 195h4M64 194h7M22 188h2M62 198h7M22 203h2M434 176h7"/>
-</svg></div>
-<section id="gate" hidden><form id="login" class="card">
-<h1 class="brand" translate="no">hemodock</h1><label for="token">Access token</label>
-<div class="entry"><input id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" required><button type="button" id="reveal">Show</button></div>
-<p role="alert" id="denied"></p><button id="submit" class="primary">Sign in</button></form></section>
-<div id="app"><a id="skip" href="#main">Skip to content</a>
-<header><div class="wrap row"><h1 class="brand" translate="no">hemodock</h1><nav aria-label="Views" id="views"></nav><button id="more" aria-expanded="false" aria-controls="moreList" hidden></button><div id="moreList" class="card" hidden></div>
-<span id="state" role="status" class="push dim">Connecting…</span><button id="reload"></button><button type="button" id="theme" aria-label="Theme"></button><button id="logout" hidden></button></div></header>
-<main class="wrap" tabindex="-1" id="main">
-<p class="notice" role="alert" id="offline"></p><p class="notice dim" id="readonly" hidden>Read-only. Start hemodock with --allow-actions to make changes.</p>
-<p class="notice" role="alert" id="error"></p>
-<div id="overview"><section id="machine"><h2 id="host" translate="no"></h2><p id="health"></p><p id="engine"></p></section>
-<section class="card metric" id="cpu"></section><section class="card metric" id="memory"></section>
-<section class="card" id="attention"><h2 class="row">Needs attention</h2><div id="signals"></div></section></div>
-<div id="tools" class="row"><div><h2 id="title"></h2><span id="summary" class="dim"></span></div>
-<label class="entry push"><input id="filter" name="search" type="search" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>/</kbd></label></div>
-<div id="chips" class="row"></div><p class="notice" role="alert" id="listError"></p><div id="list"></div><p id="empty" role="status"></p>
-<section id="custom" hidden></section>
-</main></div>
-<dialog id="inspect" aria-labelledby="name"><div class="dock">
-<div class="row"><span id="avatar"></span><h2 id="name" translate="no"></h2><button class="push" id="close" autofocus></button></div>
-<div class="row"><span id="condition"></span><span id="status" class="dim"></span></div>
-<small id="appStatus"></small>
-<div class="row"><div class="row" id="ports"></div><div class="actions" id="controls"></div></div>
-<p role="alert" id="actionError"></p><div class="metrics"><section class="metric" id="panelcpu"></section><section class="metric" id="panelmemory"></section></div>
-<div class="row tabs"><button id="logTab">Logs</button><button id="detailTab">Details</button></div></div>
-<section id="tabBody" hidden></section>
-<section id="facts" hidden><p role="alert" id="detailError"></p><div id="fields"></div></section>
-<section id="reader"><div class="logbar">
-<div class="logfilters"><label class="entry"><input type="search" id="query" name="query" placeholder="Filter logs…" aria-label="Filter logs" spellcheck="false" autocomplete="off"><span id="count" role="status"></span></label>
-<button id="openLogFind" aria-expanded="false" aria-controls="logFind" aria-keyshortcuts="Control+f Meta+f">Find</button></div>
-<div class="logsettings"><div class="logscope">
-<select id="logStream" aria-label="Log stream"><option value="">All streams</option><option value="out" translate="no">stdout</option><option value="err" translate="no">stderr</option></select>
-<select id="tail" aria-label="Log lines"><option value="200">200 lines</option><option value="1000">1000 lines</option><option value="5000">5000 lines</option></select></div>
-<div class="logactions"><label class="row"><input type="checkbox" id="auto" checked>Follow</label><button id="wrap" aria-pressed="true"></button><button id="refresh"></button><button id="copy"></button><button id="download"></button></div></div>
-</div><div id="logFind" hidden>
-<label class="entry"><input type="search" id="logNeedle" name="find" placeholder="Find in logs…" aria-label="Find in logs" spellcheck="false" autocomplete="off"></label>
-<div class="logfind-actions"><span id="logPosition" role="status"></span><button id="prevLogHit" disabled></button><button id="nextLogHit" disabled></button><button id="closeLogFind"></button></div></div>
-<p id="logError" role="alert"></p><div id="logViewport"><div id="logs" tabindex="0" role="region" aria-label="Container logs" translate="no"></div><button id="jump" class="primary" hidden>Jump to latest</button></div></section>
-</dialog>
-<aside id="job" class="card" hidden><div class="row"><strong id="result" aria-live="polite"></strong><span id="elapsed" class="dim"></span><button id="dismiss" class="push">Dismiss</button></div><pre tabindex="0" id="transcript"></pre><p role="alert" id="joberror"></p></aside>
-<dialog class="card" id="ask" aria-labelledby="question" aria-describedby="effect"><h2 id="question"></h2><p id="effect"></p><ul id="affected"></ul><div class="row"><button id="cancel" autofocus>Cancel</button><button id="accept" class="primary"></button></div></dialog>
-"##
+</svg></div>"##

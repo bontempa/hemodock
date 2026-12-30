@@ -1,0 +1,119 @@
+namespace hemodock
+
+pub struct BrowseLease { pub key:str, pub target:str, pub server:str, pub touched:u64, pub born:u64 }
+pub struct BrowseState { pub leases:Vec<BrowseLease> = [] }
+
+priv fn browse_leave(mut s: Server, server: str, target: str) {
+    for i in 0..s.areas.browse.leases.len() {
+        let item=s.areas.browse.leases[i].clone()
+        if item.server==server && item.target==target {
+            send_input(mut s,"browse",item.key,std.bytes.of_str("x"))
+            let _=s.areas.browse.leases.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn browse_lease(mut s:Server, req:Request, q:Browse) -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    if !q.target.starts_with("volume:") { return "" }
+    let now=wall_seconds()
+    for i in 0..s.areas.browse.leases.len() {
+        let item=s.areas.browse.leases[i].clone()
+        if item.server==req.server && item.target==q.target {
+            s.areas.browse.leases[i].touched=now
+            return item.key.clone()
+        }
+    }
+    if s.areas.browse.leases.len()>=3 { fail Problem { code:429,message:"Three volumes are open. Close one first." } }
+    let socket=socket_for(s,req)?
+    let key=random_hex()?
+    want(mut s,TaskSpec { kind:"browse",key:key.clone(),interactive:true,seconds:210,args:["--state",s.settings.state.clone(),"--socket",socket,"browse","hold",q.target.clone(),key.clone()],env:["HEMODOCK_REMOTE=${req.server}"] })
+    s.areas.browse.leases.push(BrowseLease { key:key.clone(),target:q.target.clone(),server:req.server.clone(),born:now,touched:now })
+    key
+}
+
+priv fn tick_browse(mut s: Server, now: u64) {
+    for item in s.areas.browse.leases.clone() {
+        if now>=item.touched+25 || now>=item.born+150 { browse_leave(mut s,item.server,item.target) }
+    }
+}
+
+priv fn done_browse(mut s: Server, spec: TaskSpec, _ok: bool, _output: str) {
+    for i in 0..s.areas.browse.leases.len() {
+        if s.areas.browse.leases[i].key==spec.key { let _=s.areas.browse.leases.try_remove(i);return }
+    }
+}
+
+priv fn browse_owner(s: Settings) -> str { "io.hemodock.browse=${file_digest(s.state)}" }
+priv fn browse_filter(s:Settings, key:str) -> Vec<str> {
+    let args:Vec<str> = ["ps","--no-trunc","--quiet","--filter","label=${browse_owner(s)}"]
+    if !key.is_empty() { args.push("--filter");args.push("label=io.hemodock.lease=$key") }
+    args
+}
+
+priv fn browse_image(s: Settings) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let result=update_run(s,["image","inspect","--format","{{.Id}}",BROWSE_IMAGE],5) ?? fail browse_conflict("Install a trusted $BROWSE_IMAGE on the selected Docker server before browsing.")
+    let id=result.trim()
+    if !id.starts_with("sha256:") || !is_container_id(id[7..]) { fail browse_conflict("Docker returned an invalid helper image ID.") }
+    id.clone()
+}
+
+priv fn browse_args(s:Settings, volume:str, key:str, prefix_name:str, change:bool, input:bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let prefix=if prefix_name.starts_with("hemodock-e2e-browse-") { "hemodock-e2e-browse-" } else { "hemodock-files-" }
+    let args:Vec<str> = ["run","--rm","--name","$prefix${key[0..20]}","--pull=never","--network=none","--read-only","--security-opt=no-new-privileges","--cap-drop=ALL","--pids-limit=12","--memory=128m"]
+    if input { args.push("-i") }
+    if !volume.is_empty() {
+        let _=update_run(s,["volume","inspect","--format","{{.Name}}",volume.clone()],5) ?? fail Problem { code:404,message:"Volume not found." }
+        args.push("--mount")
+        let mode=if change { "" } else { ",readonly" }
+        args.push("type=volume,source=$volume,target=/data,volume-nocopy$mode")
+        args.push("--cap-add=DAC_OVERRIDE")
+        if change { args.push("--cap-add=CHOWN");args.push("--cap-add=FOWNER") }
+    }
+    args
+}
+
+priv fn browse_slot(s:Settings) -> i32 needs { TransferIO,std.sys.Fs } fails { Problem } {
+    private_dir(s.state)?
+    let root=transfer_dir(s.state)
+    if root<0 { fail browse_conflict("Use a private browser state directory.") }
+    defer TransferIO.close(root)
+    // The kernel holds the chosen slot for this worker's FD lifetime.
+    for i in 0..5 {
+        let opened=TransferIO.open(root,std.bytes.of_str(".browse-$i"),3)
+        if opened<0 { break }
+        let slot=transfer_checked(opened,X_FILE | X_OWNER | X_ONE_LINK)
+        if slot<0 { continue }
+        if TransferIO.lock(slot)==0 { return slot }
+        TransferIO.close(slot)
+    }
+    fail Problem { code:429,message:"All file helpers are busy. Close a volume or try again shortly." }
+}
+
+/// The control pipe is private to one server. EOF also handles SIGKILL of the parent.
+priv fn browse_hold(s: Settings, target:str, key:str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, TransferIO } fails { Problem } {
+    if !target.starts_with("volume:") || !valid_name(target[7..],false) || !is_container_id(key) { fail browse_bad() }
+    let slot=browse_slot(s)?
+    defer TransferIO.close(slot)
+    let args=browse_args(s,target[7..],key,target[7..],false,false)?
+    for x in ["--label",browse_owner(s),"--label","io.hemodock.lease=$key","-d","--entrypoint=/bin/sleep",browse_image(s)?,"180"] { args.push(x.clone()) }
+    let id=update_run(s,args,20)?.trim().clone()
+    if !is_container_id(id) { fail browse_bad() }
+    let buf:[u8;1]=[0;1]
+    let _=TransferIO.read(0,mut buf)
+    let ids=update_run(s,browse_filter(s,key),5)?
+    if ids.trim()==id { let _=update_run(s,["rm","-f",id.clone()],10)? }
+}
+
+priv fn browse_existing(s:Settings,key:str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let until=std.sys.Clock.now()+11000000000
+    while std.sys.Clock.now()<until {
+        let id=update_run(s,browse_filter(s,key),3)?.trim().clone()
+        if is_container_id(id) { return id }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // Report a missing local image if creation failed, but an established
+    // lease never resolves or follows a replacement tag.
+    let _=browse_image(s)?
+    fail browse_conflict("The read-only helper did not start. Check the volume and Docker, then refresh.")
+}

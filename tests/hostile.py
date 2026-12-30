@@ -120,9 +120,14 @@ def http(f):
     with check('GET / page without data'):
         page = request('/',auth=False)[1]
         require(page and name.encode() not in page, 'missing page or embedded data')
+    with check('GET client WASM, no directory or method expansion'):
+        headers, wasm = request('/client-v1.wasm',auth=False)
+        require(headers.get('content-type') == 'application/wasm' and wasm.startswith(b'\0asm\1\0\0\0'), 'invalid WASM response')
+        request('/client-v1.wasm',401,'POST',False)
+        request('/client-v2.wasm',401,auth=False)
     with check('GET /health and /version'):
         require(request('/health',auth=False)[1].strip()==b'ok' and
-                json.loads(request('/version',auth=False)[1])=='0.3.2', 'unexpected public body')
+                json.loads(request('/version',auth=False)[1])=='0.4.0', 'unexpected public body')
     for label,hosts,status in [('missing',[],403), ('duplicate',[c.host,c.host],403),
                                ('foreign',['other.invalid'],403), ('IP',[c.host],200),
                                ('localhost',['localhost'],200), ('allowed',['test.invalid'],200)]:

@@ -1,0 +1,60 @@
+namespace hemodock
+
+priv fn dashboard_fixture_summary(name: str, state: str, health: str, stack: str) -> Summary {
+    Summary { name: name.clone(), container_id: "id", image: "fictional/image", state: state.clone(), status: state.clone(), health: .Some(health.clone()), stack: if stack.is_empty() { .None } else { .Some(stack.clone()) }, service: .None, created: 1, ports: [] }
+}
+
+test "dashboard groups and offline attention" {
+    let rows: Vec<Summary> = [dashboard_fixture_summary("plex","running","healthy","alpha"),dashboard_fixture_summary("space","restarting","unhealthy","alpha"),dashboard_fixture_summary("stopped","exited","",""),dashboard_fixture_summary("loose","running","",""),dashboard_fixture_summary("ungrouped","running","","unknown")]
+    let stacks: Vec<Stack> = [Stack { name: "alpha", state: "partial", running: 1, total: 2, files: [], directory: .None, deploy_blocked: .Some("fixture") }]
+    let failed = AppCheck { name: "plex", ok: .Some(false), since: .None, last_ok: .None, failure_seconds: .None }
+    let p = page_overview(rows,stacks,Feed { state: "fresh", apps: [failed.clone()] })
+    assert std.json.encode(p.children) == "[[0,1]]"
+    assert std.json.encode(p.loose) == "[2,3]"
+    assert p.loose_running == 1
+    assert std.json.encode(p.running) == "[0,3,4]"
+    assert std.json.encode(p.stopped) == "[2]"
+    assert std.json.encode(p.attention) == "[0,1,2]"
+    assert std.json.encode(p.engine_attention) == "[1,2]"
+    assert p.unhealthy == 2 && p.engine_unhealthy == 1 && p.restarting == 1 && p.blocked == 1
+    let stale = page_overview(rows,stacks,Feed { state: "stale", apps: [failed] })
+    assert std.json.encode(stale.attention) == "[1,2]"
+}
+
+test "dashboard labels keep exact cron fallback" {
+    assert page_schedule_label("0 3 * * *") == "Every day at 03:00"
+    assert page_schedule_label("05 12 * * 6") == "Every Saturday at 12:05"
+    assert page_schedule_label("0 */1 * * *") == "Every hour"
+    assert page_schedule_label("0 */8 * * *") == "Every 8 hours"
+    assert page_schedule_label("* * * * *") == "Every minute"
+    assert page_schedule_label("*/7 * * * *") == "Every 7 minutes"
+    assert page_schedule_label("0  3 * * *") == "Runs when the machine clock matches 0  3 * * *"
+    assert page_schedule_label("0 3 * * 7") == "Runs when the machine clock matches 0 3 * * 7"
+    assert page_schedule_steps([TimedStep { action: "wait", seconds: 4 }, TimedStep { action: "start", target: "fixtures" },TimedStep { action: "check" }]) == "wait 4s → start fixtures → check"
+}
+
+test "dashboard QR matches byte mode reference" {
+    // Frozen SVG path SHA-256 digests of the old renderer, for fictional data only.
+    let checked = try page_two_step("fixture","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert checked.is_ok()
+    let .Ok(v) = checked else { return }
+    assert v.uri == "otpauth://totp/Hemodock:fixture?secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&issuer=Hemodock"
+    assert fingerprint(v.qr_path) == "mZ0r8fnoKb704IPZL/3HgxByYZz3iX+TmFRpcnscfnA="
+    assert fingerprint(page_qr("hémo") ?? "") == "w2tBXSlxvOj4b93P5hMif4lTzFSUC3R+RkMZqXtDL5g="
+    let s = ""
+    for _ in 0..134 { s.push("x") }
+    assert fingerprint(page_qr(s) ?? "") == "tjLBHsTTOeShm1Gkyi0z6vx3OSaABDRxiVkr7Kg1ibc="
+    s.push("x")
+    assert !(try page_qr(s)).is_ok()
+}
+
+test "terminal DOM key binding preserves protocol bytes" {
+    let keys = page_terminal_keys()
+    assert keys.cursor.lookup_str("ArrowUp") == .Some("A")
+    assert keys.cursor.lookup_str("End") == .Some("F")
+    assert std.bytes.of_str(keys.sequences.lookup_str("Escape") ?? "")[0] == 27u8
+    assert std.bytes.of_str(keys.sequences.lookup_str("Backspace") ?? "")[0] == 127u8
+    assert keys.sequences.lookup_str("F1") == .Some(std.text.from_utf8_lossy([27u8,79u8,80u8]))
+    assert keys.sequences.lookup_str("F12") == .Some(std.text.from_utf8_lossy([27u8,91u8,50u8,52u8,126u8]))
+    assert keys.sequences.lookup_str("F13") is .None
+}

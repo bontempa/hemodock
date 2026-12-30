@@ -1,0 +1,52 @@
+/// Docker archives have no conditional rename. A writable *whole* named volume
+/// can instead use the same descriptor operations as the volume browser. Never
+/// translate bind paths, subpath mounts, nested mounts or a read-only mount.
+namespace hemodock
+
+priv fn browse_under(path: [u8], prefix: str) -> bool {
+    if prefix.is_empty() || path.len()<prefix.len() { return false }
+    for i in 0..prefix.len() { if path[i]!=prefix.byte(i) { return false } }
+    path.len()==prefix.len() || path[prefix.len()]=='/'
+}
+
+priv fn browse_relative(path:[u8], prefix:str) -> str fails { Problem } {
+    if !browse_under(path,prefix) { fail browse_bad() }
+    if path.len()==prefix.len() { return browse_id("/") }
+    std.enc.base64_str(path[prefix.len()..],.Standard)
+}
+
+priv fn browse_mounted(q: Browse, json: str) -> Option<Browse> fails { Problem } {
+    let raw=browse_bytes(q.path)?
+    let data=std.json.Cursor.new(std.bytes.of_str(json))
+    let bad=browse_conflict("Could not identify container mounts.")
+    let mounts=data.opt_field("mounts") ?? fail bad
+    let options=data.opt_field("specs") ?? fail bad
+    let list=mounts ?? return .None
+    let volume=""
+    let prefix=""
+    let destinations:Vec<str> = []
+    while (list.next_elem() ?? fail bad) is .Some(m) {
+        let dest=m.str_or("Destination","") ?? fail bad
+        destinations.push(dest.clone())
+        if dest.len()<=prefix.len() || !browse_under(raw,dest) { continue }
+        prefix=dest.clone()
+        volume=""
+        if (m.str_or("Type","") ?? fail bad)=="volume" && (m.bool_or("RW",false) ?? fail bad) { volume=m.str_or("Name","") ?? fail bad }
+    }
+    if !valid_name(volume,false) { return .None }
+    for d in destinations { if d.starts_with("$prefix/") { return .None } }
+    if options is .Some(specs) {
+        let configs=specs
+        while (configs.next_elem() ?? fail bad) is .Some(m) {
+            if (m.str_or("Target","") ?? fail bad)!=prefix { continue }
+            if (m.opt_field("VolumeOptions") ?? fail bad) is .Some(v) {
+                if !(v.str_or("Subpath","") ?? fail bad).is_empty() { return .None }
+            }
+        }
+    }
+    let mapped=q.clone()
+    mapped.target="volume:$volume"
+    mapped.path=browse_relative(raw,prefix)?
+    if !q.dest.is_empty() { mapped.dest=browse_relative(browse_bytes(q.dest)?,prefix)? }
+    .Some(mapped)
+}

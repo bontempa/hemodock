@@ -1,0 +1,83 @@
+namespace hemodock
+
+// Ask Compose to evaluate *only* the path expressions as inert labels. Passing
+// the real document first could open a FIFO or fetch an untrusted Git include.
+// Values stay inside this worker and never go to arguments, logs or history.
+priv fn file_interpolate(s: Settings, p: FileProject, refs: Vec<FileRef>, scope: Vec<str>, edit: str, text: str) -> Map<str,str> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { Problem } {
+    let result: Map<str,str> = Map.new()
+    let labels: Map<str,str> = Map.new()
+    for i in 0..refs.len() {
+        if refs[i].project.contains("$") { labels.insert("base$i",refs[i].project.clone()) }
+        if refs[i].expr.contains("$") { labels.insert("ref$i",refs[i].expr.clone()) }
+    }
+    if labels.is_empty() { return result }
+    private_dir(s.state)?
+    let dir = "${std.sys.Fs.resolve(s.state) ?? fail file_io()}/.paths-${random_hex()?}"
+    std.sys.Fs.create_dir_mode(dir,448) ?? fail file_io()
+    defer file_cleanup(dir)
+    let probe = "$dir/probe.json"
+    write_private(probe,"{\"services\":{\"paths\":{\"image\":\"scratch\",\"labels\":${std.json.encode(labels)}}}}")?
+    let args: Vec<str> = ["compose","-p",p.name.clone(),"--project-directory",p.dir.clone()]
+    let inputs = scope.clone()
+    let root: Vec<str> = p.environment ?? []
+    if root.is_empty() { inputs.push(".env") }
+    for f in root { inputs.push(f.clone()) }
+    for f in inputs {
+        let path = ref_absolute(p.dir,f)?
+        if f == edit {
+            path = "$dir/edit.env"
+            write_private(path,text)?
+        } else if !(std.sys.Fs.exists(path) ?? fail file_io()) { continue }
+        args.push("--env-file"); args.push(path)
+    }
+    args.push("-f"); args.push(probe); args.push("config"); args.push("--format"); args.push("json")
+    let cmd = docker_command(s.state,s.socket,args,10000000000)?
+    cmd.cwd = dir.clone(); cmd.stderr = .Null
+    let reply = std.sys.Process.run_status(cmd) ?? fail file_io()
+    if reply.timed_out || reply.status != .Code(0) { fail file_io() }
+    let model = std.json.Cursor.new(std.bytes.of_str(reply.stdout))
+    let services = model.field("services") ?? fail file_io()
+    let service = services.field("paths") ?? fail file_io()
+    let values = service.field("labels") ?? fail file_io()
+    for i in 0..refs.len() {
+        if labels.contains_str("base$i") { result.insert(refs[i].project.clone(),values.str_or("base$i","") ?? fail file_io()) }
+        if labels.contains_str("ref$i") { result.insert(refs[i].expr.clone(),values.str_or("ref$i","") ?? fail file_io()) }
+    }
+    result
+}
+
+// Preserve the original directory depth in an otherwise empty tree. The only
+// leaves pointing outside are regular-file links, made after all private writes.
+priv fn file_mirror(p: FileProject, snapshot: FileWalk, root: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem } {
+    private_dir(dir)?
+    for f in snapshot.files {
+        let contents = snapshot.contents.lookup_str(f) ?? continue
+        let dest = file_path(dir,f)?
+        private_dir(std.path.parent(dest) ?? fail file_io())?
+        write_private(dest,contents)?
+    }
+    for f in snapshot.outside {
+        if f.starts_with("/") { continue }
+        let original = ref_absolute(p.dir,f)?
+        if !(std.sys.Fs.exists(original) ?? fail file_io()) { continue }
+        let dest = "$root$original"
+        if (std.sys.Fs.resolve(dest) ?? fail file_io()) != dest { fail file_io() }
+        private_dir(std.path.parent(dest) ?? fail file_io())?
+        let cmd = std.sys.Command { program:"/usr/bin/ln",args:["-sT","--",original,dest],cwd:"",env:.Some([]),stdout:.Null,stderr:.Null,timeout_ns:5000000000 }
+        if (std.sys.Process.run_status(cmd) ?? fail file_io()).status != .Code(0) { fail file_io() }
+    }
+}
+
+priv fn file_copy_refs(p: FileProject, dir: str) needs { std.sys.Fs } fails { Problem } {
+    for note in p.notes ?? [] {
+        if note.contains("could not be resolved") { fail Problem { message:"Cannot guarantee the copy refers to the same files. Resolve the listed paths first." } }
+    }
+    for f in p.outside ?? [] {
+        if f.starts_with("/") { continue }
+        let old = ref_absolute(p.dir,f)?
+        let new = ref_absolute(dir,f)?
+        if old != new || old.starts_with("${p.dir}/") {
+            fail Problem { message:"The external reference $f would point somewhere else in the new folder. Use an absolute path first." }
+        }
+    }
+}

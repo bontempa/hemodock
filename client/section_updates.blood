@@ -1,0 +1,255 @@
+/// Local updates view policy; the server remains authoritative for every write.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionPolicy {
+    pub name: str = ""
+    pub mode: str = "off"
+    pub days: str = "Mon,Tue,Wed,Thu,Fri,Sat,Sun"
+    pub start: f64 = 0.0
+    pub end: f64 = 24.0
+    pub wait: f64 = 0.0
+    pub skip: str = ""
+}
+
+@derive(std.Json)
+struct SectionUpdateMember { pub name: str }
+
+@derive(std.Json)
+struct SectionUpdateRow {
+    pub name: str
+    pub target: str = ""
+    pub state: str = "unknown"
+    pub label: str = ""
+    pub blocked: bool = false
+    pub stack: bool = false
+    pub dependents: Vec<SectionUpdateMember> = []
+}
+
+@derive(std.Json)
+struct SectionUpdateHistory { pub after: SectionUpdateRow, pub result: str }
+
+@derive(std.Json)
+struct SectionUpdates {
+    pub rows: Vec<SectionUpdateRow>
+    pub policies: Vec<SectionPolicy>
+    pub history: Vec<SectionUpdateHistory>
+    pub pending: str
+    pub busy: bool
+    pub act: bool
+    pub manage: bool
+}
+
+@derive(std.Json)
+struct SectionUpdateDisplay {
+    pub index: u64
+    pub policy: SectionPolicy
+    pub policy_label: str
+    pub label: str
+    pub state: str
+    pub tone: str
+    pub apply: bool
+}
+
+@derive(std.Json)
+struct SectionUpdateList {
+    pub rows: Vec<SectionUpdateDisplay>
+    pub rollback: Vec<bool>
+    pub ready: u64
+    pub current: u64
+    pub batch: bool
+    pub resolve: bool
+    pub manage: bool
+}
+
+priv fn section_eligible(row: SectionUpdateRow) -> bool { row.state == "available" && !row.blocked }
+
+priv fn section_mode(mode: str) -> str {
+    match mode { "off" => "Off", "notify" => "Notify", "auto" => "Automatic", _ => "undefined" }
+}
+
+priv fn section_updates(input: SectionUpdates) -> SectionUpdateList {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..input.policies.len() {
+        let key = input.policies[i].name.clone()
+        if index.lookup_str(key).is_none() { index.insert(key, i) }
+    }
+    let ready: Vec<SectionUpdateDisplay> = []
+    let others: Vec<SectionUpdateDisplay> = []
+    let current = 0u64
+    let stack = false
+    for i in 0..input.rows.len() {
+        let r = input.rows[i]
+        let p = match index.lookup_str(r.target) {
+            .Some(n) => input.policies[n].clone(),
+            .None => SectionPolicy { name: r.target.clone() },
+        }
+        let state = if r.blocked { "On hold" } else { match r.state {
+            "available" => "Update available", "current" => "Up to date", "pinned" => "Pinned",
+            "local" => "Built here", _ => "Unknown",
+        } }
+        let eligible = section_eligible(r)
+        if r.state == "current" { current += 1 }
+        let display = SectionUpdateDisplay {
+            index: i, policy_label: section_mode(if r.label.is_empty() { p.mode.clone() } else { r.label.clone() }),
+            label: if r.label.is_empty() { "" } else { section_mode(r.label) }, policy: move p,
+            state, tone: if r.blocked { "warn" } else if r.state == "current" { "ok" } else { r.state.clone() }, apply: eligible && input.act,
+        }
+        if eligible { ready.push(move display); stack = stack || r.stack }
+        else { others.push(move display) }
+    }
+    let count = ready.len()
+    for item in others { ready.push(item.clone()) }
+    let seen: Map<str, bool> = Map.new()
+    let rollback: Vec<bool> = []
+    for j in 0..input.history.len() {
+        let h = input.history[input.history.len() - j - 1]
+        rollback.push(input.act && h.result == "Updated" && seen.lookup_str(h.after.name).is_none())
+        seen.insert(h.after.name.clone(), true)
+    }
+    SectionUpdateList { rows: move ready, rollback: move rollback, ready: count, current,
+        batch: stack && input.pending.is_empty(), resolve: !input.pending.is_empty() && !input.busy && input.act, manage: input.manage }
+}
+
+@derive(std.Json)
+struct SectionUpdateAction { pub action: str, pub target: str, pub rows: Vec<SectionUpdateRow>, pub stamp: str }
+
+@derive(std.Json)
+struct SectionUpdateRequest { pub target: str, pub names: Vec<str>, pub stamp: str }
+
+@derive(std.Json)
+struct SectionUpdateConfirm { pub path: str, pub verb: str, pub title: str, pub note: str, pub request: SectionUpdateRequest }
+
+priv fn section_update_confirm(input: SectionUpdateAction) -> SectionUpdateConfirm {
+    let action = input.action
+    let verb = if action == "rollback" { "Roll back" } else { "Update" }
+    let subject = if action == "batch" { "all stacks" } else { input.target.clone() }
+    let seen: Map<str, bool> = Map.new()
+    let names: Vec<str> = []
+    for r in input.rows {
+        let include = match action {
+            "rollback" => true,
+            "batch" => section_eligible(r) && r.stack,
+            "apply" => section_eligible(r) && r.target == input.target,
+            _ => false,
+        }
+        if !include { continue }
+        if seen.lookup_str(r.name).is_none() { names.push(r.name.clone()); seen.insert(r.name.clone(), true) }
+        for d in r.dependents {
+            if seen.lookup_str(d.name).is_none() { names.push(d.name.clone()); seen.insert(d.name.clone(), true) }
+        }
+    }
+    let listed = std.text.join(names, ", ")
+    SectionUpdateConfirm { path: if action == "apply" || action == "batch" || action == "rollback" { "/api/updates/$action" } else { "" }, verb,
+        title: "$verb $subject?", note: "These containers will restart: $listed. Services may be briefly unavailable.",
+        request: SectionUpdateRequest { target: input.target.clone(), names: move names, stamp: input.stamp.clone() } }
+}
+
+@derive(std.Json)
+struct SectionUpdateClock { pub hours: f64, pub timeout: f64 }
+
+@derive(std.Json)
+struct SectionUpdateFormInput {
+    pub clock: Option<SectionUpdateClock> = .None
+    pub policy: SectionPolicy = SectionPolicy {}
+    pub stack: bool = false
+}
+
+priv fn update_number(name: str, label: str, value: f64, help: str) -> SectionField {
+    SectionField { name: name.clone(), label: label.clone(), value: "$value", help: help.clone(), type: "number", required: true }
+}
+
+priv fn section_update_form(d: SectionUpdateFormInput) -> SectionForm {
+    if d.clock is .Some(c) {
+        return SectionForm { title: "Check schedule", fields: [
+            update_number("hours", "Hours between checks", c.hours, "0 turns off checks and automatic updates. Maximum 720."),
+            update_number("timeout", "Seconds to wait for health", c.timeout, "1 to 1800. If startup fails, the previous image is restored.")] }
+    }
+    let p = d.policy
+    let target = p.name
+    let kind = if d.stack { "stack" } else { "container" }
+    SectionForm { title: "Updates for $target", note: "Applies to this $kind. A container’s update label takes priority. Manual updates ignore this schedule.", fields: [
+        SectionField { name: "mode", label: "Policy", type: "select", value: p.mode.clone(), options: [["off", "Off"], ["notify", "Notify"], ["auto", "Automatic"]] },
+        SectionField { name: "days", label: "Automatic days", value: p.days.clone(), required: true, help: "Server time. Use Mon,Tue,Wed,Thu,Fri,Sat,Sun." },
+        update_number("start", "Start hour (0–23)", p.start, ""),
+        update_number("end", "End hour (1–24)", p.end, "Use a later hour on the same day."),
+        update_number("wait", "Days to wait after first sighting", p.wait, "0 to 365"),
+        SectionField { name: "skip", label: "Tags to skip", value: p.skip.clone(), placeholder: "beta,rc*", help: "Separate with commas. Use * for a partial match." }] }
+}
+
+@derive(std.Json)
+struct SectionUpdatePoint {
+    pub version: str = ""
+    pub next_version: str = ""
+    pub revision: str = ""
+    pub old: str = ""
+    pub digest: str = ""
+}
+
+@derive(std.Json)
+struct SectionUpdateSource { pub protocol: str, pub username: str, pub password: str, pub search: str, pub hash: str }
+
+@derive(std.Json)
+struct SectionUpdateDetailInput {
+    pub row: SectionUpdatePoint
+    pub after: Option<SectionUpdatePoint> = .None
+    pub source: Option<SectionUpdateSource> = .None
+}
+
+@derive(std.Json)
+struct SectionUpdateDetail { pub text: str, pub summary: str = "", pub digests: str = "", pub link: bool = false }
+
+priv fn update_short(value: str) -> str {
+    let text = if value.starts_with("sha256:") { value[7..].clone() } else { value.clone() }
+    let end = 0u64
+    for c in text.chars() {
+        if end >= text.len() { break }
+        let width = if c <= '\u{7f}' { 1u64 } else if c <= '\u{7ff}' { 2u64 } else if c <= '\u{ffff}' { 3u64 } else { 4u64 }
+        if end + width > 12 { break }
+        end += width
+    }
+    text[..end].clone()
+}
+
+priv fn update_join(a: str, b: str, sep: str) -> str {
+    if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a$sep$b" }
+}
+
+priv fn section_update_detail(d: SectionUpdateDetailInput) -> SectionUpdateDetail {
+    let r = d.row
+    if d.after is .Some(n) {
+        let from = update_join(r.version, update_short(r.old), " · ")
+        let to = update_join(n.version, update_short(n.old), " · ")
+        return SectionUpdateDetail { text: "$from → $to" }
+    }
+    let changed = !r.digest.is_empty() && r.digest != r.old
+    let link = match d.source {
+        .Some(u) => u.protocol == "https:" && u.username.is_empty() && u.password.is_empty() && u.search.is_empty() && u.hash.is_empty(),
+        .None => false,
+    }
+    SectionUpdateDetail { text: update_join(update_join(r.version, r.next_version, " → "), r.revision, " · "),
+        summary: if r.old.is_empty() { "" } else { update_join(update_short(r.old), if changed { update_short(r.digest) } else { "" }, " → ") },
+        digests: if r.old.is_empty() { "" } else { update_join(r.old, if changed { r.digest.clone() } else { "" }, " → ") }, link }
+}
+
+@derive(std.Json)
+struct SectionBadges {
+    pub state: str = ""
+    pub names: Vec<str> = []
+    pub available: Vec<str> = []
+    pub signed: bool = false
+    pub remote: bool = false
+    pub hidden: bool = false
+}
+
+@derive(std.Json)
+struct SectionBadgeView { pub running: bool, pub fetch: bool, pub visible: Vec<bool> }
+
+priv fn section_update_badges(d: SectionBadges) -> SectionBadgeView {
+    let fetch = d.signed && !d.remote && !d.hidden && !d.names.is_empty()
+    let visible: Vec<bool> = []
+    let available: Map<str, bool> = Map.new()
+    for name in d.available { available.insert(name.clone(), true) }
+    for name in d.names { visible.push(fetch && available.lookup_str(name).is_some()) }
+    SectionBadgeView { running: d.state == "running", fetch, visible: move visible }
+}

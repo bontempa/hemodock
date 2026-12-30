@@ -1,0 +1,125 @@
+/// Translate only inline Portainer entries. The host holds Compose bodies and env values.
+namespace hemodock_client
+
+@derive(std.Json)
+struct ImportSlot { pub present: bool = false, pub nonblank: bool = false, pub slot: str = "" }
+@derive(std.Json)
+struct ImportEnv { pub name: str, pub slot: str }
+@derive(std.Json)
+struct ImportRow {
+    pub title: str
+    pub name: str
+    pub kind: u64
+    pub files: Vec<ImportSlot>
+    pub image: str
+    pub manual: Vec<str>
+    pub ports: Option<Vec<str>> = .None
+    pub env: Option<Vec<ImportEnv>> = .None
+}
+@derive(std.Json)
+struct ImportDraft { pub parsed: bool, pub version: str, pub templates: Option<Vec<ImportRow>> = .None, pub existing: Vec<str> }
+@derive(std.Json)
+struct ImportApp { pub name: str, pub pieces: Vec<TemplatePiece> }
+@derive(std.Json)
+struct ImportReview { pub apps: Vec<ImportApp>, pub title: str, pub report: str, pub accept: str }
+
+priv fn template_import_port(port: str) -> str {
+    let s = port.split("/")
+    if s.len() > 2 { return "" }
+    let protocol = if s.len() == 1 { "tcp" } else { s[1].clone() }
+    if protocol != "tcp" && protocol != "udp" { return "" }
+    let p = s[0].split(":")
+    if p.len() > 2 { return "" }
+    for part in p {
+        if part.is_empty() { return "" }
+        for i in 0..part.len() { if !dock_digit(part.byte(i)) { return "" } }
+    }
+    "127.0.0.1:${p[0]}:${p[p.len()-1]}/$protocol"
+}
+
+priv fn template_import_image(row: ImportRow, mut pieces: Vec<TemplatePiece>) -> str {
+    if row.image.is_empty() { return "invalid image" }
+    for i in 0..row.image.len() {
+        let b = row.image.byte(i)
+        if !(dock_letter(b) || dock_digit(b) || b == 95 || b == 46 || b == 47 || b == 58 || b == 64 || b == 45) { return "invalid image" }
+    }
+    for key in ["privileged", "command", "network", "cap_add", "devices", "volumes", "binds", "entrypoint"] {
+        if row.manual.contains(key) { return "needs manual configuration" }
+    }
+    let text = "{\n  \"services\": {\n    \"app\": {\n      \"image\": ${std.json.encode(row.image)},\n      \"restart\": \"unless-stopped\""
+    let ports = row.ports ?? return "unsupported port"
+    if !ports.is_empty() {
+        text.push(",\n      \"ports\": [\n")
+        for i in 0..ports.len() {
+            let port = template_import_port(ports[i])
+            if port.is_empty() { return "unsupported port" }
+            if i > 0 { text.push(",\n") }
+            text.push("        ${std.json.encode(port)}")
+        }
+        text.push("\n      ]")
+    }
+    let env = row.env ?? return "needs environment values"
+    if !env.is_empty() {
+        text.push(",\n      \"environment\": [\n")
+        for i in 0..env.len() {
+            let item = env[i]
+            if item.slot.is_empty() || item.name.is_empty() { return "needs environment values" }
+            for j in 0..item.name.len() {
+                let b = item.name.byte(j)
+                if !(dock_letter(b) || b == 95 || (j > 0 && dock_digit(b))) { return "needs environment values" }
+            }
+            if i > 0 { text.push(",\n") }
+            text.push("        \"${item.name}=")
+            pieces.push(TemplatePiece { text: text.clone(), slot: item.slot.clone() })
+            text = "\""
+        }
+        text.push("\n      ]")
+    }
+    text.push("\n    }\n  }\n}")
+    pieces.push(TemplatePiece { text })
+    ""
+}
+
+priv fn template_import_inline(row: ImportRow, mut pieces: Vec<TemplatePiece>) -> str {
+    if row.kind == 2 || row.kind == 3 {
+        for f in row.files {
+            if !f.present { continue }
+            if f.nonblank && !f.slot.is_empty() { pieces.push(TemplatePiece { slot: f.slot.clone() }); return "" }
+            break
+        }
+    }
+    "needs an inline Compose file"
+}
+
+priv fn template_import(d: ImportDraft) -> str {
+    if !d.parsed { return section_error("Paste a JSON document.") }
+    if d.version != "2" && d.version != "3" { return section_error("Expected a version 2 or 3 template list.") }
+    let rows = d.templates ?? return section_error("Expected a version 2 or 3 template list.")
+    let names: Map<str, bool> = Map.new()
+    for name in d.existing { names.insert(std.text.lower(name), true) }
+    let apps: Vec<ImportApp> = []
+    let skipped: Vec<str> = []
+    let report: Vec<str> = []
+    for row in rows {
+        let title = if row.title.is_empty() { row.name.clone() } else { row.title.clone() }
+        let name = title.trim().clone()
+        let lower = std.text.lower(name)
+        let pieces: Vec<TemplatePiece> = []
+        let reason = if name.is_empty() || units(name) > 80 || (names.lookup_str(lower) ?? false) { "missing or duplicate name" }
+            else if apps.len() >= 100 { "import limit" }
+            else if row.kind == 1 { template_import_image(row, mut pieces) }
+            else { template_import_inline(row, mut pieces) }
+        if reason.is_empty() {
+            names.insert(lower, true)
+            report.push("Save: $name")
+            apps.push(ImportApp { name, pieces: move pieces })
+        } else {
+            let label = if name.is_empty() { "Untitled" } else { name.clone() }
+            skipped.push("Skipped: $label: $reason")
+        }
+    }
+    let title = "${apps.len()} ready · ${skipped.len()} skipped"
+    let accept = if apps.is_empty() { "Done" } else { "Save apps" }
+    for line in skipped { report.push(line.clone()) }
+    std.json.encode(ImportReview { apps, title, report: std.text.join(report, "\n"), accept })
+}

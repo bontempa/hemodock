@@ -27,6 +27,7 @@ priv fn update_current(s: Settings, row: UpdateRow) -> Vec<str> needs { std.sys.
         let now = update_local(s.socket,c) ?? fail bad
         if now.id != row.id || now.image != row.image || now.stack != row.stack || now.target != row.target || now.service != row.service || now.label != row.label || !update_ref(now.image) || !update_digest(row.id) { fail bad }
         let args: Vec<str> = if row.stack { update_compose(s,row,rows)? } else { [] }
+        if row.stack { variable_check(s.state,s.socket,args,true)? }
         let members = update_plan(s,row,rows,args)?
         if std.json.encode(members) != std.json.encode(row.dependents) { fail Problem { message: "Shared containers changed. Check again and confirm the restart list." } }
         if row.stack {
@@ -80,6 +81,7 @@ priv fn update_ready(s: Settings, row: UpdateRow, rows: Vec<Record>, recreated: 
 }
 
 priv fn update_start(s: Settings, args: Vec<str>, row: UpdateRow, timeout: u64, ticket: str, restored: bool) -> UpdateRow needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let before: Option<VariableBook> = if row.stack { .Some(variable_read(s.state)?) } else { .None }
     if row.stack {
         let up = args.clone()
         for a in ["up","-d","--no-build","--no-deps","--pull","never","--force-recreate","--"] { up.push(a.clone()) }
@@ -102,7 +104,14 @@ priv fn update_start(s: Settings, args: Vec<str>, row: UpdateRow, timeout: u64, 
     let bad = Problem { message: "Health check failed or timed out." }
     while std.sys.Clock.now() < until {
         std.sys.Clock.sleep(std.time.millis(500))
-        if update_ready(s,row,records(s.socket)?,!restored)? is .Some(now) {
+        let current = records(s.socket)?
+        if update_ready(s,row,current,!restored)? is .Some(now) {
+            // A service-only update must not clear a whole stack's reminder.
+            if before is .Some(snapshot) {
+                let count: u64 = 0
+                for c in current { if belongs(c,row.target) { count += 1 } }
+                if count == row.dependents.len()+1 { variable_record(s.state,row.target,snapshot) }
+            }
             if restored && now.container != row.container { fail bad }
             return now.clone()
         }

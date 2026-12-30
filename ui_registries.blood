@@ -1,0 +1,51 @@
+namespace hemodock
+
+const UI_REGISTRIES: str = r##"<style>
+.registry-card{overflow-wrap:anywhere;min-width:0}.registry-card h3{margin:0}.registry-card .hd-tools{margin-top:8px}
+</style><script>
+(() => {
+  const {api,button,dialog,el,job,can,head,toast}=HD, base='/api/registries';
+  let root,stamp,seq=0;
+  const access=()=>DockClient.run(105,{level:HD.data.level,manage:can('manage'),remote:!!HD.server});
+  function edit(row){
+    const identity=DockClient.run(106,{existing:row?.address});
+    const fields=identity.editing?[]:[{name:'address',label:'Registry address',placeholder:'ghcr.io or host:port',required:true}];
+    fields.push({name:'user',label:'Username',value:row?.user,required:true},
+      {name:'password',type:'password',label:'Password or access token',required:true},
+      {name:'anyway',type:'checkbox',label:'Save anyway if unreachable',help:'Rejected passwords are never saved.'});
+    dialog({title:identity.title,fields,accept:'Test and save',
+      note:'The account running Hemodock can read this password. Use a token with only the permissions you need.',
+      run:v=>job(base+'/add',{...v,address:DockClient.run(106,{existing:row?.address,address:v.address}).address})});
+  }
+  async function refresh(){
+    if(!root||!HD.signed)return;
+    const n=++seq, controls=access(), admin=controls.write;
+    if(!controls.readable){
+      stamp=null;root.replaceChildren(el('p',controls.message));return;
+    }
+    try{
+      const rows=await api(base), key=JSON.stringify([admin,rows]);
+      if(n!==seq||key===stamp)return;
+      stamp=key;root.replaceChildren();
+      head(root,'Registries','Shared by Docker jobs on this machine and connected servers.',...(admin?[button('Add registry',()=>edit(),'primary')]:[]));
+      if(!rows.length)root.append(el('p','No logins saved in Hemodock. Docker may still use an external credential helper.','card kit-empty'));
+      const list=el('div','','hd-grid');root.append(list);
+      for(const row of rows){
+        const card=el('section','','card hd-block registry-card'),{address,result,tested,user,password_set}=row;
+        const state=DockClient.run(107,{user,result,tested,password_set});
+        card.append(el('h3',address),el('span',state.label),
+          el('small',state.tested?'Last test: '+result+' · '+HD.date(tested):'Not tested',state.rejected?'hot':''));
+        if(admin){
+          const tools=el('div','','hd-tools');card.append(tools);
+          tools.append(button('Test',()=>job(base+'/test',{address}).catch(e=>toast(e.message,true))),button('Replace password',()=>edit(row)),
+            button('Remove',()=>HD.confirm('Remove '+address+'?', 'Future pulls and deployments may fail without this login.', 'Remove',()=>job(base+'/remove',{address})),'danger'));
+        }
+        list.append(card);
+      }
+    }catch(e){if(n===seq){stamp=null;root.replaceChildren(el('p',e.message,'hot'))}}
+  }
+  HD.hooks.event.push((type,j)=>{if(root&&DockClient.run(108,{event:type,kind:j?.kind,state:j?.state}))refresh()});
+  HD.addView({id:'registries',
+    render(node){root=node;stamp=null;refresh()},update:refresh,leave(){root=null;seq++}});
+})();
+</script>"##

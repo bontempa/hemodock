@@ -22,7 +22,7 @@ const SCRIPT: str = r##"<script>
     b.onclick = fn;
     return b;
   }
-  const base = ['stacks', 'containers', 'images', 'volumes', 'networks', 'history'],
+  const base = Array.from($('views').children, (a) => a.dataset.view),
     views = [...base],
     extra = {},
     hooks = { containerTab: [], containerAction: [], stackAction: [], event: [] },
@@ -49,33 +49,6 @@ const SCRIPT: str = r##"<script>
   const dash = '—',
     lower = (s) => String(s ?? '').toLowerCase(),
     byName = (x) => x.name;
-  const paths = {
-    more: 'M4 6h16M4 12h16M4 18h16',
-    stacks: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
-    containers: 'M2 6h20v12H2zM7 9v6m5-6v6m5-6v6',
-    images: 'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 4l9 5',
-    volumes: 'M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0',
-    networks: 'M9 2h6v6H9zM12 8v4M5 16v-4h14v4M2 16h6v6H2zm14 0h6v6h-6z',
-    history: 'M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l4 2',
-    cpu: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 19v3m6-3v3',
-    memory: 'M2 5h20v12H2zM6 9v4m4-4v4m4-4v4m4-4v4M5 17v3m5-3v3m4-3v3m5-3v3',
-    attention: 'M2 12h5l4-9 4 18 3-9h4',
-    logout: 'M10 3H4v18h6M9 12h13m-5-5 5 5-5 5',
-    refresh: 'M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8',
-    close: 'M5 5l14 14M19 5 5 19',
-    search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
-    up: 'M6 15l6-6 6 6',
-    down: 'M6 9l6 6 6-6',
-    open: 'M14 3h7v7m0-7L10 14M9 5H4v15h15v-5',
-    wrap: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4',
-    copy: 'M9 9h12v12H9zM5 15H3V3h12v2',
-    download: 'M12 2v13m-5-5 5 5 5-5M3 16v5h18v-5',
-    start: 'M6 4l14 8-14 8z',
-    restart: 'M4 4v6h6M4 10a8.5 8.5 0 1 1 2 8',
-    stop: 'M5 5h14v14H5z',
-    deploy: 'M12 15V2m-5 5 5-5 5 5M3 14v6h18v-6',
-    folder: 'M2 5h8l2 3h10v12H2z'
-  };
   function svg(tag, attrs) {
     const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
     for (const k in attrs) n.setAttribute(k, attrs[k]);
@@ -83,7 +56,7 @@ const SCRIPT: str = r##"<script>
   }
   function icon(key) {
     const s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': true, class: 'glyph' });
-    s.append(svg('path', { d: paths[key] }));
+    s.append(svg('path', { d: $('dock-icon-' + key)?.getAttribute('d') ?? '' }));
     return s;
   }
   function label(n, title) {
@@ -96,29 +69,6 @@ const SCRIPT: str = r##"<script>
     n.replaceChildren(icon(key));
     return n;
   }
-  for (const [id, key, title] of [
-    ['reload', 'refresh', 'Refresh'],
-    ['logout', 'logout', 'Sign out'],
-    ['close', 'close', 'Close panel'],
-    ['prevLogHit', 'up', 'Previous match'],
-    ['nextLogHit', 'down', 'Next match'],
-    ['closeLogFind', 'close', 'Close find'],
-    ['wrap', 'wrap', 'Wrap lines'],
-    ['refresh', 'refresh', 'Refresh logs'],
-    ['copy', 'copy', 'Copy logs'],
-    ['download', 'download', 'Download logs']
-  ])
-    tool($(id), key, title);
-  for (const n of document.querySelectorAll('.brand')) {
-    const img = el('img');
-    img.width = img.height = 28;
-    img.alt = '';
-    img.src = $('favicon').href;
-    n.prepend(img);
-  }
-  for (const n of document.querySelectorAll('.entry:has([type=search])')) n.prepend(icon('search'));
-  $('machine').prepend($('harbour'));
-  $('attention').firstChild.prepend(icon('attention'));
   $('skip').onclick = (e) => {
     e.preventDefault();
     $('main').focus();
@@ -140,17 +90,15 @@ const SCRIPT: str = r##"<script>
     placed = new Map(),
     phone = matchMedia('(max-width: 999px)');
   function signIn(message) {
-    session++;
+    identity('signout');
     for (const d of document.querySelectorAll('dialog.kit')) d.close();
     if (extra[view]) { extra[view].leave?.(); extra[view].hash = null; $('custom').replaceChildren(); }
     resetSearch();
-    signed = online = false;
     data = {};
     usage.clear();
     icons = {};
     lastSeen = 0;
     job = dismissed = null;
-    revision++;
     ask.close();
     closePanel();
     $('app').hidden = $('job').hidden = $('logout').hidden = true;
@@ -191,8 +139,9 @@ const SCRIPT: str = r##"<script>
     for (const v of base) text(tabs[v].lastChild, dash);
     $('gate').prepend($('harbour'));
     $('gate').hidden = false;
+    if (HD.passkeyGate) { HD.passkeyGate(message); return; }
     text($('denied'), message);
-    filter.value = $('token').value = $('query').value = $('logStream').value = '';
+    filter.value = $('token').value = $('query').value = '';
     chip = 0;
     $('token').type = 'password';
     text($('reveal'), 'Show');
@@ -203,35 +152,35 @@ const SCRIPT: str = r##"<script>
     $('token').type = show ? 'text' : 'password';
     text($('reveal'), show ? 'Hide' : 'Show');
   };
+  function identity(event, selected = server) {
+    const next = DockClient.run(50, {event, session, revision, signed, online, server, selected});
+    ({session, revision, signed, online, server} = next);
+  }
   async function api(path, body) {
-    const key = session,
-      options = { redirect: 'error', signal: AbortSignal.timeout(12000) };
+    if (!started) await DockClient.start();
+    const key = session, plan = DockClient.run(52, {path, server}),
+      options = { redirect: 'error', signal: AbortSignal.timeout(plan.timeout) };
     if (body)
       Object.assign(options, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Hemodock': '1' },
         body: JSON.stringify(body)
       });
-    let r, v;
-    if (server && path.startsWith('/api/') && !/[?&]server=/.test(path)) path += (path.includes('?') ? '&' : '?') + 'server=' + server;
+    if (plan.view)
+      options.headers = { ...options.headers, 'X-Hemodock-View': '1' };
+    let r, v, parsed = false;
     try {
-      r = await fetch(path, options);
+      r = await fetch(plan.path, options);
       v = r.status === 204 ? null : await r.json();
-    } catch {
-      if (r?.status !== 401) throw Error('Cannot reach hemodock. Try again.');
-    }
-    if (key !== session) throw Error('');
-    if (r.status === 401) {
-      signIn(
-        path === '/login'
-          ? 'That token was not accepted.'
-          : !lastSeen
-            ? ''
-            : 'Signed out or session expired. Sign in again.'
-      );
+      parsed = true;
+    } catch { /* Pass browser transport/parse facts to Blood below. */ }
+    const decision = DockClient.run(51, {path, current: session, captured: key, status: r?.status ?? 0, parsed, seen: !!lastSeen});
+    if (decision.action === 'signout') {
+      signIn(decision.message);
       throw Error('');
     }
-    if (!r.ok) throw Error(v?.error || 'Request failed.');
+    if (decision.action === 'discard') throw Error('');
+    if (decision.action === 'error') throw Error(v?.error || decision.message);
     return v;
   }
   $('login').onsubmit = async (e) => {
@@ -243,7 +192,7 @@ const SCRIPT: str = r##"<script>
       const request = $('token').value ? api('/login', { token: $('token').value }) : HD.accountLogin();
       $('token').value = '';
       await request;
-      signed = true;
+      identity('login');
       $('gate').hidden = true;
       $('machine').prepend($('harbour'));
       change();
@@ -265,16 +214,6 @@ const SCRIPT: str = r##"<script>
       if (signed) text($('error'), e.message);
     }
   };
-  function addTab(v, title) {
-    const a = el('a');
-    a.href = '#' + v;
-    a.append(icon(v), el('span', title), el('small', extra[v] ? '' : dash));
-    tabs[v] = a;
-    if (!extra[v]) return $('views').append(a);
-    $('moreList').append(a);
-    $('more').hidden = false;
-  }
-  $('more').append(icon('more'), el('span', 'More'));
   $('more').onclick = () => {
     const open = $('moreList').hidden;
     $('moreList').hidden = !open;
@@ -293,7 +232,7 @@ const SCRIPT: str = r##"<script>
     closeMore();
     $('more').focus();
   });
-  for (const v of views) addTab(v, cap(v));
+  for (const v of base) tabs[v] = $('nav-' + v);
   function change() {
     if (!started) return;
     const [hash, part] = location.hash.slice(1).split('/'),
@@ -390,7 +329,7 @@ const SCRIPT: str = r##"<script>
       try {
         const result = await api('/api/search', request);
         if (request !== pendingSearch) return;
-        matches = scope === 'history' ? result : new Map(result.map((key, i) => [key, i]));
+        matches = result;
       } catch {
         if (request !== pendingSearch) return;
         matches = null;
@@ -432,12 +371,13 @@ const SCRIPT: str = r##"<script>
   }
   function connection(state, msg = '') {
     online = state === 'connected';
-    text($('state'), online ? 'Live' : msg ? 'Offline' : 'Connecting…');
+    const display = DockClient.run(55, {connected: online, message: msg, seen: !!lastSeen, has_rows: !!data.containers});
+    text($('state'), display.label);
     $('state').className = 'push dot ' + (online ? 'ok' : 'warn');
     const reason = msg && cap(msg) + (msg.endsWith('.') ? '' : '.');
-    text($('offline'), reason + (msg && lastSeen ? ' Last update: ' + age(lastSeen) + '.' : ''));
-    $('main').classList.toggle('stale', !online && !!lastSeen);
-    if (msg && data.containers) render();
+    text($('offline'), reason + (display.timestamp ? ' Last update: ' + age(lastSeen) + '.' : ''));
+    $('main').classList.toggle('stale', display.stale);
+    if (display.redraw) render();
     lock();
   }
   function lock() {
@@ -568,7 +508,7 @@ const SCRIPT: str = r##"<script>
     (inspect.open ? $('close') : filter).focus();
   };
   async function checkJob() {
-    if (document.hidden || !signed || checking || job?.state !== 'running') return;
+    if (!refreshDecision('job', 'start', checking, false, job?.state === 'running').run) return;
     checking = true;
     const key = session,
       rev = revision, id = job.id;
@@ -641,13 +581,7 @@ const SCRIPT: str = r##"<script>
   const sample = (x, k) => usage.get(x.name)?.[k]?.at(-1),
     state = (c) => (c.state === 'running' && c.health ? c.health : c.state);
   function sum(k) {
-    const a = [];
-    for (const u of usage.values())
-      u[k].forEach((n, i) => {
-        const t = u[k].length - i - 1;
-        a[t] = (a[t] || 0) + n;
-      });
-    return a.reverse().map((n) => (k === 'cpu' ? n / data.cores : n));
+    return DockClient.run(4, {series: Array.from(usage.values(), u => u[k]), divisor: k === 'cpu' ? data.cores || 1 : 1});
   }
   function spark(node, a, large = false) {
     if (!node.firstChild) {
@@ -663,47 +597,21 @@ const SCRIPT: str = r##"<script>
       );
       node.append(s);
     }
-    // Downsample tiny graphs in four-sample buckets, preserving newest alignment.
-    let step = 1;
-    if (!large && a.length > 32) {
-      step = 4;
-      const buckets = [];
-      for (let i = a.length; i > 0; i -= step) {
-        const part = a.slice(Math.max(0, i - step), i);
-        buckets.unshift(part.reduce((x, y) => x + y, 0) / part.length);
-      }
-      a = buckets;
-    }
     const s = node.firstChild,
-      // At least 1% of a core, so an idle container draws a flat line instead of tall spikes.
-      max = Math.max(10, ...a),
-      points = a.map(
-        (v, i) => `${(240 - ((a.length - 1 - i) * step * 240) / 119).toFixed(1)} ${(57 - (v * 53) / max).toFixed(1)}`
-      );
-    if (points.length === 1) points.unshift('237 ' + points[0].split(' ')[1]);
+      points = DockClient.run(5, {series: a, large}).map(({x,y}) => `${x === 237 ? '237' : x.toFixed(1)} ${y.toFixed(1)}`);
     const d = points.length ? 'M' + points.join('L') : '';
     s.lastChild.setAttribute('d', d);
     s.firstChild.setAttribute('d', d ? `${d}V60H${points[0].split(' ')[0]}Z` : '');
   }
   function metric(k, a, panel = false, limit = null) {
     const box = $((panel ? 'panel' : '') + k),
-      cpu = k === 'cpu',
-      total = cpu
-        ? panel
-          ? 'of one core'
-          : data.cores
-            ? 'of ' + data.cores + (data.cores === 1 ? ' core' : ' cores')
-            : dash
-        : panel
-          ? limit
-            ? 'limit ' + size(limit)
-            : ''
-          : data.memory
-            ? 'of ' + size(data.memory)
-            : '';
+      capacity = panel ? limit : data.memory,
+      project = (index, event) => DockClient.run(62, {kind:k, panel, cores:data.cores ?? 0,
+        capacity:capacity ? size(capacity) : '', length:a.length, now:data.now ?? 0, step:data.step ?? 0, index, ...event}),
+      initial = project(box.lastChild?.index ?? null);
     if (!box.firstChild) {
       const title = el(panel ? 'h3' : 'h2', '', 'row');
-      title.append(icon(k), el('span', cpu ? 'CPU' : 'Memory'), el('small', '10 min', 'push'));
+      title.append(icon(k), el('span', initial.title), el('small', initial.range, 'push'));
       const row = el('div', '', 'row');
       row.append(el('strong'), el('span', '', 'dim'));
       const graph = el('div', '', 'plot');
@@ -711,79 +619,63 @@ const SCRIPT: str = r##"<script>
       if (panel) {
         graph.tabIndex = 0;
         graph.setAttribute('role', 'slider');
-        label(graph, (cpu ? 'CPU' : 'Memory') + ' history');
+        label(graph, initial.label);
         graph.onpointermove = graph.onpointerdown = (e) => {
           const rect = graph.getBoundingClientRect();
-          graph.read(Math.round(((rect.right - e.clientX) * 119) / rect.width));
+          graph.read({event:'pointer', distance:rect.right - e.clientX, width:rect.width});
         };
-        graph.onblur = graph.onpointerleave = () => graph.read(null);
-        graph.onkeydown = (e) => {
-          if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
-            e.preventDefault();
-            graph.read((graph.index || 0) + (e.key === 'ArrowLeft' ? 1 : -1));
-          }
-        };
+        graph.onblur = graph.onpointerleave = () => graph.read({event:'clear'});
+        graph.onkeydown = (e) => graph.read({event:'key', key:e.key}, e);
       }
     }
     const [, row, g] = box.children;
     spark(g, a, true);
-    if (!panel) row.title = cpu ? 'Combined CPU as a share of all cores' : 'Combined memory against total RAM';
-    g.read = (index) => {
-      g.index = index == null || !a.length ? null : Math.min(a.length - 1, Math.max(0, index));
-      const n = g.index ?? 0,
-        v = value(k, a.at(-1 - n));
+    if (!panel) row.title = initial.tooltip;
+    const apply = (p) => {
+      g.index = p.index;
+      const v = value(k, a[p.sample]);
       text(row.firstChild, v);
-      const caption = g.index == null ? total : new Date((data.now - n * data.step) * 1000).toLocaleTimeString();
+      const caption = p.at == null ? p.caption : new Date(p.at * 1000).toLocaleTimeString();
       text(row.lastChild, caption);
       g.classList.toggle('point', g.index != null);
-      g.style.setProperty('--at', 100 - (100 * n) / 119 + '%');
+      g.style.setProperty('--at', p.offset + '%');
       if (panel) {
-        g.setAttribute('aria-valuemax', Math.max(0, a.length - 1));
-        g.setAttribute('aria-valuenow', Math.max(0, a.length - 1 - n));
+        g.setAttribute('aria-valuemax', p.max);
+        g.setAttribute('aria-valuenow', p.current);
         g.setAttribute('aria-valuetext', caption + ' ' + v);
       }
     };
-    g.read(g.index);
+    g.read = (event, trigger) => {
+      const p = project(g.index, event);
+      if (p.consume) trigger.preventDefault();
+      if (p.apply) apply(p);
+    };
+    apply(initial);
   }
   // Feed status is separate from the Engine state and never enables an action.
-  function appStatus(name) {
-    const feed = data.app_health;
-    if (!feed || feed.state === 'disabled' || !['plex', 'jellyfin', 'sonarr', 'radarr', 'prowlarr', 'nzbget'].includes(name)) return '';
-    const checked = feed.at == null ? '' : ' · Checked ' + date(feed.at);
-    if (!online || feed.state !== 'fresh') return 'App: ' + (online ? feed.state : 'offline') + checked;
-    const app = feed.apps.find((x) => x.name === name);
-    if (!app) return 'App: missing' + checked;
-    let status = app.ok == null ? 'unknown' : app.ok ? 'healthy' : 'failed';
-    if (app.ok === false && app.failure_seconds != null) {
-      const seconds = app.failure_seconds;
-      status += ' for ' + (seconds < 60 ? seconds + ' s' : Math.floor(seconds / 60) + ' min');
-    }
-    return 'App: ' + status + checked + ' · Last success ' + (app.last_ok == null ? 'unknown' : date(app.last_ok));
-  }
-  function appFailed(name) {
-    const feed = data.app_health;
-    return online && feed?.state === 'fresh' && feed.apps.some((app) => app.name === name && app.ok === false);
-  }
   function appNote(node, name) {
-    const status = appStatus(name);
-    node.className = 'app-note ' + (appFailed(name) ? 'hot' : 'dim');
-    text(node, status);
+    const feed = data.app_health, local = at => at == null ? null : date(at);
+    const status = DockClient.run(75, {name, online, feed: feed && {
+      state: feed.state, checked: local(feed.at), apps: (feed.apps || []).map(app => ({...app, last_ok:local(app.last_ok)}))
+    }});
+    node.className = 'app-note ' + (status.hot ? 'hot' : 'dim');
+    text(node, status.text);
   }
   function timeline() {
     if (!data.history && !data.observations?.length) return data.history;
-    return [...(data.history || []), ...(data.observations || [])].sort((a, b) => b.at - a.at);
+    const rows = [...(data.history || []), ...(data.observations || [])];
+    return DockClient.run(2, rows.map(x => x.at)).map(i => rows[i]);
   }
   function comparison(x) {
-    if (x.action !== 'image update' && x.action !== 'recreated') return '';
-    const point = (p) => p ? `${value('cpu', p.cpu)} CPU · ${value('memory', p.memory)} RAM (${date(p.at)})` : 'unavailable';
-    return `Before: ${point(x.before)} · After: ${point(x.after)}`;
+    const localized = (p) => p ? {cpu:value('cpu', p.cpu), memory:value('memory', p.memory), at:date(p.at)} : null;
+    return DockClient.run(61, {action:x.action, before:localized(x.before), after:localized(x.after)});
   }
-  const stopped = (c) => !['running', 'restarting'].includes(c.state),
-    problem = (c) => appFailed(c.name) || stopped(c) || c.health === 'unhealthy' || c.state === 'restarting';
+  function visibleAttention(p) {
+    return online ? p.attention : p.engine_attention;
+  }
   function overview() {
-    const cs = data.containers,
-      issues = cs.filter(problem).length,
-      blocked = data.stacks.filter((s) => s.deploy_blocked).length;
+    const cs = data.containers, p = data.dashboard,
+      issues = visibleAttention(p).length, blocked = p.blocked;
     text($('host'), data.host);
     $('host').title = data.host;
     text($('engine'), 'Docker ' + data.docker);
@@ -799,9 +691,9 @@ const SCRIPT: str = r##"<script>
     );
     for (const k of chartKeys) metric(k, sum(k));
     const signals = [
-      ['Stopped', cs.filter(stopped).length, 'warn', 2],
-      ['Unhealthy', cs.filter((c) => c.health === 'unhealthy' || appFailed(c.name)).length, 'hot', 3],
-      ['Restarting', cs.filter((c) => c.state === 'restarting').length, 'warn', 3],
+      ['Stopped', p.stopped.length, 'warn', 2],
+      ['Unhealthy', online ? p.unhealthy : p.engine_unhealthy, 'hot', 3],
+      ['Restarting', p.restarting, 'warn', 3],
       ['Deploy blocked', blocked, 'warn']
     ];
     sync(
@@ -863,34 +755,16 @@ const SCRIPT: str = r##"<script>
     img.src = src;
     n.replaceChildren(img);
   }
-  function ports(c) {
-    const result = new Map(),
-      loop = (h) => /^(127\.|localhost$|\[::1\]$)/i.test(h);
-    for (const p of c.ports) {
-      const m = /^(\[[a-f\d:.]+\]|[\d.]+):(\d+)->(\d+)\/tcp$/i.exec(p);
-      if (!m) continue;
-      const [, ip, outer, inner] = m,
-        h = ['0.0.0.0', '[::]'].includes(ip) ? location.hostname : ip,
-        scheme = [outer, inner].some((v) => v.endsWith('443')) ? 'https' : 'http';
-      // Databases, mail, discovery and the like never answer a browser.
-      const other = [21, 22, 25, 53, 110, 143, 465, 587, 993, 995, 1433, 1883, 1900, 3306, 5432, 5672, 6379, 27017].includes(+inner),
-        usual = /^(80|443|[358]000|[89]\d{3})$/.test(inner);
-      const href = other || (loop(h) && !loop(location.hostname)) ? '' : `${scheme}://${h}:${outer}`;
-      result.set(h + ':' + outer, { href, outer, p, rank: other ? 2 : usual ? 0 : 1 });
-    }
-    return [...result.values()].sort((a, b) => a.rank - b.rank);
-  }
   function links(n, c, mode) {
     const stamp = JSON.stringify(c.ports);
     if (n.stamp === stamp) return;
     n.stamp = stamp;
     n.replaceChildren();
-    const all = ports(c);
-    if (!all.length && mode === 'table') text(n, c.ports[0] || dash);
-    // A stack row only has room for the open button; the table and the panel list the ports.
-    for (const { href, outer, p } of mode === 'panel' ? all : all.filter((x) => mode === 'table' || x.href).slice(0, 1)) {
-      const a = el(href ? 'a' : 'span', mode === 'row' && href ? '' : outer, 'port');
-      a.title = p;
+    const plan = DockClient.run(74, {hostname:location.hostname, ports:c.ports, mode});
+    if (plan.fallback) text(n, plan.fallback);
+    for (const {href, outer, binding} of plan.items) {
+      const a = el(href ? 'a' : 'span', plan.icon_only ? '' : outer, 'port');
+      a.title = binding;
       if (href) {
         a.href = href;
         a.target = '_blank';
@@ -900,7 +774,7 @@ const SCRIPT: str = r##"<script>
       }
       n.append(a);
     }
-    if (mode === 'table' && all.length > 1) n.append(el('small', ' +' + (all.length - 1)));
+    if (plan.extra) n.append(el('small', ' +' + plan.extra));
   }
   function makeName() {
     const a = el('a', '', 'member');
@@ -994,22 +868,13 @@ const SCRIPT: str = r##"<script>
       list.className = 'columns';
       list.append(el('div'), el('div'));
     }
-    const columns = [[], []],
-      weights = [0, 0],
-      weight = (x) => 2 + x.children.length;
-    // A card keeps its column while other stacks come and go.
-    for (const name of placed.keys()) if (!rows.some((x) => x.name === name)) placed.delete(name);
-    for (const x of rows) if (placed.has(x.name)) weights[placed.get(x.name)] += weight(x);
-    for (const x of rows) {
-      let i = placed.get(x.name);
-      if (i == null) {
-        i = phone.matches || weights[0] <= weights[1] ? 0 : 1;
-        weights[i] += weight(x);
-        placed.set(x.name, i);
-      }
-      columns[i].push(x);
-    }
-    columns.forEach((items, i) => sync(list.children[i], items, byName, makeStack, stack));
+    const columns = DockClient.run(73, {phone:phone.matches, rows:rows.map(x => ({weight:x.children.length, column:placed.get(x.name)}))});
+    placed.clear();
+    columns.forEach((items, i) => {
+      const cards = items.map(index => rows[index]);
+      for (const x of cards) placed.set(x.name, i);
+      sync(list.children[i], cards, byName, makeStack, stack);
+    });
   }
   phone.onchange = () => {
     placed.clear();
@@ -1033,8 +898,9 @@ const SCRIPT: str = r##"<script>
       if (view === 'containers' && i < 7)
         th.replaceChildren(
           button(s, () => {
-            direction = sort === i ? -direction : 1;
-            sort = i;
+            const next = DockClient.run(76, {column:sort, direction, clicked:i});
+            direction = next.direction;
+            sort = next.column;
             render();
           })
         );
@@ -1074,17 +940,17 @@ const SCRIPT: str = r##"<script>
       return;
     }
     if (view === 'history') {
-      const kind = (x.kind || 'container').replace(/-skipped$/, '');
-      text(a, `${cap(x.action)} ${kind.replaceAll('-', ' ')} “${x.target}”`);
+      const casing = s => s.charAt(0).toUpperCase() + s.slice(1);
+      const row = DockClient.run(70, {...x, action_case:casing(x.action), source_case:casing(x.source),
+        result_case:casing(x.result || ''), seconds:x.seconds == null ? null : String(x.seconds)});
+      text(a, row.title);
       const detail = comparison(x);
       if (detail) a.append(el('small', detail, 'app-note dim'));
       text(b, age(x.at));
       b.title = date(x.at);
-      text(c, cap(x.source));
-      text(d, x.seconds == null ? dash : x.seconds + ' s');
-      if (x.kind?.endsWith('-skipped')) mark(e, 'skipped', 'Skipped');
-      else if (x.result) mark(e, x.result, cap(x.result));
-      else mark(e, x.ok ? 'ok' : 'failed', x.ok ? 'Done' : 'Failed');
+      text(c, row.source);
+      text(d, row.duration);
+      mark(e, row.status, row.label);
       return;
     }
     if (view === 'images') {
@@ -1103,20 +969,15 @@ const SCRIPT: str = r##"<script>
     mark(d, x.used ? 'ok' : 'unused', x.used ? 'In use' : 'Unused');
     hooks.resourceAction?.(d, view, x);
   }
-  function uptime(status) {
-    const m = /^Up (?:About )?(\d+|an?|Less than a) (second|minute|hour|day|week|month|year)/i.exec(status);
-    if (!m) return null;
-    return (
-      (+m[1] || 1) *
-      { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800, month: 2592000, year: 31536000 }[lower(m[2])]
-    );
-  }
-  function order(x) {
-    if (sort === 6) return uptime(x.status);
-    if (sort === 5) return ports(x)[0]?.outer || x.ports[0];
-    return [x.name, x.stack || '', state(x), sample(x, 'cpu'), sample(x, 'memory')][sort];
-  }
   const compare = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+  function collationRanks(keys) {
+    // Intl has no sort-key API. Rank only the distinct text values as a locale codec.
+    const values = [...new Set(keys.flatMap(k => k.text == null ? [] : [k.text]))].sort(compare);
+    const ranks = new Map();
+    let rank = 0;
+    values.forEach((v, i) => { if (i && compare(values[i - 1], v)) rank++; ranks.set(v, rank); });
+    return keys.map(k => k.text == null ? k.number : ranks.get(k.text));
+  }
   function records(rows) {
     list.className = 'card records';
     if (!list.firstChild) list.append(makeTable());
@@ -1126,30 +987,18 @@ const SCRIPT: str = r##"<script>
         if (sort === i) n.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
         else n.removeAttribute('aria-sort');
       }
-      rows.sort((a, b) => {
-        const x = order(a),
-          y = order(b);
-        return x == null || y == null
-          ? (x == null) - (y == null)
-          : direction * (typeof x === 'number' ? x - y : compare(x, y));
-      });
+      const keys = DockClient.run(71, {column:sort, hostname:location.hostname, rows:rows.map(x => ({
+        name:x.name, stack:x.stack, state:x.state, health:x.health, status:x.status, ports:x.ports,
+        cpu:sample(x, 'cpu'), memory:sample(x, 'memory')
+      }))});
+      rows = DockClient.run(72, {direction, values:collationRanks(keys)}).map(i => rows[i]);
     }
     if (view === 'history') {
-      let day = '',
-        i = 0;
-      const groups = [];
-      for (const x of rows) {
-        const key = new Date(x.at * 1000).toLocaleDateString(undefined, { dateStyle: 'full' });
-        if (key !== day) {
-          day = key;
-          groups.push({ day });
-        }
-        groups.push({ ...x, index: i++ });
-      }
+      const groups = DockClient.run(60, rows.map(x => new Date(x.at * 1000).toLocaleDateString(undefined, {dateStyle:'full'})));
       sync(
         table.tBodies[0],
         groups,
-        (x) => x.day || x.index,
+        (x) => x.day ? 'day:' + x.index : x.index,
         (x) => {
           if (!x.day) return makeRecord();
           const row = el('tr', '', 'day'),
@@ -1160,7 +1009,8 @@ const SCRIPT: str = r##"<script>
           return row;
         },
         (tr, x) => {
-          if (!x.day) record(tr, x);
+          if (!x.day) record(tr, rows[x.index]);
+          else text(tr.firstChild, x.day);
         }
       );
     } else sync(table.tBodies[0], rows, (x) => x.name ?? x.id, makeRecord, record);
@@ -1195,9 +1045,9 @@ const SCRIPT: str = r##"<script>
       summary = '';
     if (view === 'stacks') {
       overview();
-      const children = cs.filter((c) => !c.stack);
+      const children = data.dashboard.loose.map((i) => cs[i]);
       if (children.length) {
-        const running = children.filter((c) => c.state === 'running').length;
+        const running = data.dashboard.loose_running;
         items = [
           ...all,
           {
@@ -1212,7 +1062,8 @@ const SCRIPT: str = r##"<script>
       }
       summary = all.length + ' stacks · ' + cs.length + ' containers';
     } else if (view === 'containers') {
-      const tests = [() => true, (c) => c.state === 'running', stopped, problem],
+      const p = data.dashboard,
+        groups = [cs, p.running.map((i) => cs[i]), p.stopped.map((i) => cs[i]), visibleAttention(p).map((i) => cs[i])],
         names = ['All', 'Running', 'Stopped', 'Needs attention'];
       sync(
         $('chips'),
@@ -1225,39 +1076,24 @@ const SCRIPT: str = r##"<script>
           }),
         (n, s) => {
           const i = names.indexOf(s);
-          text(n, s + ' ' + cs.filter(tests[i]).length);
+          text(n, s + ' ' + groups[i].length);
           n.setAttribute('aria-pressed', i === chip);
         }
       );
-      items = cs.filter(tests[chip]);
+      items = groups[chip];
     } else if (view === 'history') {
       summary = 'Actions & observed changes · newest first';
     } else if (view === 'images') {
       const bytes = (xs) => size(xs.reduce((sum, x) => sum + x.size, 0));
       summary = bytes(all) + ' total · ' + bytes(all.filter((x) => !x.used)) + ' unused';
     }
-    const rank = (x) => matches.get(x.id ?? x.name) ?? Infinity;
-    const rows = items.filter(
-      (x) =>
-        !q ||
-        (matches instanceof Map && matches.has(x.id ?? x.name)) ||
-        lower(JSON.stringify(Object.values(x))).includes(q) ||
-        (view === 'history'
-          ? x.result || (x.kind?.endsWith('-skipped') ? 'skipped' : x.ok ? 'ok done' : 'failed')
-          : x.used == null
-            ? ''
-            : x.used
-              ? 'in use'
-              : 'unused'
-        ).includes(q)
-    );
-    if (q && matches instanceof Map && view !== 'containers') rows.sort((a, b) => rank(a) - rank(b));
-    if (q && view === 'history' && matches) {
-      // Observations are memory-only. Keep matching changes alongside older actions.
-      const changes = rows.filter((x) => x.result);
-      rows.splice(0, rows.length, ...matches, ...changes);
-      rows.sort((a, b) => b.at - a.at);
-    }
+    const remote = view === 'history' ? matches : null;
+    const rows = q ? DockClient.run(1, {
+      scope: view, query: q, keys: view === 'history' ? [] : matches || [],
+      remote: remote?.map(x => x.at) ?? null,
+      rows: items.map(x => ({key: x.id ?? x.name ?? '', fields: lower(JSON.stringify(Object.values(x))),
+        at: x.at ?? 0, result: x.result ?? '', kind: x.kind ?? '', ok: x.ok ?? false, used: x.used ?? null}))
+    }).map(i => i < items.length ? items[i] : remote[i - items.length]) : items.slice();
     const count = view === 'history' && matches ? `${rows.length} matches · up to 200 actions` : `${rows.length} of ${items.length}`;
     text($('summary'), q ? count + (pendingSearch ? ' · Searching…' : matches === null && ['history','containers','stacks','images'].includes(view) ? ' · Local filter only' : '') : summary);
     text($('empty'), rows.length ? '' : q || chip ? 'No matches.' : 'No ' + view + '.');
@@ -1282,12 +1118,13 @@ const SCRIPT: str = r##"<script>
   let again = false,
     inventory = false,
     refreshInventory = false;
+  function refreshDecision(kind, phase, active, pending, running = false) {
+    return DockClient.run(53, {kind, phase, active, pending, running, hidden: !!document.hidden, signed, online});
+  }
   async function poll() {
-    if (document.hidden || !signed) return;
-    if (loading) {
-      again = true;
-      return;
-    }
+    const next = refreshDecision('overview', 'start', loading, again);
+    again = next.pending;
+    if (!next.run) return;
     loading = true;
     const key = session,
       rev = revision;
@@ -1296,17 +1133,18 @@ const SCRIPT: str = r##"<script>
       if (key !== session) return;
       Object.assign(data, o);
       HD.accountMenu?.(o);
-      const groups = new Map(o.stacks.map((s) => [s.name, (s.children = [])]));
-      for (const c of o.containers) groups.get(c.stack)?.push(c);
-      $('logout').hidden = !!o.passwordless_lan;
-      $('readonly').hidden = o.actions_allowed || o.level === 1;
+      for (const [i, group] of o.stacks.entries()) group.children = o.dashboard.children[i].map((j) => o.containers[j]);
+      const last = o.job;
+      const policy = DockClient.run(58, {passkey: !!HD.passkeyGate, passwordless: !!o.passwordless_lan, allowed: !!o.actions_allowed,
+        level: o.level ?? 0, unseen_job: !posting && rev === revision && !job && dismissed == null && !!last,
+        job_running: last?.state === 'running', now: o.now ?? 0, job_started: last?.started ?? 0, job_seconds: last?.seconds ?? 0});
+      $('logout').hidden = policy.hide_logout;
+      $('readonly').hidden = policy.hide_readonly;
       lastSeen = Date.now() / 1000;
       usage = new Map((o.usage || []).map((u) => [u.name, u]));
       connection('connected');
       // A result nobody was waiting for belongs in the history, not over the page.
-      const last = o.job;
-      if (!posting && rev === revision && !job && dismissed == null && last &&
-          (last.state === 'running' || o.now - last.started - last.seconds <= 60)) showJob(last);
+      if (policy.show_job) showJob(last);
       if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
       render();
       findMatches(true);
@@ -1322,23 +1160,20 @@ const SCRIPT: str = r##"<script>
       }
     } finally {
       loading = false;
-      if (again) {
-        again = false;
-        poll();
-      }
+      const next = refreshDecision('overview', 'finish', loading, again);
+      again = next.pending;
+      if (next.run) poll();
     }
   }
   async function loadInventory(key) {
-    if (inventory) {
-      refreshInventory = true;
-      return;
-    }
+    const next = refreshDecision('inventory', 'start', inventory, refreshInventory);
+    refreshInventory = next.pending;
+    if (!next.run) return;
     inventory = true;
     try {
       // Serialize inventory reads to avoid queueing several calls on the host.
-      for (const v of new Set([base.includes(view) ? view : 'images', ...base.slice(2)])) {
+      for (const v of DockClient.run(54, {view, base, limited: !!data.limited})) {
         if (document.hidden || key !== session) break;
-        if (base.indexOf(v) < 2 || (data.limited && v !== 'history')) continue;
         try {
           const items = await api('/api/' + v);
           if (key !== session) return;
@@ -1354,10 +1189,9 @@ const SCRIPT: str = r##"<script>
       }
     } finally {
       inventory = false;
-      if (refreshInventory && signed && online) {
-        refreshInventory = false;
-        loadInventory(session);
-      }
+      const next = refreshDecision('inventory', 'finish', inventory, refreshInventory);
+      refreshInventory = next.pending;
+      if (next.run) loadInventory(session);
     }
   }
   let detail = 0,
@@ -1374,6 +1208,7 @@ const SCRIPT: str = r##"<script>
     logRequest++;
     fetching = false;
     entries = visible = [];
+    logSnapshot = logProjection = null;
     selected = '';
     if (inspect.open) {
       $('app').after($('job'));
@@ -1563,21 +1398,22 @@ const SCRIPT: str = r##"<script>
     paused = on;
     $('jump').hidden = !on;
   }
-  logs.onscroll = () => {
-    if (!$('reader').hidden && $('auto').checked) pause(logs.scrollHeight - logs.clientHeight - logs.scrollTop > 6);
-  };
-  function follow() {
-    pause(false);
-    logs.scrollTop = logs.scrollHeight;
-    loadLogs();
+  function scrollLogs(event, geometry) {
+    if (!started) return;
+    const p = DockClient.run(66, {event, shown:!$('reader').hidden, checked:!!$('auto').checked,
+      paused, remaining:logs.scrollHeight - logs.clientHeight - logs.scrollTop, ...geometry});
+    if (p.pause != null) pause(p.pause);
+    if (p.end) logs.scrollTop = logs.scrollHeight;
+    if (p.dx) logs.scrollLeft += p.dx;
+    if (p.dy) logs.scrollTop += p.dy;
+    if (p.fetch) loadLogs();
   }
-  $('jump').onclick = follow;
-  $('auto').onchange = () => {
-    $('auto').checked ? follow() : pause(false);
-  };
+  logs.onscroll = () => scrollLogs('scroll');
+  $('jump').onclick = () => scrollLogs('jump');
+  $('auto').onchange = () => scrollLogs('follow');
   $('wrap').onclick = () => {
     $('wrap').setAttribute('aria-pressed', !logs.classList.toggle('nowrap'));
-    if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
+    scrollLogs('wrap');
   };
   const clock = new Intl.DateTimeFormat(undefined, {
     hour: '2-digit',
@@ -1592,7 +1428,7 @@ const SCRIPT: str = r##"<script>
     logFind.hidden = true;
     openLogFind.setAttribute('aria-expanded', 'false');
     logNeedle.value = '';
-    updateLogHit([], 0);
+    updateLogHit([]);
     logs.classList.remove('finding');
   }
   function setLogFind(open) {
@@ -1607,28 +1443,26 @@ const SCRIPT: str = r##"<script>
     logNeedle.focus();
     logNeedle.select();
   }
-  function updateLogHit(hits, index, reveal = false) {
+  function updateLogHit(hits, changes) {
     logHits = hits;
-    logHitIndex = hits.length ? Math.min(index, hits.length - 1) : 0;
+    const p = DockClient.run(65, {count:hits.length, index:logHitIndex, finding:!!logNeedle.value, ...changes});
+    logHitIndex = p.index;
     const next = hits[logHitIndex] || null;
     if (next !== logHit) {
       logHit?.classList.remove('current');
       logHit = next;
       logHit?.classList.add('current');
     }
-    prevLogHit.disabled = nextLogHit.disabled = !hits.length;
-    text($('logPosition'), hits.length ? `${fmt(logHitIndex + 1)} of ${fmt(hits.length)}`
-      : logNeedle.value ? 'No matches' : '');
-    if (!reveal || !logHit) return;
+    prevLogHit.disabled = nextLogHit.disabled = p.disabled;
+    text($('logPosition'), p.disabled ? p.empty : `${fmt(p.ordinal)} of ${fmt(hits.length)}`);
+    if (!p.reveal || !logHit) return;
     const bounds = logs.getBoundingClientRect(), hit = logHit.getBoundingClientRect();
-    if (hit.top < bounds.top + 8 || hit.bottom > bounds.bottom - 48)
-      logs.scrollTop += hit.top - bounds.top - logs.clientHeight / 3;
-    if (hit.left < bounds.left + 8 || hit.right > bounds.right - 12)
-      logs.scrollLeft += hit.left - bounds.left - 12;
-    if ($('auto').checked) pause(logs.scrollHeight - logs.clientHeight - logs.scrollTop > 6);
+    scrollLogs('reveal', {height:bounds.height, width:bounds.width, client_height:logs.clientHeight,
+      top:hit.top - bounds.top, bottom:hit.bottom - bounds.top, left:hit.left - bounds.left, right:hit.right - bounds.left});
+    scrollLogs('scroll');
   }
   function stepLogHit(delta) {
-    if (logHits.length) updateLogHit(logHits, (logHitIndex + delta + logHits.length) % logHits.length, true);
+    updateLogHit(logHits, {delta});
   }
   openLogFind.onclick = () => setLogFind(logFind.hidden);
   $('closeLogFind').onclick = () => setLogFind(false);
@@ -1636,57 +1470,49 @@ const SCRIPT: str = r##"<script>
   nextLogHit.onclick = () => stepLogHit(1);
   logNeedle.oninput = () => drawLogs(true);
   inspect.addEventListener('keydown', (e) => {
-    if ($('reader').hidden || ask.open || e.defaultPrevented || e.isComposing) return;
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-      e.preventDefault();
-      setLogFind(true);
-    } else if (e.key === 'Escape' && !logFind.hidden) {
-      e.preventDefault();
-      setLogFind(false);
-    } else if (e.target === logNeedle && e.key === 'Enter') {
-      e.preventDefault();
-      stepLogHit(e.shiftKey ? -1 : 1);
-    }
+    if (!started) return;
+    const action = DockClient.run(68, {key:e.key, shown:!$('reader').hidden, blocked:!!ask.open,
+      prevented:e.defaultPrevented, composing:!!e.isComposing, control:e.ctrlKey, meta:e.metaKey,
+      shift:e.shiftKey, alt:e.altKey, finding:!logFind.hidden, input:e.target === logNeedle});
+    if (!action) return;
+    e.preventDefault();
+    if (action === 'open' || action === 'close') setLogFind(action === 'open');
+    else stepLogHit(action === 'previous' ? -1 : 1);
   });
-  const literalLogExpression = (s) => s ? new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+  let logSnapshot, logProjection;
   function drawLogs(resetFind = false) {
+    if (logSnapshot !== entries) {
+      logSnapshot = entries;
+      logProjection = entries.map(l => ({stream:l.stream, text:DockClient.logCase(l.text)}));
+    }
     const q = $('query').value,
       channel = $('logStream').value,
-      pool = channel ? entries.filter((line) => line.stream === channel) : entries,
-      re = literalLogExpression(q),
       needle = logNeedle.value,
       highlight = needle || q,
-      markRe = needle ? literalLogExpression(needle) : re;
-    logs.classList.toggle('finding', !!needle);
-    let count = 0;
-    visible = q
-      ? pool.filter((l) => {
-          const matches = l.text.match(re);
-          count += matches?.length || 0;
-          return !!matches;
-        })
-      : pool;
-    const summary = q ? fmt(count) + (count === 1 ? ' match' : ' matches')
-      : channel ? `${fmt(visible.length)} of ${fmt(entries.length)} lines` : '';
-    text($('count'), summary);
+      {count, count_suffix, show_lines, empty, finding, rows} = DockClient.run(64,
+        {channel, query:DockClient.logCase(q), needle:DockClient.logCase(needle), rows:logProjection});
+    logs.classList.toggle('finding', finding);
+    visible = rows.map(({index}) => entries[index]);
+    text($('count'), count_suffix ? fmt(count) + count_suffix
+      : show_lines ? `${fmt(visible.length)} of ${fmt(entries.length)} lines` : '');
     if (!visible.length) {
-      const empty = channel ? `No ${channel === 'err' ? 'stderr' : 'stdout'} lines in this log window.` : 'No log lines.';
-      text(logs, q ? 'No matches.' : empty);
-      updateLogHit([], 0);
+      text(logs, empty);
+      updateLogHit([]);
       return;
     }
     if (logs.firstChild?.nodeType === 3) logs.replaceChildren();
     sync(
       logs,
-      visible.map((l, i) => ({ l, i })),
+      rows.map((p, i) => ({ l:entries[p.index], p, i })),
       (x) => x.i,
       () => {
         const row = el('div');
         row.append(el('time'), el('b'), el('span'));
         return row;
       },
-      (row, { l }) => {
+      (row, { l, p }) => {
         const [time, stream, msg] = row.children;
+        const {spans} = p;
         if (row.raw === l.text && row.at === l.at && row.channel === l.stream && row.highlight === highlight) return;
         row.raw = l.text;
         row.at = l.at;
@@ -1696,44 +1522,39 @@ const SCRIPT: str = r##"<script>
         const t = Date.parse(l.at);
         text(time, Number.isFinite(t) ? clock.format(t) : l.at);
         time.hidden = !l.at;
-        const err = l.stream === 'err';
-        text(stream, err ? 'stderr' : 'stdout');
-        row.className =
-          err || /\b(error|fatal|panic|failed)\b/i.test(l.text) ? 'hot' : /\bwarn(ing)?\b/i.test(l.text) ? 'warn' : '';
-        if (!markRe) {
+        text(stream, p.stream);
+        row.className = p.severity;
+        if (!spans.length) {
           msg.replaceChildren(document.createTextNode(l.text));
           return;
         }
         const parts = document.createDocumentFragment();
         let offset = 0;
-        for (const m of l.text.matchAll(markRe)) {
-          parts.append(l.text.slice(offset, m.index), el('mark', m[0]));
-          offset = m.index + m[0].length;
+        for (let i = 0; i < spans.length; i += 2) {
+          parts.append(l.text.slice(offset, spans[i]), el('mark', l.text.slice(spans[i], spans[i + 1])));
+          offset = spans[i + 1];
         }
         msg.replaceChildren(parts, l.text.slice(offset));
       }
     );
-    if (!paused && $('auto').checked) logs.scrollTop = logs.scrollHeight;
-    const hits = needle ? Array.from(logs.querySelectorAll('mark')) : [];
-    const retained = resetFind ? 0 : hits.indexOf(logHit);
-    updateLogHit(hits, retained < 0 ? logHitIndex : retained, resetFind);
+    scrollLogs('draw');
+    const hits = finding ? Array.from(logs.querySelectorAll('mark')) : [];
+    const retained = hits.indexOf(logHit);
+    updateLogHit(hits, {retained:retained === -1 ? null : retained, reset:resetFind});
   }
   $('query').oninput = $('logStream').onchange = () => drawLogs(true);
   async function loadLogs(auto = false) {
-    if (
-      !inspect.open ||
-      document.hidden ||
-      $('reader').hidden ||
-      (auto && (fetching || paused || !$('auto').checked || selectedLogs()))
-    )
-      return;
+    if (!DockClient.run(57, {auto, open: !!inspect.open, hidden: !!document.hidden, reader_hidden: !!$('reader').hidden,
+      fetching, paused, checked: !!$('auto').checked, selected: !!selectedLogs()})) return;
     const id = ++logRequest;
     fetching = true;
     try {
       const r = await api(url(selected) + '/logs?tail=' + $('tail').value);
-      if (id !== logRequest || !inspect.open) return;
+      const decision = DockClient.run(59, {auto, open: !!inspect.open, selected: !!selectedLogs(), paused, checked: !!$('auto').checked,
+        reader_hidden: !!$('reader').hidden, current: logRequest, captured: id});
+      if (decision === 'discard') return;
       text($('logError'), '');
-      if (selectedLogs() || (auto && (paused || !$('auto').checked || $('reader').hidden))) return;
+      if (decision === 'keep') return;
       entries = r.lines;
       drawLogs();
     } catch (e) {
@@ -1745,45 +1566,31 @@ const SCRIPT: str = r##"<script>
       if (id === logRequest) fetching = false;
     }
   }
-  function logText() {
-    return visible.map((l) => [l.at, l.stream === 'err' ? 'stderr' : 'stdout', l.text].join(' ')).join('\n');
-  }
-  $('copy').onclick = () => copy(logText(), $('copy'));
+  const logExport = () => DockClient.run(67, {name:selected, rows:visible});
+  $('copy').onclick = () => copy(logExport().text, $('copy'));
   $('download').onclick = () => {
     const a = el('a');
-    a.download = selected + '.txt';
-    a.href = URL.createObjectURL(new Blob([logText()], { type: 'text/plain' }));
+    const file = logExport();
+    a.download = file.filename;
+    a.href = URL.createObjectURL(new Blob([file.text], { type: 'text/plain' }));
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   };
   $('refresh').onclick = $('tail').onchange = () => loadLogs();
-  setInterval(() => {
-    if ($('auto').checked) loadLogs(true);
-  }, 3000);
-  setInterval(checkJob, 1000);
-  setInterval(poll, 5000);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      poll();
-      checkJob();
-      if ($('auto').checked) loadLogs(true);
-    }
-  });
   window.HD = {
-    $, el, text, button, tool, label, icon, paths, svg, cap, date, age, size, value, spark, mark, sync, copy, api, tile, state, job: submitJob, hooks,
+    $, el, text, button, tool, label, icon, svg, cap, date, age, size, value, spark, mark, sync, copy, api, tile, state, job: submitJob, hooks,
     get data() { return data; },
     get server() { return server; },
     set server(name) {
-      if (name === server) return;
+      const key = session;
+      identity('server', name);
+      if (key === session) return;
       resetSearch();
       placed.clear();
       closePanel();
-      server = name;
       data = {};
       usage.clear();
-      session++;
       lastSeen = 0;
-      revision++;
       if (extra[view]) extra[view].hash = null;
       change();
       poll();
@@ -1794,18 +1601,34 @@ const SCRIPT: str = r##"<script>
     go: (hash) => { location.hash = hash; },
     act: (action, kind, name) => confirmAction(action, kind, name),
     addView(v) {
-      if (v.path) paths[v.id] = v.path;
       extra[v.id] = v;
       views.push(v.id);
-      addTab(v.id, v.title);
+      tabs[v.id] = $('nav-' + v.id);
     },
     addTab(t) {
       hooks.containerTab.push(t);
       t.button = button(t.title, () => switchTab(t));
       $('detailTab').after(t.button);
     },
-    start() {
+    async start() {
+      if (started) return;
+      try { await DockClient.start(); }
+      catch (e) {
+        text($('state'), 'Browser client unavailable');
+        text($('offline'), 'Could not load the browser client. Refresh to retry.');
+        $('reload').onclick = () => window.HD.start();
+        console.error(e);
+        return;
+      }
+      if (started) return;
+      $('reload').onclick = () => poll();
+      text($('offline'), '');
       started = true;
+      const cadence = DockClient.run(56, {});
+      setInterval(() => loadLogs(true), cadence.logs);
+      setInterval(checkJob, cadence.job);
+      setInterval(poll, cadence.overview);
+      document.addEventListener('visibilitychange', () => { poll(); checkJob(); loadLogs(true); });
       change();
       poll();
     }

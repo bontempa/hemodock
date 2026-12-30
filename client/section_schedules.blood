@@ -1,0 +1,245 @@
+/// Recurrence and ordered-step projections. The host only reads and renders the form.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionRepeat {
+    pub when: str
+    pub time: str
+    pub day: str
+    pub hours: str
+    pub cron: str
+}
+
+@derive(std.Json)
+struct SectionRecurrence {
+    pub expression: str
+    pub time: bool
+    pub day: bool
+    pub hours: bool
+    pub cron: bool
+}
+
+priv fn section_recurrence(r: SectionRepeat) -> SectionRecurrence {
+    let weekly = r.when == "week"
+    let timed = r.when == "daily" || weekly
+    let expression = match r.when {
+        "cron" => r.cron.trim().clone(),
+        "hours" => {
+            let count = r.hours
+            "0 */$count * * *"
+        },
+        "daily" | "week" => {
+            let parts = r.time.split(":")
+            if parts.len() != 2 { "" }
+            else {
+                let h = std.num.parse_u64(parts[0]) ?? 24
+                let m = std.num.parse_u64(parts[1]) ?? 60
+                let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+                let day = "*"
+                if weekly {
+                    day = "-1"
+                    for i in 0..days.len() { if days[i] == r.day { day = "$i"; break } }
+                }
+                if h >= 24 || m >= 60 { "" } else { "$m $h * * $day" }
+            }
+        },
+        _ => "",
+    }
+    SectionRecurrence { expression, time: timed, day: weekly, hours: r.when == "hours", cron: r.when == "cron" }
+}
+
+@derive(std.Json)
+struct SectionStepFields { pub target: bool, pub seconds: bool, pub args: bool }
+
+priv fn section_step_fields(action: str) -> SectionStepFields {
+    SectionStepFields { target: action != "wait" && action != "check", seconds: action == "wait", args: action == "exec" }
+}
+
+priv fn section_step_options(shell: bool) -> Vec<Vec<str>> {
+    let options: Vec<Vec<str>> = [["start", "Start container"], ["stop", "Stop container"], ["restart", "Restart container"],
+        ["stack-start", "Start stack"], ["stack-stop", "Stop stack"], ["stack-restart", "Restart stack"], ["stack-deploy", "Deploy stack"],
+        ["wait", "Wait"], ["backup", "Back up volume"], ["check", "Check for updates"]]
+    if shell { options.push(["exec", "Run command in container"]) }
+    options
+}
+
+@derive(std.Json)
+struct SectionStepDraft { pub action: str, pub target: str, pub seconds: Option<f64> = .None, pub args: str }
+
+@derive(std.Json)
+struct SectionStep { pub action: str, pub target: str, pub stack: bool, pub seconds: f64, pub args: Vec<str> }
+
+priv fn section_step(draft: SectionStepDraft) -> SectionStep {
+    let fields = section_step_fields(draft.action)
+    let stack = draft.action.starts_with("stack-")
+    SectionStep { action: if stack { draft.action[6..].clone() } else { draft.action.clone() }, stack,
+        target: if fields.target { draft.target.trim().clone() } else { "" },
+        seconds: if fields.seconds { draft.seconds ?? 0.0 } else { 0.0 },
+        args: if fields.args { draft.args.split("\n") } else { [] } }
+}
+
+@derive(std.Json)
+struct SectionScheduleDraft {
+    pub edit: bool
+    pub name: str
+    pub enabled: bool
+    pub catchup: bool
+    pub keepGoing: bool
+    pub repeat: SectionRepeat
+    pub steps: Vec<SectionStepDraft>
+}
+
+@derive(std.Json)
+struct SectionScheduleRequest {
+    pub name: str
+    pub enabled: bool
+    pub catchup: bool
+    pub keepGoing: bool
+    pub cron: str
+    pub steps: Vec<SectionStep>
+}
+
+@derive(std.Json)
+struct SectionScheduleSubmission { pub action: str, pub request: SectionScheduleRequest }
+
+priv fn section_schedule_submit(draft: SectionScheduleDraft) -> SectionScheduleSubmission {
+    let steps: Vec<SectionStep> = []
+    for step in draft.steps { steps.push(section_step(step)) }
+    SectionScheduleSubmission { action: if draft.edit { "edit" } else { "add" },
+        request: SectionScheduleRequest { name: draft.name.clone(), enabled: draft.enabled, catchup: draft.catchup,
+            keepGoing: draft.keepGoing, cron: section_recurrence(draft.repeat).expression, steps: move steps } }
+}
+
+@derive(std.Json)
+struct SectionScheduleAccess { pub manage: bool, pub act: bool, pub shell: bool, pub needs_shell: bool }
+
+@derive(std.Json)
+struct SectionScheduleControls { pub run: bool, pub edit: bool, pub remove: bool }
+
+priv fn section_schedule_controls(a: SectionScheduleAccess) -> SectionScheduleControls {
+    let permitted = !a.needs_shell || a.shell
+    SectionScheduleControls { run: a.act && permitted, edit: a.manage && permitted, remove: a.manage }
+}
+
+@derive(std.Json)
+struct SectionSavedStep {
+    pub action: str = ""
+    pub target: str = ""
+    pub stack: bool = false
+    pub seconds: f64 = 0.0
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json)
+struct SectionScheduleEditorInput {
+    pub name: str = ""
+    pub enabled: bool = true
+    pub catchup: bool = false
+    pub keepGoing: bool = false
+    pub cron: str = ""
+    pub steps: Vec<SectionSavedStep> = [SectionSavedStep {}]
+}
+
+@derive(std.Json)
+struct SectionScheduleEditor { pub form: SectionForm, pub steps: Vec<SectionStepDraft>, pub captions: Vec<str>, pub blank: SectionStepDraft }
+
+priv fn section_step_initial(s: SectionSavedStep) -> SectionStepDraft {
+    let action = s.action
+    SectionStepDraft { action: if action.is_empty() { "wait" } else if s.stack { "stack-$action" } else { action.clone() },
+        target: s.target.clone(), seconds: .Some(if s.seconds == 0.0 { 5.0 } else { s.seconds }), args: std.text.join(s.args, "\n") }
+}
+
+priv fn section_schedule_editor(p: SectionScheduleEditorInput) -> SectionScheduleEditor {
+    let edit = !p.name.is_empty()
+    let steps: Vec<SectionStepDraft> = []
+    for s in p.steps { steps.push(section_step_initial(s)) }
+    let form = SectionForm { title: if edit { "Edit schedule" } else { "Add schedule" }, note: "All times use the machine clock.", read_only: edit, fields: [
+        SectionField { name: "name", label: "Name", required: true, value: p.name.clone(), help: "Use letters, numbers, dots, dashes or underscores." },
+        SectionField { name: "enabled", label: "On", type: "checkbox", checked: p.enabled },
+        SectionField { name: "when", label: "Repeat", type: "select", value: if edit { "cron" } else { "daily" },
+            options: [["daily", "Every day"], ["week", "Every week"], ["hours", "Every few hours"], ["cron", "Cron expression"]] },
+        SectionField { name: "day", label: "Day", type: "select", value: "Sunday", options: [["Sunday"], ["Monday"], ["Tuesday"], ["Wednesday"], ["Thursday"], ["Friday"], ["Saturday"]] },
+        SectionField { name: "time", label: "At", type: "time", value: "03:00" },
+        SectionField { name: "hours", label: "Hours between runs", type: "select", value: "1", options: [["1"], ["2"], ["3"], ["4"], ["6"], ["8"], ["12"]] },
+        SectionField { name: "cron", label: "Cron expression", value: if p.cron.is_empty() { "0 3 * * *" } else { p.cron.clone() }, help: "Minute, hour, day, month and weekday." },
+        SectionField { name: "catchup", label: "Run once after a missed start", type: "checkbox", checked: p.catchup },
+        SectionField { name: "keepGoing", label: "Continue after a failed step", type: "checkbox", checked: p.keepGoing }] }
+    SectionScheduleEditor { form, steps: move steps, blank: section_step_initial(SectionSavedStep {}),
+        captions: ["Action", "Name of target", "Seconds", "Command, then one argument per line. Do not include secrets."] }
+}
+
+@derive(std.Json)
+struct SectionScheduleJob { pub id: u64, pub state: str, pub output: str = "" }
+
+@derive(std.Json)
+struct SectionScheduleEvent {
+    pub event: str
+    pub index: u64 = 0
+    pub id: u64 = 0
+    pub jobs: Vec<SectionScheduleJob> = []
+    pub attempt: u64 = 0
+}
+
+@derive(std.Json)
+struct SectionScheduleDecision { pub state: str, pub message: str = "", pub before: u64 = 0, pub delay: u64 = 0 }
+
+priv fn section_schedule_event(d: SectionScheduleEvent) -> SectionScheduleDecision {
+    if d.event == "up" {
+        if d.index > 0 { return SectionScheduleDecision { state: "move", before: d.index - 1 } }
+        return SectionScheduleDecision { state: "stay" }
+    }
+    for j in d.jobs {
+        if j.id != d.id { continue }
+        if j.state == "ok" { return SectionScheduleDecision { state: "refresh" } }
+        if j.state == "failed" { return SectionScheduleDecision { state: "failed", message: if j.output.is_empty() { "Could not save." } else { j.output.clone() } } }
+        break
+    }
+    if d.attempt >= 50 { SectionScheduleDecision { state: "timeout", message: "Check the job for the final result." } }
+    else { SectionScheduleDecision { state: "poll", delay: 150 } }
+}
+
+@derive(std.Json)
+struct SectionScheduleRun { pub result: str, pub at: str }
+
+@derive(std.Json)
+struct SectionScheduleCardInput {
+    pub name: str
+    pub enabled: bool
+    pub retry: str
+    pub times: Vec<str>
+    pub label: str
+    pub steps_label: str
+    pub runs: Vec<SectionScheduleRun>
+}
+
+@derive(std.Json)
+struct SectionScheduleCard {
+    pub subtitle: str
+    pub description: str
+    pub run_action: str
+    pub run_note: str
+    pub remove_action: str
+    pub remove_note: str
+    pub history_title: str
+    pub history: Vec<str>
+}
+
+priv fn section_schedule_card(d: SectionScheduleCardInput) -> SectionScheduleCard {
+    let name = d.name
+    let retry = d.retry
+    let time = if d.times.is_empty() { "undefined" } else { d.times[0].clone() }
+    let label = d.label
+    let steps = d.steps_label
+    let history: Vec<str> = []
+    let title = ""
+    for j in 0..d.runs.len() {
+        let r = d.runs[d.runs.len() - j - 1]
+        let at = r.at
+        let result = r.result
+        if j == 0 { title = "Last run: $result · $at" }
+        history.push("$at · $result")
+    }
+    SectionScheduleCard { subtitle: if !retry.is_empty() { "Waiting for a place until $retry" } else if d.enabled { "Next: $time" } else { "Off" },
+        description: "$label · $steps", run_action: "/api/schedules/run/$name", run_note: "Run all steps of $name now?",
+        remove_action: "remove/$name", remove_note: "Stop scheduling $name? Past runs are kept.", history_title: title, history: move history }
+}

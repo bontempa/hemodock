@@ -30,8 +30,7 @@ const UI_SERVERS: str = r##"<style>
   }
   choice.onchange = () => select(choice.value);
   function switcher(rows) {
-    const names = rows.map(x => x.name);
-    if (HD.server && !names.includes(HD.server)) names.push(HD.server);
+    const names = DockClient.run(43,{names:rows.map(x=>x.name),selected:HD.server});
     if (stamp !== JSON.stringify(names)) {
       stamp = JSON.stringify(names);
       choice.replaceChildren(new Option('This machine',''), ...names.map(x => new Option(x,x)));
@@ -41,67 +40,61 @@ const UI_SERVERS: str = r##"<style>
   }
   async function change(action, values) {
     await HD.job('/api/servers/'+action,values);
-    if (HD.server === values.name && (action === 'remove' || !values.enabled)) select('');
+    if (DockClient.run(45,{selected:HD.server,name:values.name,action,enabled:values.enabled})) select('');
     setTimeout(refresh,1500);
   }
   function edit(r) {
-    const fields = [
-      {name:'name',label:'Server name',required:true,help:'Lowercase letters, numbers, dashes or underscores.'},
-      {name:'host',label:'Host name or IP address',required:true},
-      {name:'user',label:'SSH user',required:true},
-      {name:'port',label:'SSH port',type:'number',required:true,value:22},
-      {name:'key',label:'Key file on this machine',help:'Optional. Leave blank to use the default keys or SSH agent.'},
-      {name:'socket',label:'Docker socket on the server',value:'/var/run/docker.sock',required:true},
-      {name:'enabled',label:'Keep connected',type:'checkbox',value:true}
-    ];
-    if (r) fields.forEach(f => f.value = r[f.name]);
-    const form = HD.dialog({title:r ? 'Edit '+r.name : 'Add server',fields,accept:'Check host key',async run(v) {
-      const fingerprint = await api('/api/servers/scan',v);
+    const model=DockClient.run(87,{config:r});
+    const fields=model.fields.map(f=>f.type==='checkbox'?{...f,value:f.checked}:f);
+    const form = HD.dialog({...model,fields,accept:'Check host key',async run(v) {
+      const draft=DockClient.run(87,{scan:v});
+      const fingerprint = await api('/api/servers/scan',draft);
       if (!form.dialog.open) return;
-      const changed = r && r.fingerprint !== fingerprint;
-      const body = el('div',fingerprint,'server-fingerprint');
-      HD.dialog({title:changed ? 'SSH host key changed' : 'Verify the SSH host key',
-        note:`Check this fingerprint with the owner of ${v.host} before trusting it. If it does not match, cancel.`,
-        body, danger:changed, accept:'Trust and save', run:() => change(r?'edit':'add',{...v,fingerprint})});
+      const review=DockClient.run(44,{draft,fingerprint,previous:r?.fingerprint});
+      const body=el('div',fingerprint,'server-fingerprint');
+      HD.dialog({title:review.title,note:review.note,body,danger:review.danger,
+        accept:'Trust and save',run:()=>change(review.action,review.request)});
     }});
-    form.inputs.name.readOnly = !!r;
+    form.inputs.name.readOnly = model.read_only;
   }
   function controls(x) {
     const box = el('div','','server-tools');
-    if (x.status === 'Connected' && HD.server !== x.name) box.append(button('Open',() => { select(x.name); HD.go('containers'); }));
-    if (x.config) box.append(button('Test connection',async e => {
-      const b = e.currentTarget;
-      b.disabled = true;
-      try { toast(x.name+' answered · Docker '+await api('/api/servers/test',{name:x.name})); }
-      catch (err) { toast(err.message,true); }
-      finally { b.disabled = false; }
-    }),button('Edit',() => edit(x.config)),button('Remove',() => HD.confirm('Remove '+x.name+'?',
-      'This deletes the saved connection and trusted host key. Containers on the server keep running.',
-      'Remove',() => change('remove',{name:x.name}))));
+    if (x.controls.open) box.append(button('Open',() => { select(x.name); HD.go('containers'); }));
+    if (x.controls.configure) {
+      const model=DockClient.run(88,{name:x.name});
+      box.append(button('Test connection',async e => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        try {
+          const docker=await api(model.test_path,model.request);
+          toast(DockClient.run(88,{name:x.name,docker}).result);
+        } catch (err) { toast(err.message,true); }
+        finally { b.disabled = false; }
+      }),button('Edit',() => edit(x.config)),button('Remove',() => HD.confirm(model.title,model.note,
+        'Remove',() => change('remove',model.request))));
+    }
     return box;
   }
-  function localCard(o) {
-    const sum = key => o.usage.reduce((s,x) => s+(x[key].at(-1)||0),0);
-    return {name:'',status:'Connected',docker:o.docker,containers:o.containers.length,
-      running:o.containers.filter(c => c.state==='running').length,cores:o.cores,memory:o.memory,cpu:sum('cpu'),used:sum('memory')};
-  }
   async function refresh() {
-    if (!HD.signed || document.hidden || loading) return;
+    if (!HD.signed) return;
+    const policy=()=>DockClient.run(89,{signed:!!HD.signed,hidden:document.hidden,loading,active:!!root,remote:!!HD.server,cached:!!HD.data.containers});
+    const {path}=policy();
+    if (!path) return;
     loading = true;
     try {
-      const rows = await api(root ? '/api/servers?watch=1' : '/api/servers');
+      const rows = await api(path);
       switcher(rows);
       if (!root) return;
-      const o = !HD.server && HD.data.containers ? HD.data : await api('/api/overview?server=');
+      const o = policy().read_local ? await api('/api/overview?server=') : HD.data;
       if (!root) return;
-      const local = localCard(o);
-      adding.hidden = !(o.level >= 5 && o.manage_allowed);
+      const local = DockClient.run(46,o);
+      adding.hidden = !local.may_add;
       text(notice,'');
-      table.update([local,...rows.map(({age,...x}) => x)]);
+      table.update([local,...rows].map(({age,...x})=>({...x,controls:DockClient.run(47,{name:x.name,status:x.status,selected:HD.server,config:!!x.config})})));
     } catch(e) { if (root) text(notice,e.message); }
     finally { loading = false; }
   }
-  HD.addView({id:'servers',title:'All servers',path:'M3 4h18v6H3z M3 14h18v6H3z M6 7h1 M6 17h1',
+  HD.addView({id:'servers',
     render(node) {
       root = node;
       adding = button('Add server',() => edit(),'primary');
@@ -111,7 +104,7 @@ const UI_SERVERS: str = r##"<style>
       notice.setAttribute('role','alert');
       table = HD.table({empty:'Checking servers…',columns:[
         {title:'Server',get:x => x.name || 'This machine'},
-        {title:'Status',get:x => el('span',x.status,'server-status '+(x.status==='Connected'?'ok':['Off','Connecting'].includes(x.status)?'dim':'hot'))},
+        {title:'Status',get:x => el('span',x.status,'server-status '+x.controls.tone)},
         {title:'Docker',get:x => x.docker || '—'},
         {title:'Containers',get:x => x.docker ? `${x.running} of ${x.containers} running` : '—'},
         {title:'CPU',get:x => x.cores ? `${HD.value('cpu',x.cpu)} · ${x.cores} cores` : '—'},
@@ -122,7 +115,10 @@ const UI_SERVERS: str = r##"<style>
       root.append(notice,table);
       refresh();
     },leave(){root=null;},update:refresh});
-  HD.hooks.event.push((name,j) => { if (name==='job' && j.kind==='server' && j.state!=='running') setTimeout(refresh,1100); });
+  HD.hooks.event.push((name,j) => {
+    const delay=DockClient.run(89,{event:name,kind:j.kind,state:j.state}).event_delay;
+    if (delay) setTimeout(refresh,delay);
+  });
   setInterval(() => { if (!HD.$('app').hidden) refresh(); },3000);
 })();
 </script>"##

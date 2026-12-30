@@ -1,0 +1,51 @@
+namespace hemodock_client
+
+test "People admission and personal account controls remain independent" {
+    assert section_account_menu(SectionAccountAccess {level:5, manage:true}).people
+    assert !section_account_menu(SectionAccountAccess {level:5, manage:true, limited:true}).people
+    let lan = section_account_menu(SectionAccountAccess {level:5, manage:true, passwordless:true})
+    assert !lan.people && !lan.account && lan.apps
+    let shell = section_account_controls(SectionAccountProfile {name:"sample", role:"shell", two_step:true})
+    assert shell.password && shell.code && !shell.setup && shell.roles == ["viewer","operator","manager","shell"]
+    let unknown = section_account_controls(SectionAccountProfile {name:"admin", role:"unexpected"})
+    assert unknown.emergency && !unknown.password && !unknown.setup && unknown.roles.is_empty()
+}
+
+test "Person edits pin identity and do not offer self password reset" {
+    let form = section_person_request(SectionPersonDraft {existing:"sample", name:"unrelated", role:"manager", stacks:" front, worker "})
+    assert form.action == "role" && form.name == "sample" && form.stacks == ["front","worker"]
+    let own = section_person_controls(SectionPersonRow {name:"sample", user:"sample", disabled:true, two_step:true})
+    assert !own.reset_password && own.actions[0].label == "Enable" && !own.actions[0].disabled
+    assert own.actions[1].action == "reset-two-step" && own.actions[2].action == "remove"
+}
+
+test "Registry writes require local managed administrator view and retain address" {
+    let manager = section_registry_access(SectionAccountAccess {level:3, manage:true})
+    assert manager.readable && !manager.write
+    let remote = section_registry_access(SectionAccountAccess {level:5, manage:true, remote:true})
+    assert !remote.readable && !remote.write
+    assert !section_registry_access(SectionAccountAccess {level:5}).write
+    let edited = section_registry_identity(SectionRegistryDraft {existing:"saved.invalid", address:"other.invalid"})
+    assert edited.editing && edited.address == "saved.invalid"
+}
+
+test "Alert partition excludes unsent records and rejects short mute" {
+    let state = section_alert_controls(SectionAlertView {level:3, manage:true, muted:50, now:50.0,
+        incidents:[SectionAlertIncident {sent:8}, SectionAlertIncident {sent:9, ended:10}, SectionAlertIncident {}, SectionAlertIncident {sent:11}]})
+    assert state.edit && !state.admin && !state.muted
+    assert state.open == [3u64,0u64] && state.recent == [1u64]
+    assert section_mute(SectionMute {minutes:0.0}).contains("at least one minute")
+    assert section_settings_outcome(SectionSettingsJob {feature:"alerts", state:"cancelled"}).state == "pending"
+    assert section_settings_outcome(SectionSettingsJob {feature:"variables", state:"cancelled"}).state == "failed"
+}
+
+test "Variables keep a revisioned secret scoped and refuse remote deploy" {
+    assert !section_variable_access(SectionAccountAccess {level:5, manage:true, limited:true}).edit
+    assert !section_variable_access(SectionAccountAccess {level:5, manage:true, remote:true}).edit
+    assert !section_variable_controls(SectionVariableRow {secret:true, all:false, stacks:[], level:3}).actions
+    let empty = section_variable_request(SectionVariableDraft {secret:true, all:true, stacks:" , "})
+    assert empty.contains("Choose at least one stack")
+    let valid = section_variable_request(SectionVariableDraft {secret:true, all:true, stacks:"front,front,copy/front", id:"a", revision:"b"})
+    assert valid.contains("\"all\":false") && valid.contains("[\"front\",\"copy/front\"]") && valid.contains("\"revision\":\"b\"")
+    assert section_variable_deploy("copy/front") == "" && section_variable_deploy("front") == "/api/stacks/front/deploy"
+}

@@ -58,6 +58,8 @@ class Fixture(socketserver.StreamRequestHandler):
                     status, data = (204, b'') if (c.root/'release').exists() else (500, {})
                 else:
                     status, data = 500, {'message': 'fixture refusal'}
+            elif path.endswith('/restart') and verb == 'POST' and cid == NEXT:
+                status, data = 204, b''
             elif path.endswith('/json'):
                 item = next((r for r in f.rows if r['Id'] == cid), None)
                 if item is None:
@@ -164,6 +166,7 @@ else:
             if os.environ.get('HEMODOCK_TEST_BROWSER'):
                 with check('Chromium: exact job IDs, stale search, replacement details, cross-port theme'):
                     with c.server('--allow-actions'):
+                        c.request('/', auth=False)
                         c.api('job?id=1', 401, auth=False)
                         subprocess.run(['node', Path(__file__).with_suffix('.cjs'), c.host, c.root],
                                        input=c.token.encode(), check=True, timeout=100)

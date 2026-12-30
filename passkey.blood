@@ -1,0 +1,262 @@
+namespace hemodock
+
+pub struct PkSession { pub cookie: str, pub revision: str, pub until: u64, pub idle: u64, pub origin: str = "" }
+pub struct PkChallenge { pub nonce: str, pub purpose: str, pub binding: str, pub until: u64, pub origin: str = "" }
+pub struct PkProof { pub ticket: str, pub challenge: PkChallenge, pub revision: str, pub counter: u64, pub result: Option<bool> = .None }
+pub struct Passkeys {
+    pub sessions: Vec<PkSession> = []
+    pub challenges: Vec<PkChallenge> = []
+    pub proofs: Vec<PkProof> = []
+    pub ticket_hash: str = ""
+    pub epoch: str = ""
+    pub expires: u64 = 0
+    pub retry: u64 = 0
+}
+@derive(std.Json)
+pub struct PkForm {
+    pub purpose: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub challenge: str = ""
+    pub client: str = ""
+    pub auth: str = ""
+    pub spki: str = ""
+    pub alg: i64 = 0
+    pub signature: str = ""
+    pub ticket: str = ""
+}
+
+priv fn lan_visitor(s: Server, req: Request) -> bool { !req.passkey && !s.settings.lan.is_empty() }
+priv fn pk_session(pk: Passkeys, db: PkStore, cookie: str, origin: str, now: u64) -> Option<u64> {
+    for i in 0..pk.sessions.len() {
+        let x = pk.sessions[i]
+        if now >= x.until || now >= x.idle || x.origin != origin || !same(x.cookie,cookie) { continue }
+        for k in db.keys { if k.revision == x.revision { return .Some(i) } }
+    }
+    .None
+}
+priv fn pk_who(s: Server, req: Request, now: u64) -> Who needs { std.sys.Fs } {
+    if req.cookie.is_empty() { return Who {} }
+    let db = pk_read(s.settings.state) ?? return Who {}
+    if db.origin == s.settings.origin && db.rp.is_empty() && pk_session(s.areas.pk,db,req.cookie,req.passkey_origin,now).is_some() { return Who { name: "admin", level: ADMIN } }
+    Who {}
+}
+priv fn pk_sign(mut pk: Passkeys, revision: str, origin: str, now: u64, secure: bool) -> Reply needs { std.sys.Random } fails { Problem } {
+    let cookie = random_hex()?
+    if pk.sessions.len() >= 32 { let _ = pk.sessions.try_remove(0) }
+    pk.sessions.push(PkSession { cookie: cookie.clone(), revision: revision.clone(), until: now+43200, idle: now+1800, origin: origin.clone() })
+    set_cookie(cookie,secure)
+}
+priv fn pk_begin(mut pk: Passkeys, purpose: str, binding: str, origin: str, now: u64) -> Reply needs { std.sys.Random } fails { Problem } {
+    // Public prompts may evict only older public prompts. Reserve 16 slots for enrollment.
+    let login = purpose == "login"
+    let count: u64 = 0
+    let first: u64 = 0
+    for i in 0..pk.challenges.len() {
+        if (pk.challenges[i].purpose == "login") == login {
+            if count == 0 { first = i }
+            count += 1
+        }
+    }
+    if login && count >= 48 { let _ = pk.challenges.try_remove(first) }
+    if !login && count >= 16 { return refuse(429,"Too many prompts. Try again later.") }
+    let bytes = std.sys.Random.bytes(32) ?? fail Problem { message: "cannot create challenge" }
+    let nonce = std.enc.base64_str(bytes,.UrlNoPad)
+    pk.challenges.push(PkChallenge { nonce: nonce.clone(), purpose: purpose.clone(), binding: binding.clone(), until: now+300, origin: origin.clone() })
+    Reply { body: "{\"challenge\":\"$nonce\"}" }
+}
+priv fn pk_take(mut pk: Passkeys, form: PkForm, origin: str, now: u64) -> Option<PkChallenge> {
+    for i in 0..pk.challenges.len() {
+        if !same(pk.challenges[i].nonce,form.challenge) { continue }
+        if pk.challenges[i].origin != origin { return .None }
+        let c = pk.challenges.try_remove(i) ?? return .None
+        if c.purpose != form.purpose || c.until <= now { return .None }
+        return .Some(c)
+    }
+    .None
+}
+priv fn pk_done(mut pk: Passkeys, ticket: str, ok: bool, output: str) {
+    for i in 0..pk.proofs.len() {
+        if pk.proofs[i].ticket == ticket { pk.proofs[i].result = .Some(ok && output.trim() == "Verified OK"); return }
+    }
+}
+priv fn pk_denied(dir: str, req: Request) -> Reply needs { std.sys.Fs,std.sys.Clock } {
+    user_audit(dir,"admin",req.peer,"sign-in","passkey","failed")
+    refuse(403,"Passkey check failed. Try again.")
+}
+priv fn pk_collect(mut pk: Passkeys, mut db: PkStore, req: Request, ticket: str, dir: str, now: u64, signed: bool, secure: bool) -> Reply needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Problem } {
+    for i in 0..pk.proofs.len() {
+        let proof = pk.proofs[i].clone()
+        if !same(proof.ticket,ticket) { continue }
+        if proof.challenge.origin != req.passkey_origin { return pk_denied(dir,req) }
+        let add = proof.challenge.purpose == "confirm"
+        if add && (!signed || !same(req.cookie,proof.challenge.binding)) { return pk_denied(dir,req) }
+        let ok = proof.result ?? return user_wait(ticket)
+        let _ = pk.proofs.try_remove(i)
+        if !ok || now >= proof.challenge.until { return pk_denied(dir,req) }
+        // Recheck the current file under lock, not the snapshot from before OpenSSL ran.
+        for j in 0..db.keys.len() {
+            if db.keys[j].revision != proof.revision { continue }
+            if !pk_rises(db.keys[j].counter,proof.counter) { return pk_denied(dir,req) }
+            db.keys[j].counter = proof.counter
+            pk_save(dir,db)?
+            if add { return pk_begin(mut pk,"add",req.cookie,req.passkey_origin,now)? }
+            user_audit(dir,"admin",req.peer,"sign-in","passkey","ok")
+            return pk_sign(mut pk,proof.revision,req.passkey_origin,now,secure)?
+        }
+        break
+    }
+    pk_denied(dir,req)
+}
+priv fn route_passkey(mut s: Server, req: Request, body: str, now: u64) -> Reply needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Problem } {
+    let dir = s.settings.state.clone()
+    let origin = req.passkey_origin.clone()
+    let lock = account_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = pk_read(dir)?
+    if db.origin != s.settings.origin || !db.rp.is_empty() { return refuse(503,"Passkey origin or RP ID changed.") }
+    let secure = s.settings.secure || db.origin.starts_with("https:")
+    if !req.passkey && req.post && req.path != "/passkey/ticket" { return refuse(405,"method not allowed") }
+    if !req.passkey && req.path == "/passkey/ticket" && req.post {
+        if !db.keys.is_empty() { return refuse(409,"A passkey is already set up.") }
+        let ticket = random_hex()?
+        s.areas.pk.ticket_hash = fingerprint(ticket)
+        s.areas.pk.epoch = db.epoch.clone()
+        s.areas.pk.expires = now+600
+        user_audit(dir,"lan",req.peer,"passkey-ticket","passkey","ok")
+        return Reply { body: std.json.encode(ticket) }
+    }
+    if req.path == "/passkey/ticket" { return refuse(403,"Start setup on the LAN page.") }
+    let session = pk_session(s.areas.pk,db,req.cookie,origin,now)
+    let signed = req.passkey && session.is_some()
+    if !req.post {
+        if req.path == "/passkey/status" {
+            let setup = db.keys.is_empty()
+            let browser = req.query.lookup_str("browser") == .Some("1")
+            let token = s.settings.lan.is_empty() && known(s.sessions,req.cookie,now)
+            let back = if s.settings.lan.is_empty() { "" } else { "http://${lan_host(s.settings)}" }
+            let result = "{\"setup\":$setup,\"signed\":$signed,\"token\":$token,\"back\":\"$back\"}"
+            if !browser { return Reply { body: result } }
+            let ticket = req.query.lookup_str("ticket_present") == .Some("1")
+            let action = passkey_browser(setup, back, token, ticket)
+            return Reply { body: page_json_field(result, "browser", std.json.encode(action)) }
+        }
+        if req.path == "/passkey/list" {
+            if signed { return Reply { body: pk_list(db,s.areas.pk.sessions[session ?? return refuse(401,"Sign in first.")].revision) } }
+        }
+        return refuse(403,"Sign in first.")
+    }
+    if body.len() > 16384 { return refuse(413,"body too large") }
+    let form = std.json.decode<PkForm>(body) ?? return refuse(400,"Invalid passkey request.")
+    let i = s.areas.pk.challenges.len()
+    while i > 0 { i -= 1; if s.areas.pk.challenges[i].until <= now { let _ = s.areas.pk.challenges.try_remove(i) } }
+    i = s.areas.pk.proofs.len()
+    while i > 0 { i -= 1; if s.areas.pk.proofs[i].challenge.until <= now { let _ = s.areas.pk.proofs.try_remove(i) } }
+    if req.path == "/passkey/begin" {
+        if form.purpose == "setup" && db.keys.is_empty() {
+            if s.settings.lan.is_empty() {
+                if !known(s.sessions,req.cookie,now) { return pk_denied(dir,req) }
+                return pk_begin(mut s.areas.pk,"setup",fingerprint("${db.epoch}:${req.cookie}"),origin,now)?
+            }
+            if !pk_ticket_ok(s.areas.pk,db.epoch,fingerprint(form.ticket),now) {
+                if now < s.areas.pk.retry { return refuse(429,"Wait before trying again.") }
+                s.areas.pk.retry = now+3
+                user_audit(dir,"admin",req.peer,"passkey-setup","passkey","failed")
+                return refuse(403,"Start setup again from the LAN page.")
+            }
+            return pk_begin(mut s.areas.pk,"setup",fingerprint(form.ticket),origin,now)?
+        }
+        if form.purpose == "login" && !db.keys.is_empty() { return pk_begin(mut s.areas.pk,"login","",origin,now)? }
+        if form.purpose == "confirm" && signed { return pk_begin(mut s.areas.pk,"confirm",req.cookie,origin,now)? }
+        return pk_denied(dir,req)
+    }
+    if req.path == "/passkey/result" { return pk_collect(mut s.areas.pk,mut db,req,form.ticket,dir,now,signed,secure)? }
+    if req.path == "/passkey/finish" {
+        let c = pk_take(mut s.areas.pk,form,origin,now) ?? return pk_denied(dir,req)
+        let setup = c.purpose == "setup"
+        let create = setup || c.purpose == "add"
+        if setup {
+            if !db.keys.is_empty() { return refuse(409,"A passkey is already set up.") }
+            if s.settings.lan.is_empty() {
+                if !known(s.sessions,req.cookie,now) || !same(c.binding,fingerprint("${db.epoch}:${req.cookie}")) { return pk_denied(dir,req) }
+            } else if !pk_ticket_ok(s.areas.pk,db.epoch,c.binding,now) { return pk_denied(dir,req) }
+        }
+        if !setup && c.purpose != "login" && (!signed || !same(c.binding,req.cookie)) { return pk_denied(dir,req) }
+        if !pk_client(pk_bytes(form.client),origin,c.nonce,create) { return pk_denied(dir,req) }
+        let counter = pk_auth(pk_bytes(form.auth),pk_store_rp(db),form.id,create) ?? return pk_denied(dir,req)
+        if create {
+            if !pk_name(form.name) || db.keys.len() >= 32 || pk_index(db,form.id).is_some() || !pk_spki(pk_bytes(form.spki),form.alg) { return pk_denied(dir,req) }
+            let revision = random_hex()?
+            db.keys.push(PkKey { label: PkLabel { id: form.id.clone(), name: form.name.clone(), added: now }, revision: revision.clone(), spki: form.spki.clone(), alg: form.alg, counter })
+            db.epoch = random_hex()?
+            pk_save(dir,db)?
+            user_audit(dir,"admin",req.peer,"passkey-add","passkey","ok")
+            if setup {
+                s.areas.pk.ticket_hash = ""
+                s.sessions = []
+                user_audit(dir,"admin",req.peer,"sign-in","passkey","ok")
+                return pk_sign(mut s.areas.pk,revision,origin,now,secure)?
+            }
+            return Reply { body: "{}" }
+        }
+        let j = pk_index(db,form.id) ?? return pk_denied(dir,req)
+        let key = db.keys[j]
+        if !pk_rises(key.counter,counter) || pk_bytes(form.signature).is_empty() || form.signature.len() > 700 { return pk_denied(dir,req) }
+        let login = c.purpose == "login"
+        let count: u64 = 0
+        let first: u64 = 0
+        for j in 0..s.areas.pk.proofs.len() {
+            if (s.areas.pk.proofs[j].challenge.purpose == "login") == login {
+                if count == 0 { first = j }
+                count += 1
+            }
+        }
+        if login && count >= 12 {
+            if s.areas.pk.proofs.try_remove(first) is .Some(old) {
+                if old.result.is_none() { stop_task(mut s,"passkey",old.ticket) }
+            }
+        }
+        if !login && count >= 4 { return refuse(429,"Try again later.") }
+        let ticket = random_hex()?
+        let fields: Vec<str> = [key.spki.clone(),form.signature.clone(),form.auth.clone(),form.client.clone()]
+        let input = std.json.encode(fields)
+        if input.len() > 8192 { return refuse(413,"Proof too large.") }
+        s.areas.pk.proofs.push(PkProof { ticket: ticket.clone(), challenge: c, revision: key.revision.clone(), counter })
+        want(mut s,TaskSpec { kind: "passkey", key: ticket.clone(), args: ["--state",dir,"passkey","verify"], input, seconds: 3, limit: 128 })
+        return user_wait(ticket)
+    }
+    let slot = session ?? return refuse(401,"Sign in first.")
+    if req.path == "/logout" {
+        let _ = s.areas.pk.sessions.try_remove(slot)
+        user_audit(dir,"admin",req.peer,"sign-out","passkey","ok")
+        return set_cookie("",secure)
+    }
+    if req.path == "/passkey/activity" { s.areas.pk.sessions[slot].idle = now+1800; return Reply { body: "{}" } }
+    let j = pk_index(db,form.id) ?? return refuse(404,"Unknown passkey.")
+    if req.path == "/passkey/remove" {
+        if db.keys.len() == 1 { return refuse(409,"Keep at least one passkey.") }
+        let _ = db.keys.try_remove(j)
+    } else if req.path == "/passkey/rename" {
+        if !pk_name(form.name) { return refuse(400,"Use a name of 1 to 80 bytes.") }
+        db.keys[j].label.name = form.name.clone()
+    } else { return refuse(404,"not found") }
+    pk_save(dir,db)?
+    user_audit(dir,"admin",req.peer,req.path,"passkey","ok")
+    Reply { body: pk_list(db,s.areas.pk.sessions[slot].revision) }
+}
+
+priv fn pk_ticket_ok(pk: Passkeys, epoch: str, hash: str, now: u64) -> bool {
+    now < pk.expires && pk.epoch == epoch && !pk.ticket_hash.is_empty() && same(pk.ticket_hash,hash)
+}
+
+@derive(std.Json)
+struct PasskeyBrowser { screen: str, href: str = "" }
+
+priv fn passkey_browser(setup: bool, back: str, token: bool, ticket: bool) -> PasskeyBrowser {
+    let screen = if !setup { "login" }
+        else if !back.is_empty() && !ticket { "lan" }
+        else if back.is_empty() && !token { "token" }
+        else { "setup" }
+    let href = if screen == "lan" { back.clone() } else { "" }
+    PasskeyBrowser { screen, href }
+}

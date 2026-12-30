@@ -1,0 +1,95 @@
+/// Read-only workspace presentation for the Compose drawer. Server permissions are authoritative.
+namespace hemodock_client.stack_files
+
+@derive(std.Json)
+struct WorkspaceRequest { stack: str, signed: bool, remote: bool, ready: bool, manage: bool }
+
+@derive(std.Json)
+struct WorkspaceView {
+    mode: str = "wait", key: str = "wait", stack: str = "", path: str = "", edit: bool = false,
+    title: str = "", note: str = "", message: str = "", new_label: str = "", new_route: str = "", back_label: str = "", back_route: str = "",
+    stack_column: str = "", state_column: str = "", empty: str = "",
+    name_label: str = "", name_max: u64 = 0, starter_file: str = "", starter_text: str = "", starter_hint: str = "",
+    check_label: str = "Check", save_label: str = "Save", deploy_label: str = "Save and deploy", convert_label: str = "Convert docker run",
+}
+
+priv fn workspace(q: WorkspaceRequest) -> WorkspaceView {
+    if !q.signed { return WorkspaceView {} }
+    if q.remote {
+        return WorkspaceView { mode: "heading", key: "remote", title: "Compose", note: "Choose this machine to edit files." }
+    }
+    if !q.ready { return WorkspaceView { edit: q.manage } }
+    let create = if q.manage { "New stack" } else { "" }
+    let create_route = if q.manage { "files/+" } else { "" }
+    let access = if q.manage { "manage" } else { "view" }
+    if q.stack.is_empty() {
+        return WorkspaceView { mode: "catalog", key: "catalog:$access", path: "/api/files", title: "Compose",
+            note: "Open a stack to see its files.", edit: q.manage, new_label: create, new_route: create_route,
+            stack_column: "Stack", state_column: "Status", empty: "No stacks yet." }
+    }
+    if q.stack == "+" {
+        if !q.manage {
+            return WorkspaceView { mode: "refused", key: "new:view", title: "New stack", note: "Compose",
+                back_label: "All stacks", back_route: "files", message: "You need permission to manage stacks." }
+        }
+        return WorkspaceView { mode: "starter", key: "new:manage", stack: "+", path: "/api/files/+", edit: true,
+            title: "New stack", note: "Compose", back_label: "All stacks", back_route: "files", name_label: "Stack name", name_max: 128,
+            starter_file: "compose.yaml", starter_text: "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n",
+            starter_hint: "Write your Compose file or convert a docker run command.", save_label: "Create stack" }
+    }
+    if !hemodock_client.editor.stack_name(q.stack) {
+        return WorkspaceView { mode: "heading", key: "invalid", title: "Invalid stack name", edit: q.manage }
+    }
+    WorkspaceView { mode: "files", key: "files:$access", stack: q.stack.clone(), path: "/api/files/${q.stack}",
+        edit: q.manage, title: q.stack.clone(), note: "Compose", new_label: create, new_route: create_route,
+        back_label: "All stacks", back_route: "files" }
+}
+
+@derive(std.Json)
+struct WorkspaceFile { id: str, name: str }
+
+@derive(std.Json)
+struct FilesRequest {
+    stack: str, manage: bool, initial: str = "", files: Vec<WorkspaceFile>, notes: Vec<str> = [],
+    warning_stack: str = "", warning: str = "",
+}
+
+@derive(std.Json)
+struct FileTab { id: str, name: str, path: str = "" }
+
+@derive(std.Json)
+struct FilesView {
+    tabs: Vec<FileTab> = [], notes: Vec<str> = [], initial: str = "", first: str = "", message: str = "",
+    hint: str = "Tab inserts two spaces. Ctrl or ⌘ + S saves.", warning: str = "",
+}
+
+priv fn workspace_files(q: FilesRequest) -> FilesView {
+    let tabs: Vec<FileTab> = []
+    let valid = hemodock_client.editor.stack_name(q.stack)
+    let initial = ""
+    let first = ""
+    let preferred = ""
+    for f in q.files {
+        let path = ""
+        if valid && q.manage && file_id(f.id) {
+            path = "/api/files/${q.stack}/show?id=${f.id}"
+            if first.is_empty() { first = f.id.clone() }
+            if f.id == q.initial { preferred = f.id.clone() }
+        }
+        tabs.push(FileTab { id: f.id.clone(), name: f.name.clone(), path: move path })
+    }
+    if !preferred.is_empty() { initial = move preferred } else { initial = first.clone() }
+    let message = if !q.manage { "You need permission to manage stacks to open these files." }
+        else if initial.is_empty() { "No files are available for this stack." }
+        else { "" }
+    let warning = if q.manage && !q.warning_stack.is_empty() && q.stack == q.warning_stack { q.warning.clone() } else { "" }
+    FilesView { tabs: move tabs, notes: q.notes.clone(), initial: move initial, first: move first, message, warning }
+}
+
+pub fn workspace_json(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        170u32 => std.json.encode(workspace(std.json.decode<WorkspaceRequest>(text)?)),
+        171u32 => std.json.encode(workspace_files(std.json.decode<FilesRequest>(text)?)),
+        _ => "",
+    }
+}

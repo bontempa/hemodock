@@ -1,0 +1,85 @@
+namespace hemodock
+
+test "passkey secure origin and explicit state" {
+    assert pk_origin("https://dock.example:8443")
+    assert pk_origin("http://localhost:9000")
+    assert pk_rp("https://dock.example:8443") == "dock.example"
+    for s in ["", "https://", "http://dock.example", "https://127.0.0.1", "https://127.1", "https://0x7f000001", "https://[::1]", "https://a:0", "https://a:65536", "https://a:", "https://a:5:6", "https://a/", "https://a?b", "https://a#b", "https://a@b", "https://a..b", "https://-a", "https://a-", "https://a b", "http://localhost.example"] { assert !pk_origin(s) }
+    assert !(try parse_args(["serve","--token-file","key","--passkey-origin","https://dock.example"])).is_ok()
+}
+
+test "passkey client data matches purpose nonce origin and context" {
+    let text = r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","crossOrigin":false}"#
+    assert pk_client(std.bytes.of_str(text),"https://dock.example","abc",false)
+    assert !pk_client(std.bytes.of_str(text),"https://dock.example","abc",true)
+    assert !pk_client(std.bytes.of_str(text),"https://dock.example","xyz",false)
+    assert !pk_client(std.bytes.of_str(text),"https://other.example","abc",false)
+    let cross = r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","crossOrigin":true}"#
+    assert !pk_client(std.bytes.of_str(cross),"https://dock.example","abc",false)
+    assert !pk_client(b"{}","https://dock.example","abc",false)
+    assert !pk_spki(b"invalid",-7)
+    assert !pk_spki(b"invalid",-257)
+    assert !pk_spki(b"invalid",-8)
+}
+
+test "passkey RP hash presence verification attested ID and counter" {
+    let raw: [u8; 56] = [0;56]
+    let hash = std.crypto.sha256(b"localhost")
+    for i in 0..32 { raw[i] = hash[i] }
+    raw[32] = 69
+    raw[36] = 2
+    raw[54] = 1
+    assert pk_auth(raw,"localhost","AA",true) == .Some(2)
+    assert pk_auth(raw,"other","AA",true).is_none()
+    assert pk_auth(raw,"localhost","AQ",true).is_none()
+    assert pk_auth(raw[0..55],"localhost","AA",true).is_none()
+    assert pk_auth(raw,"localhost","AA",false).is_none()
+    for flags in [0u8,1u8,4u8] { raw[32] = flags; assert pk_auth(raw,"localhost","AA",false).is_none() }
+    raw[32] = 5
+    assert pk_auth(raw,"localhost","AA",true).is_none()
+    assert pk_auth(raw[0..36],"localhost","AA",false).is_none()
+    assert pk_rises(0,0) && pk_rises(0,1) && pk_rises(10,11)
+    assert !pk_rises(1,0) && !pk_rises(2,1) && !pk_rises(1,1)
+}
+
+test "passkey purpose expiry replacement single use and idle sessions" {
+    let origin = "https://home.example"
+    let c = PkChallenge { nonce: "nonce", purpose: "login", binding: "", until: 300, origin: origin.clone() }
+    let pk = Passkeys { epoch: "a", ticket_hash: "hash", expires: 600, challenges: [c.clone()] }
+    assert pk_ticket_ok(pk,"a","hash",599)
+    assert !pk_ticket_ok(pk,"a","hash",600) && !pk_ticket_ok(pk,"a","old",1) && !pk_ticket_ok(pk,"b","hash",1)
+    let form = PkForm { challenge: "nonce", purpose: "login" }
+    assert pk_take(mut pk,form,"https://away.example",299).is_none()
+    assert pk_take(mut pk,form,origin,299).is_some()
+    assert pk_take(mut pk,form,origin,299).is_none()
+    pk.challenges.push(c.clone())
+    assert pk_take(mut pk,form,origin,300).is_none()
+    pk.challenges.push(c)
+    form.purpose = "confirm"
+    assert pk_take(mut pk,form,origin,1).is_none()
+    let db = PkStore { origin: "http://localhost", epoch: "a", keys: [PkKey { label: PkLabel { id: "id", name: "label" }, spki: "", alg: -7, counter: 0, revision: "r" }] }
+    pk.sessions.push(PkSession { cookie: "cookie", revision: "r", until: 43200, idle: 1800, origin: origin.clone() })
+    assert pk_session(pk,db,"cookie","https://away.example",1799).is_none()
+    assert pk_session(pk,db,"cookie",origin,1799).is_some()
+    assert pk_session(pk,db,"cookie",origin,1800).is_none()
+    pk.sessions[0].idle = 44000
+    assert pk_session(pk,db,"cookie",origin,43200).is_none()
+}
+
+test "browser origins omit default ports" {
+    assert !pk_origin("https://dock.example:443")
+    assert !pk_origin("http://localhost:80")
+    assert pk_origin("https://dock.example:80")
+}
+
+test "WebAuthn accepts extra fields but not ambiguous client data" {
+    let extra = r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","topOrigin":"https://dock.example","unknown":{"a":[1,false]},"random":true}"#
+    assert pk_client(std.bytes.of_str(extra),"https://dock.example","abc",false)
+    for text in [
+        r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","crossOrigin":true,"topOrigin":"https://dock.example"}"#,
+        r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","crossOrigin":true,"crossOrigin":false}"#,
+        r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","crossOrigin":false,"crossOrigin":true}"#,
+        r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","\u006frigin":"https://bad.example"}"#,
+        r#"{"type":"webauthn.get","challenge":"abc","origin":"https://dock.example","unknown":1,"unknown":2}"#
+    ] { assert !pk_client(std.bytes.of_str(text),"https://dock.example","abc",false) }
+}

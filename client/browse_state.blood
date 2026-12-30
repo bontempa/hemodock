@@ -1,0 +1,152 @@
+/// Pure browser navigation. Encoded path components are opaque filesystem bytes, not display names.
+namespace hemodock_client
+
+const BROWSE_ROOT: str = "Lw=="
+const BROWSE_PAGE: u64 = 100
+const BROWSE_IN_USE: str = "A running container uses this volume. Stop it before changing files. "
+const BROWSE_REVIEW: str = "Refresh Files and review the latest version before making another change."
+const BROWSE_REOPEN: str = "Reopen Files on the selected server."
+
+@derive(std.Json)
+struct BrowserCrumb { id: str, name: str }
+
+@derive(std.Json)
+struct BrowserState {
+    target: str
+    server: str
+    crumbs: Vec<BrowserCrumb> = []
+    page: u64 = 0
+    total: u64 = 0
+    epoch: u64 = 0
+    warning: str = ""
+    writable: bool = false
+    busy: bool = false
+    blocked: bool = false
+    closed: bool = false
+}
+
+@derive(std.Json)
+struct BrowserQuery { target: str, server: str, id: str }
+
+@derive(std.Json)
+struct BrowserBody {
+    target: str, path: str, version: str = "", dest: str = "", confirm: str = ""
+}
+
+@derive(std.Json)
+struct BrowserNav {
+    state: BrowserState, event: str, server: str, epoch: u64 = 0,
+    crumb: Option<BrowserCrumb> = .None, writable: bool = false, in_use: bool = false,
+    total: u64 = 0, message: str = "", reconcile: bool = false
+}
+
+@derive(std.Json)
+struct BrowserView {
+    state: BrowserState, query: Option<BrowserQuery> = .None, close: Option<BrowserBody> = .None,
+    label: str = "", status: str = "", up: bool = false, previous: bool = false, next: bool = false,
+    ready: bool = false, edit: bool = false, error: str = ""
+}
+
+priv fn browser_current(s: BrowserState, server: str) -> bool { !s.closed && s.server == server }
+
+priv fn browser_segment(raw: [u8]) -> bool {
+    if raw.is_empty() || raw.len() > 255 { return false }
+    for b in raw { if b == 0 || b == '/' { return false } }
+    !(raw[0] == '.' && (raw.len() == 1 || (raw.len() == 2 && raw[1] == '.')))
+}
+
+priv fn browser_key(s: BrowserState, id: str = "", name: str = "") -> str {
+    let raw: Vec<u8> = ['/']
+    for c in s.crumbs {
+        let part = std.enc.base64_decode_vec(std.bytes.of_str(c.id), .Standard) ?? return ""
+        if !browser_segment(part) { return "" }
+        if raw.len() > 1 { raw.push('/') }
+        for b in part { raw.push(b) }
+    }
+    if !id.is_empty() || !name.is_empty() {
+        let part = if id.is_empty() { std.bytes.of_str(name) }
+            else { std.enc.base64_decode_vec(std.bytes.of_str(id), .Standard) ?? return "" }
+        if !browser_segment(part) { return "" }
+        if raw.len() > 1 { raw.push('/') }
+        for b in part { raw.push(b) }
+    }
+    if raw.len() > 4095 { return "" }
+    std.enc.base64_str(raw, .Standard)
+}
+
+priv fn browser_label(s: BrowserState) -> str {
+    let out = ""
+    for c in s.crumbs { out.push("/${c.name}") }
+    if out.is_empty() { "/" } else { out }
+}
+
+priv fn browser_query(s: BrowserState, key: str) -> BrowserQuery {
+    BrowserQuery { target: s.target.clone(), server: s.server.clone(), id: key.clone() }
+}
+
+priv fn browser_nav(d: BrowserNav) -> BrowserView {
+    let s = d.state.clone()
+    if d.event == "leave" && !s.closed {
+        s.closed = true
+        if s.target.starts_with("volume:") {
+            let close = BrowserBody { target: s.target.clone(), path: BROWSE_ROOT }
+            return BrowserView { state: move s, close: .Some(move close) }
+        }
+    }
+    if !browser_current(s, d.server) { return BrowserView { state: move s } }
+    if d.event == "observe" { return BrowserView { ready: d.epoch == s.epoch, state: move s } }
+    if d.event == "listed" || d.event == "failed" {
+        if d.epoch != s.epoch { return BrowserView { state: move s } }
+        if d.event == "failed" {
+            return BrowserView { state: move s, error: d.message.clone() }
+        }
+        s.total = d.total
+        s.writable = d.writable
+        s.warning = if d.in_use { BROWSE_IN_USE } else { "" }
+        if d.reconcile { s.blocked = false }
+        let pages = std.num.max(1u64, s.total / BROWSE_PAGE + (if s.total % BROWSE_PAGE == 0 { 0u64 } else { 1u64 }))
+        let status = "${s.total} entries · page ${s.page + 1} of $pages"
+        let prev = s.page > 0
+        let next = s.page + 1 < pages
+        let edit = s.writable && !s.blocked && !s.busy
+        return BrowserView { state: move s, status, previous: prev, next, ready: true, edit }
+    }
+    if s.busy { return BrowserView { state: move s } }
+    if d.event == "enter" {
+        let child = d.crumb ?? return BrowserView { state: move s }
+        if child.id.is_empty() || browser_key(s, child.id).is_empty() {
+            return BrowserView { state: move s, error: "Invalid file browser path." }
+        }
+        s.crumbs.push(child.clone())
+        s.page = 0
+    } else if d.event == "up" {
+        if !s.crumbs.is_empty() { let _ = s.crumbs.pop() ?? BrowserCrumb { id: "", name: "" } }
+        s.page = 0
+    } else if d.event == "previous" {
+        if s.page > 0 { s.page -= 1 }
+    } else if d.event == "next" {
+        if s.page < 1000000 && (s.page + 1) * BROWSE_PAGE < s.total { s.page += 1 }
+    } else if d.event != "refresh" && d.event != "reload" {
+        return BrowserView { state: move s }
+    }
+    s.epoch += 1
+    s.writable = false
+    s.total = 0
+    s.warning = ""
+    let key = browser_key(s)
+    let query = browser_query(s, key)
+    let up = !s.crumbs.is_empty()
+    let label = browser_label(s)
+    BrowserView { state: move s, query: .Some(move query), up, label }
+}
+
+priv fn browse_dispatch(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        120u32 => std.json.encode(browser_nav(std.json.decode<BrowserNav>(text)?)),
+        121u32 => std.json.encode(browser_row(std.json.decode<BrowserRowInput>(text)?)),
+        122u32 => std.json.encode(browser_dialog(std.json.decode<BrowserDialogInput>(text)?)),
+        123u32 => std.json.encode(browser_write(std.json.decode<BrowserWrite>(text)?)),
+        124u32 => std.json.encode(browser_result(std.json.decode<BrowserResult>(text)?)),
+        _ => "",
+    }
+}

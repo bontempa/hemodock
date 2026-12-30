@@ -43,7 +43,7 @@ priv fn volume_copy(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll
         args.push("type=volume,source=$name,target=/data,readonly,volume-nocopy")
         args.push("--mount"); args.push("type=bind,source=$path.part,target=/archive")
         for arg in ["alpine:latest","tar","-czf","/archive","-C","/data","."] { args.push(arg.clone()) }
-        if !(try docker_quiet(s.socket,args)).is_ok() { std.sys.Fs.remove("$path.part") ?? fail bad; fail bad }
+        if !(try docker_quiet(s.state,s.socket,args)).is_ok() { std.sys.Fs.remove("$path.part") ?? fail bad; fail bad }
         std.sys.Fs.rename("$path.part",path) ?? fail bad
         emit("Backup: ${clean(path,false)}\n")
     } else {
@@ -54,7 +54,7 @@ priv fn volume_copy(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll
         args.push("--mount"); args.push("type=bind,source=$path,target=/archive,readonly")
         // A constant script, never interpolated: check dot files and unpack without overwriting.
         for arg in ["alpine:latest","sh","-ec",r#"contents=$(ls -A /data); test -z "$contents"; exec tar -xzkf /archive -C /data"#] { args.push(arg.clone()) }
-        docker_quiet(s.socket,args) ?? fail Problem { message:"Restore failed. Check the archive and use an empty volume." }
+        docker_quiet(s.state,s.socket,args) ?? fail Problem { message:"Restore failed. Check the archive and use an empty volume." }
         emit("Restored $file into $name\n")
     }
 }

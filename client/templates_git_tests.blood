@@ -1,0 +1,62 @@
+namespace hemodock_client
+
+test "template private IPv4 syntax preserves loopback-by-default" {
+    assert template_ipv4("10.0.0.1") && template_ipv4("172.16.0.1") && template_ipv4("172.31.255.255") && template_ipv4("192.168.70.5")
+    assert !template_ipv4("172.15.0.1") && !template_ipv4("172.32.0.1") && !template_ipv4("192.169.0.1")
+    assert !template_ipv4("127.0.0.1") && !template_ipv4("10.00.0.1") && !template_ipv4("10.0.0.256")
+    let text = template_preview(TemplateDraft {name:"stack", port:.Some(80.0), marks:[
+        TemplateMark {at:29,token:"{{SECRET}}"}, TemplateMark {at:0,token:"'127.0.0.1:"},
+        TemplateMark {at:11,token:"{{PORT}}"}, TemplateMark {at:41,token:"{{DBPASS}}"}, TemplateMark {at:20,token:"{{RAW}}"}]})
+    assert text.contains("\"at\":11") && text.contains("\"text\":\"80\"") && text.contains("\"slot\":\"SECRET\"") && text.contains("\"slot\":\"DBPASS\"")
+    assert !text.contains("\"at\":0") && !text.contains("\"at\":20")
+    assert template_port(1.0) == .Some(1u64) && template_port(65535.0) == .Some(65535u64) && template_port(1.5).is_none()
+}
+
+test "import rejects remote only and keeps first truthy inline field" {
+    let bits: Vec<TemplatePiece> = []
+    let bad = ImportRow {title:"No inline",name:"",kind:2,files:[ImportSlot {present:true},ImportSlot {present:true,nonblank:true,slot:"2"}],image:"",manual:[]}
+    assert template_import_inline(bad,mut bits) == "needs an inline Compose file"
+    assert bits.is_empty()
+    let ok = ImportRow {title:"Inline",name:"",kind:3,files:[ImportSlot {},ImportSlot {present:true,nonblank:true,slot:"2"}],image:"",manual:[]}
+    assert template_import_inline(ok,mut bits) == "" && bits.len() == 1 && bits[0].slot == "2"
+    assert template_import_port("55/udp") == "127.0.0.1:55:55/udp"
+    assert template_import_port("8000:80") == "127.0.0.1:8000:80/tcp"
+    assert template_import_port("0.0.0.0:8000:80") == ""
+}
+
+test "Git form keeps credential fields admin-only" {
+    let manager = git_form(GitFormContext {manage:true,level:4})
+    assert manager.fields.len() == 8
+    let admin = git_form(GitFormContext {source:.Some(GitClientSource {name:"stack",credential:true,webhook:true}),manage:true,level:5})
+    assert admin.fields.len() == 12
+    assert admin.fields[7].name == "token" && admin.fields[7].value.is_empty()
+    assert admin.fields[10].label == "Replace webhook secret"
+    assert git_edit(GitEdit {branch:"main",folder:".",file:"compose.yaml",minutes:0.0,auto:false,manage:true,level:4,generate:true}).contains("Only an administrator")
+}
+
+test "Git rollback includes deployed revision on failure but not normally" {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let old = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let src = GitClientSource {name:"x", head:head.clone(), deployed:head.clone(), history:[head.clone(),old.clone()]}
+    let normal = git_revision(GitRevisionContext {source:src.clone(),back:true,manage:true})
+    assert normal.options.len() == 1 && normal.value == old
+    src.failed = true
+    let failed = git_revision(GitRevisionContext {source:src.clone(),back:true,manage:true})
+    assert failed.options.len() == 2 && failed.value == head
+    src.conflict = true
+    let refused = git_revision_submit(GitRevisionDraft {context:GitRevisionContext {source:src,back:true,manage:true},commit:old})
+    assert refused.contains("Confirm replacement")
+}
+
+test "job outcomes use exact id and retain separate template and Git timeouts" {
+    let rows: Vec<ManagedJobRow> = [ManagedJobRow {id:10,state:"ok"},ManagedJobRow {id:9,state:"failed"}]
+    let failed = managed_job(ManagedJob {kind:"git",id:9,attempt:1,rows:.Some(rows.clone())})
+    assert failed.refresh && !failed.error.is_empty() && failed.detail == .Some(1u64)
+    let missing = managed_job(ManagedJob {kind:"git",id:11,attempt:1,rows:.Some(rows.clone())})
+    assert missing.refresh && !missing.error.is_empty() && missing.detail.is_none()
+    let pending = managed_job(ManagedJob {kind:"templates",id:11,attempt:1,rows:.Some(rows)})
+    assert pending.wait == 250 && !pending.refresh && pending.error.is_empty()
+    assert managed_job(ManagedJob {kind:"templates",id:11,attempt:100}).error.starts_with("Still saving")
+    assert managed_job(ManagedJob {kind:"git",id:11,attempt:100}).wait == 250
+    assert managed_job(ManagedJob {kind:"git",id:11,attempt:120}).error.starts_with("Still running")
+}

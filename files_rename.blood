@@ -1,0 +1,123 @@
+namespace hemodock
+
+// Write intent before each external action. Recover always rolls back to the old
+// files, never guesses whether a newly running replacement has proved itself.
+@derive(std.Json)
+pub struct FileMove {
+    pub old: str
+    pub target: str
+    pub phase: str
+    pub stamp: str
+    pub next: str = ""
+    pub socket: str
+    /// Shared variables that follow the stack to its new name.
+    pub variables: Vec<str> = []
+    pub token: str = ""
+}
+
+priv fn move_authorize(state: str, old: str, target: str, admin: bool) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if admin { return }
+    let remote = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+    for v in variable_read(state)?.items {
+        if v.secret && (v.stacks.contains(variable_target(remote,old)) || v.stacks.contains(variable_target(remote,target))) {
+            fail Problem { code:403,message:"Only an administrator can rename or recover a stack with secrets." }
+        }
+    }
+}
+
+priv fn move_index(name: str) -> str { "move-${file_digest(name)[0..48]}" }
+
+priv fn move_step(s: Settings, mut job: FileMove, phase: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, Journal } fails { Problem } {
+    job.phase = phase.clone()
+    conf_write(s.state,move_index(job.old),std.json.encode(job))?
+    let ticket = random_hex()?
+    let target = if phase == "down" || phase == "restore-old" { job.old.clone() } else { job.target.clone() }
+    // The outer job owns the action lease and web ticket. Reserve a separate
+    // claimed worker entry so that history also shows each completed step.
+    reserve(s.state,ticket,attempt("rename-$phase","stack",target,"terminal"),false)?
+    emit("Rename: $phase\n")
+    ticket
+}
+
+priv fn move_up(s: Settings, p: FileProject) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    file_validate(s,p,"","")?
+    let args = file_args(p,p.dir)
+    args.push("up"); args.push("-d"); args.push("--no-build"); args.push("--pull"); args.push("never")
+    let before = variable_read(s.state)?
+    file_docker(s,p,p.dir,args,"Deployment")?
+    let ids: Vec<str> = []
+    for c in records(s.socket)? { if belongs(c,p.name) { ids.push(c.id.clone()) } }
+    if ids.is_empty() { fail Problem { message:"No running services after rename." } }
+    for id in ids { prove_replacement(s.socket,id)? }
+    let remaining = ids.len()
+    for c in records(s.socket)? {
+        if !belongs(c,p.name) { continue }
+        if c.summary.state != "running" || !ids.contains(c.id) { fail Problem { message:"The replacement changed or exited." } }
+        remaining -= 1
+    }
+    if remaining != 0 { fail Problem { message:"A replacement disappeared." } }
+    variable_record(s.state,p.name,before)
+}
+
+priv fn move_rollback(s: Settings, mut job: FileMove) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, Journal } fails { Problem } {
+    // The old name needs its values to start; the new name keeps them until it is down.
+    variable_rename(s.state,job,"restore")?
+    if job.phase == "start" || job.phase == "remove-new" {
+        let dest = file_project(s,job.target,false)?
+        if file_stamp(dest)? != job.next { fail file_changed() }
+        let ticket = move_step(s,mut job,"remove-new")?
+        let done = try file_down(s,dest)
+        complete(s.state,ticket,done.is_ok(),1)?
+        if done is .Err(e) { fail e.clone() }
+    }
+    variable_rename(s.state,job,"revoke")?
+    if job.phase != "copy" {
+        let p = file_project(s,job.old,false)?
+        if file_stamp(p)? != job.stamp { fail file_changed() }
+        let ticket = move_step(s,mut job,"restore-old")?
+        let done = try move_up(s,p)
+        complete(s.state,ticket,done.is_ok(),1)?
+        if done is .Err(e) { fail e.clone() }
+    }
+
+    conf_write(s.state,move_index(job.old),"")?
+    emit("Original stack retained. Check both folders before retrying.\n")
+}
+
+priv fn file_move(s: Settings, p: FileProject, target: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, Journal } fails { Problem } {
+    file_remember(s,p)?
+    let job = FileMove { token:random_hex()?,old:p.name.clone(),target:target.clone(),phase:"copy",socket:s.socket.clone(),stamp:file_stamp(p)? }
+    let remote = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+    let names: Vec<str> = []
+    let book = variable_read(s.state)?
+    for v in variable_only(book,variable_target(remote,p.name),variable_target(remote,target)) {
+        job.variables.push(v.id.clone()); names.push(v.name.clone())
+    }
+    // Check name collisions on a private copy before creating any files.
+    variable_follow(mut book,job.variables,variable_target(remote,target),"",job.token)?
+    let work = try {
+        let copy = move_step(s,mut job,"copy")?
+        let copied = try file_copy(s,p,target,.Some(job.clone()))
+        complete(s.state,copy,copied.is_ok(),1)?
+        let .Ok(dest) = copied else { if copied is .Err(e) { fail e.clone() }; fail file_io() }
+        if !names.is_empty() { emit("Variables that follow the stack: ${std.text.join(names,", ")}.\n") }
+        job.next = file_stamp(dest)?
+        if file_stamp(p)? != job.stamp { fail file_changed() }
+        let down = move_step(s,mut job,"down")?
+        let stopped = try file_down(s,p)
+        complete(s.state,down,stopped.is_ok(),1)?
+        if stopped is .Err(e) { fail e.clone() }
+        if file_stamp(dest)? != job.next { fail file_changed() }
+        let start = move_step(s,mut job,"start")?
+        let started = try move_up(s,dest)
+        complete(s.state,start,started.is_ok(),1)?
+        if started is .Err(e) { fail e.clone() }
+        variable_rename(s.state,job,"commit")?
+    }
+    if work is .Err(e) {
+        move_rollback(s,mut job) ?? fail Problem { message:"Rename failed and recovery is incomplete. Check both stacks, then run file recover ${p.name}." }
+        fail Problem { message:"Rename failed. ${e.message} Original stack retained." }
+    }
+    conf_write(s.state,move_index(p.name),"")?
+    emit("Replacement steady. Original files retained.\n")
+}

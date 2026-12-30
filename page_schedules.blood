@@ -1,0 +1,60 @@
+/// Human-readable schedule summaries. Interpretation and time calculation remain in timed_next.
+namespace hemodock
+
+priv fn page_cron_number(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn page_clock_part(s: str) -> str { if s.len() == 1 { "0$s" } else { s.clone() } }
+
+priv fn page_schedule_label(expr: str) -> str {
+    let parts = expr.split(" ")
+    if parts.len() == 5 && parts[2] == "*" && parts[3] == "*" {
+        let m = parts[0].clone()
+        let h = parts[1].clone()
+        let w = parts[4].clone()
+        if page_cron_number(m) && page_cron_number(h) {
+            let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+            let time = "${page_clock_part(h)}:${page_clock_part(m)}"
+            if w == "*" { return "Every day at $time" }
+            if w.len() == 1 && w.byte(0) >= '0' && w.byte(0) <= '6' { return "Every ${days[(w.byte(0)-'0').to_u64()]} at $time" }
+        }
+        if w == "*" {
+            if m == "0" && h.starts_with("*/") && page_cron_number(h[2..]) {
+                if h == "*/1" { return "Every hour" }
+                return "Every ${h[2..]} hours"
+            }
+            if h == "*" {
+                if m == "*" { return "Every minute" }
+                if m.starts_with("*/") && page_cron_number(m[2..]) { return "Every ${m[2..]} minutes" }
+            }
+        }
+    }
+    "Runs when the machine clock matches $expr"
+}
+
+priv fn page_schedule_steps(steps: Vec<TimedStep>) -> str {
+    let text = ""
+    for x in steps {
+        if !text.is_empty() { text.push(" → ") }
+        text.push(x.action)
+        if x.action == "wait" { text.push(" ${x.seconds}s") }
+        else if !x.target.is_empty() { text.push(" ${x.target}") }
+    }
+    text
+}
+
+@derive(std.Json)
+pub struct PageSchedule {
+    pub plan: Timetable
+    pub runs: Vec<TimedRun>
+    pub times: Vec<str>
+    pub label: str
+    pub steps_label: str
+    pub needs_shell: bool
+}
+
+@derive(std.Json)
+pub struct PageSchedulePreview { pub label: str, pub times: Vec<str> }

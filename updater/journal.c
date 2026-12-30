@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <stdlib.h>
 #include <errno.h>
 // Single process, single session. Descriptors close on exec and at exit.
@@ -18,6 +19,10 @@
 
 static int dirfd_ = -1, logfd = -1;
 static char session_name[128];
+static DIR *status_dir;
+static FILE *status_file;
+static struct stat pending_stat;
+static int pending_exists;
 static int path_copy(char *s, const uint8_t *p, size_t n) {
     if (!n || n >= PATH_MAX || p[0] != '/' || memchr(p,0,n)) return -1;
     memcpy(s,p,n);
@@ -55,6 +60,75 @@ int32_t hdu_record(const uint8_t *p,size_t n,int32_t phase) {
     if (phase==1 && (linkat(dirfd_,session_name,dirfd_,"pending",0) || fsync(dirfd_))) return -1;
     if (phase==2 && (unlinkat(dirfd_,"pending",0) || fsync(dirfd_))) return -1;
     return 0;
+}
+
+// Take the same directory lock as the writer, without creating a receipt.
+// Pin reads to that directory and do not change access times.
+int32_t hdu_status_open(const uint8_t *p, size_t n) {
+    char path[PATH_MAX];
+    struct stat st;
+    if (path_copy(path,p,n) || path[n-1]=='/') return -1;
+    int fd=open(path,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NOATIME);
+    if (fd<0) return -1;
+    if (fstat(fd,&st) || st.st_uid!=geteuid() || (st.st_mode&077) || flock(fd,LOCK_SH|LOCK_NB)) {
+        close(fd);
+        return -1;
+    }
+    pending_exists=!fstatat(fd,"pending",&pending_stat,AT_SYMLINK_NOFOLLOW);
+    if ((!pending_exists && errno!=ENOENT) || !(status_dir=fdopendir(fd))) {
+        close(fd);
+        return -1;
+    }
+    return pending_exists;
+}
+
+static int receipt_name(const char *name) {
+    if (strncmp(name,"session-",8)) return 0;
+    name+=8;
+    for (int i=0; i<3; i++) {
+        size_t len=strspn(name,"0123456789");
+        if (!len) return 0;
+        name+=len;
+        if (i<2 && *name++!='-') return 0;
+    }
+    return !strcmp(name,".jsonl");
+}
+
+// Return the next basename and identify the pending link by inode, not age.
+int32_t hdu_status_next(uint8_t *name, size_t cap, int32_t *pending) {
+    if (status_file) { fclose(status_file); status_file=NULL; }
+    for (;;) {
+        errno=0;
+        struct dirent *ent=readdir(status_dir);
+        if (!ent) return errno ? -1 : 0;
+        if (!receipt_name(ent->d_name)) continue;
+        size_t len=strlen(ent->d_name);
+        struct stat st, opened;
+        int dir=dirfd(status_dir);
+        if (len>cap || fstatat(dir,ent->d_name,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)
+            || st.st_uid!=geteuid() || (st.st_mode&077)) return -1;
+        int fd=openat(dir,ent->d_name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|O_NOATIME);
+        if (fd<0) return -1;
+        if (fstat(fd,&opened) || !S_ISREG(opened.st_mode) || st.st_dev!=opened.st_dev || st.st_ino!=opened.st_ino
+            || !(status_file=fdopen(fd,"r"))) {
+            close(fd);
+            return -1;
+        }
+        *pending=pending_exists && pending_stat.st_dev==st.st_dev && pending_stat.st_ino==st.st_ino;
+        memcpy(name,ent->d_name,len);
+        return (int32_t)len;
+    }
+}
+
+// EOF is 0; an unterminated or overlong line is -2, a read failure is -1.
+int32_t hdu_status_line(uint8_t *line, size_t cap) {
+    for (size_t i=0; i<cap; i++) {
+        int ch=getc(status_file);
+        if (ch==EOF) return ferror(status_file) ? -1 : i ? -2 : 0;
+        line[i]=(uint8_t)ch;
+        if (ch=='\n') return (int32_t)i+1;
+    }
+    return -2;
 }
 
 // Btrfs subvolumes have synthetic st_dev numbers. Use the actual filesystem

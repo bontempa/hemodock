@@ -1,0 +1,151 @@
+namespace hemodock
+
+const UI_BROWSE: str = r##"<style>
+.hd-files{display:grid;gap:12px;min-width:0;overflow-wrap:anywhere}
+.hd-files>*{min-width:0}.hd-files .file-name{white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;min-width:0;max-width:100%}
+.hd-files .file-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 14px;padding:10px 0;border-top:1px solid var(--divider)}
+.file-row small{display:block;color:var(--dim);font-variant-numeric:tabular-nums}
+.file-row .hd-tools{justify-content:end;gap:5px}.file-row a{color:var(--blue);padding:6px}
+.hd-files .file-nav{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.hd-files .file-nav strong{flex:1 1 160px;white-space:pre-wrap}.hd-files .hot{color:var(--red)}
+.kit:has(.hd-files) form,.kit:has(.hd-files) form>*{min-width:0;overflow-wrap:anywhere}
+@media(max-width:700px){.hd-files .file-row{grid-template-columns:minmax(0,1fr)}.file-row .hd-tools{justify-content:start}}
+</style><script>
+(() => {
+  'use strict';
+  const {el,button,api,can,toast}=HD, base='/api/browse/', binary='/api/transfer/browse';
+  // Keep DOM and transport effects here; file decisions are pure Blood projections.
+  let serial=0;
+  function dialog(options){
+    const form=HD.dialog(options),title=form.dialog.querySelector('h2');
+    title.id='files-title-'+(++serial);form.dialog.setAttribute('aria-labelledby',title.id);
+    form.dialog.addEventListener('keydown',event=>{if(event.key==='Escape')event.stopPropagation()});
+    return form;
+  }
+  const url=(path,query)=>path+'?'+new URLSearchParams(Object.entries(query).filter(([,v])=>v!==''));
+  function openFiles(root,target){
+    let state={target,server:HD.server||''};
+    const box=el('section','','hd-files');
+    const project=(op,fields={})=>DockClient.run(op,{state,server:HD.server||'',...fields});
+    const navPlan=(event,fields)=>{const v=project(120,{event,...fields});state=v.state;return v};
+    const observed=epoch=>project(120,{event:'observe',epoch}).ready;
+    const btn=(label,run,title)=>{
+      const b=button(label,()=>Promise.resolve().then(run).catch(e=>toast(e.message,true)));b.type='button';
+      if(title)b.setAttribute('aria-label',label+' '+title);return b;
+    };
+    const read=(op,query)=>api(url(base+op,query));
+    const describe=(action,row,extra)=>project(122,{action,name:row?.name,kind:row?.kind,...extra});
+    async function write(draft,file){
+      const p=project(123,{...draft,size:file?.size});
+      if(p.error)throw Error(p.error);
+      state=p.state;
+      let outcome;
+      const settle=(event,facts)=>{
+        const result=project(124,{event,...facts});state=result.state;return result;
+      };
+      try{
+        if(p.mode==='binary'){
+          const body=file??new Blob([p.text]);
+          const r=await fetch(url(p.path,{...p.query,version:p.version}),{method:'POST',headers:{'X-Hemodock':'1','Content-Type':'application/octet-stream'},body,redirect:'error'});
+          const detail=r.ok?null:await r.json().catch(()=>null);
+          outcome=settle('binary',{status:r.status,message:detail?.error??''});
+        }else{
+          const j=await HD.job(p.path,p.body);
+          let attempt=0;
+          outcome=settle('poll',{job:j?.id,attempt});
+          while(outcome.poll){
+            await new Promise(ok=>setTimeout(ok,outcome.delay));
+            if(!observed(draft.epoch)){outcome=settle('lost');break}
+            const jobs=await api('/api/jobs');
+            outcome=settle('poll',{job:j?.id,attempt:++attempt,jobs});
+          }
+        }
+      }catch(e){outcome=settle('lost',{message:e.message})}
+      if(outcome.error)throw Error(outcome.error);
+      if(outcome.message)toast(outcome.message);
+      if(outcome.refresh)await load('reload');
+    }
+    function upload(epoch){
+      const input=el('input');input.type='file';input.setAttribute('aria-label','Choose a file');
+      input.onchange=()=>{
+        const file=input.files[0];if(!file||!observed(epoch))return;
+        dialog({...describe('upload',{name:file.name}),run:()=>write({action:'upload',epoch,name:file.name},file)});
+      };input.click();
+    }
+    function rename(action,epoch,row){
+      dialog({...describe(action,row),fields:[{name:'name',label:'Name',required:true}],run:v=>write({action,epoch,id:row?.id,version:row?.version,name:v.name})});
+    }
+    async function remove(row,query,epoch){
+      const {count,version}=await read('count',{...query,version:row.version});if(!observed(epoch))return;
+      const d=describe('remove',row,{count});
+      dialog({...d,danger:true,fields:d.confirm?[{name:'confirm',label:'Type delete to confirm',required:true}]:[],
+        run:({confirm})=>write({action:'remove',epoch,id:row.id,count,confirm,version})});
+    }
+    async function edit(row,query,epoch){
+      const {text,version}=await read('cat',{...query,version:row.version});if(!observed(epoch))return;
+      const d=describe('edit',row,{original:text});
+      const form=dialog({...d,wide:true,fields:[{name:'text',type:'textarea',label:'UTF-8 text · up to 1 MiB',rows:16,value:text}],
+        run:v=>d.read_only?undefined:write({action:'edit',epoch,id:row.id,version,text:v.text,crlf:d.crlf})});
+      form.inputs.text.readOnly=d.read_only;
+    }
+    function line(row,epoch){
+      const p=project(121,{row}),line=el('div','','file-row'),info=el('div'),tools=el('div','','hd-tools');
+      const name=p.open?btn(row.name,()=>p.open==='enter'?load('enter',{crumb:{id:row.id,name:row.name}}):edit(row,p.query,epoch)):el('strong',row.name);
+      name.classList.add('file-name');info.append(name);
+      info.append(el('small',[row.kind+(row.link?' → '+row.link:''),HD.size(row.size),HD.date(row.changed),row.owner,row.mode].join(' · ')));
+      if(p.warning)info.append(el('small',p.warning,'hot'));
+      if(p.download){
+        const a=el('a',p.download);a.href=url(binary,{...p.query,version:row.version});a.download='';a.setAttribute('aria-label',p.download+' '+row.name);tools.append(a);
+      }
+      if(p.replace)tools.append(btn('Replace',()=>{
+        const input=el('input');input.type='file';input.required=true;input.setAttribute('aria-label','Replacement file');
+        dialog({...describe('replace',row),body:input,run:()=>write({action:'replace',epoch,id:row.id,version:row.version},input.files[0])});
+      },row.name));
+      if(p.manage)tools.append(btn('Rename',()=>rename('rename',epoch,row),row.name),btn('Delete',()=>remove(row,p.query,epoch),row.name));
+      line.append(info,tools);return line;
+    }
+    async function load(event,fields){
+      const p=navPlan(event,fields);
+      if(p.error)throw Error(p.error);
+      if(!p.query)return;
+      const {epoch,page}=p.state,nav=el('div','','file-nav'),status=el('small','Reading folder…');status.setAttribute('role','status');
+      if(p.up)nav.append(btn('Up',()=>load('up')));
+      const refresh=btn('Refresh',()=>load('refresh')),restoreFocus=box.contains(document.activeElement);
+      nav.append(el('strong',p.label),refresh);box.replaceChildren(nav,status);
+      if(restoreFocus)refresh.focus({preventScroll:true});
+      let data;
+      try{data=await read('ls',{...p.query,page})}
+      catch(e){
+        const v=navPlan('failed',{epoch,message:e.message});
+        if(v.error)status.textContent=v.error;
+        return;
+      }
+      const v=navPlan('listed',{epoch,total:data.total,writable:data.writable,in_use:data.in_use,reconcile:event==='refresh'});
+      if(!v.ready)return;
+      if(state.warning)box.append(el('p',state.warning,'hot'));
+      if(v.edit)nav.append(btn('New folder',()=>rename('mkdir',epoch)),btn('Upload',()=>upload(epoch)));
+      else if(!state.writable)box.append(el('small','Container archive · read only. Open a writable volume folder to change its files.'));
+      status.textContent=v.status;
+      if(v.previous)nav.append(btn('Previous',()=>load('previous')));
+      if(v.next)nav.append(btn('Next',()=>load('next')));
+      box.append(...data.entries.map(row=>line(row,epoch)));
+    }
+    root.append(box);load('reload').catch(e=>toast(e.message,true));
+    const leave=()=>{
+      removeEventListener('pagehide',leave);
+      const {close}=navPlan('leave');
+      if(close)fetch(url(base+'close',{server:state.server}),{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Hemodock':'1'},body:JSON.stringify(close)}).catch(()=>{});
+    };
+    addEventListener('pagehide',leave);return leave;
+  }
+  HD.volumeFiles=name=>{
+    const body=el('div'),form=dialog({title:'Files · '+name,wide:true,body,accept:'Done',run(){}});
+    form.dialog.addEventListener('close',openFiles(body,'volume:'+name));
+  };
+  let stop;
+  HD.addTab({title:'Files',render(root,c){
+    if(!can('manage')||!c)return root.append(el('p','Files require management access.'));
+    stop=openFiles(root,'container:'+c.name);
+  },leave(){stop?.();stop=null}});
+})();
+</script>"##

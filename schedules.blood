@@ -165,13 +165,23 @@ priv fn timed_note(state: str, name: str, at: u64, result: str) needs { std.sys.
     conf_write(state,key,std.json.encode(rows))?
 }
 
-priv fn timed_list(state: str, plans: Vec<Timetable>, shell: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+priv fn timed_list(state: str, plans: Vec<Timetable>, shell: bool, dashboard: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
     let out: Vec<TimedView> = []
+    let page_rows: Vec<PageSchedule> = []
     for p in plans {
         let plan = p.clone()
         if !shell { for i in 0..plan.steps.len() { plan.steps[i].args = [] } }
-        out.push(TimedView { plan, runs: timed_runs(state,p.name)?, times: timed_times(p.cron)? })
+        let runs = timed_runs(state,p.name)?
+        let times = timed_times(p.cron)?
+        if dashboard {
+            let needs_shell = false
+            for step in plan.steps { if step.action == "exec" { needs_shell = true } }
+            let label = page_schedule_label(plan.cron)
+            let steps_label = page_schedule_steps(plan.steps)
+            page_rows.push(PageSchedule { plan, runs, times, label, steps_label, needs_shell })
+        } else { out.push(TimedView { plan, runs, times }) }
     }
+    if dashboard { return std.json.encode(page_rows) }
     std.json.encode(out)
 }
 
@@ -202,12 +212,14 @@ priv fn route_schedules(mut s: Server, req: Request, parts: Vec<str>, body: str)
     if !req.post && parts.len() == 4 && parts[3] == "status" { return Reply { body: std.json.encode(s.areas.schedules.warning) } }
     let raw = conf_read(s.settings.state,"schedule")?
     let shell = may(s,req,CONSOLE)
-    if !req.post && parts.len() == 3 { return Reply { body: timed_list(s.settings.state,timed_decode(raw)?,shell)? } }
+    if !req.post && parts.len() == 3 { return Reply { body: timed_list(s.settings.state,timed_decode(raw)?,shell,page_client(req))? } }
     if !req.post || parts.len() < 4 { return refuse(405,"Choose a schedule action.") }
     let action = parts[3].clone()
     if action == "next" && parts.len() == 4 {
         let expr = std.json.decode<str>(body) ?? return refuse(400,"Enter a cron expression.")
-        return Reply { body: std.json.encode(timed_times(expr)?) }
+        let times = timed_times(expr)?
+        if page_client(req) { return Reply { body: std.json.encode(PageSchedulePreview { label: page_schedule_label(expr), times }) } }
+        return Reply { body: std.json.encode(times) }
     }
     if action == "run" && parts.len() == 5 {
         if gate(s,req,ACT) is .Some(no) { return no.clone() }

@@ -58,41 +58,6 @@ priv fn file_fields(doc: yaml.Doc, node: yaml.NodeId, mut budget: u64) -> Vec<Fi
     fields
 }
 
-priv fn file_envs(dir: str, text: str, mut files: Vec<str>, strict: bool) fails { Problem } {
-    let doc = yaml.Doc.parse(text) ?? fail file_yaml_error()
-    let root = doc.root_id() ?? return
-    let budget: u64 = 65536
-    file_tree(doc,root,0,mut budget)?
-    let fields = file_fields(doc,root,mut budget)?
-    for field in fields {
-        if strict && field.key == "include" { fail Problem { code: 422, message: "Compose include is not supported in this editor." } }
-        if field.key != "services" { continue }
-        for service in file_fields(doc,field.value,mut budget)? {
-            for setting in file_fields(doc,service.value,mut budget)? {
-                if strict && (setting.key == "extends" || setting.key == "label_file") {
-                    fail Problem { code: 422, message: "Compose ${setting.key} is not supported in this editor." }
-                }
-                if setting.key != "env_file" { continue }
-                let entry = setting.value
-                let items: Vec<yaml.NodeId> = []
-                if doc.kind(entry) == .Seq {
-                    let at = doc.first_child(entry)
-                    while at is .Some(item) { items.push(file_node(doc,item,mut budget)?); at = doc.next_child(entry,item) }
-                } else { items.push(entry) }
-                for item in items {
-                    let path = item
-                    if doc.kind(item) == .Map {
-                        for option in file_fields(doc,item,mut budget)? { if option.key == "path" { path = option.value } }
-                    }
-                    let name = file_relative(dir,doc.as_str(path) ?? fail file_yaml_error())?
-                    if !files.contains(name) { files.push(name) }
-                    if files.len() > 64 { fail file_bad() }
-                }
-            }
-        }
-    }
-}
-
 priv fn file_args(p: FileProject, dir: str) -> Vec<str> {
     let args: Vec<str> = ["compose","-p",p.name.clone(),"--project-directory",dir.clone()]
     for f in p.environment ?? [] {
@@ -148,7 +113,7 @@ priv fn file_reason(step: str, service: str, output: str) -> str {
 
 priv fn file_docker(s: Settings, p: FileProject, dir: str, args: Vec<str>, step: str) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
     let check = step == "Validation"
-    let cmd = command("docker",args,s.socket,if check { 30000000000 } else { 1800000000000 },"")
+    let cmd = docker_command(s.state,s.socket,args,if check { 30000000000 } else { 1800000000000 },check && !s.rest.is_empty() && s.rest[0] == "down")?
     cmd.cwd = dir.clone()
     let result = std.sys.Process.run_status(cmd) ?? fail Problem { message: "$step failed. Could not run Docker." }
     if result.timed_out { fail Problem { message: "$step timed out." } }
@@ -158,46 +123,47 @@ priv fn file_docker(s: Settings, p: FileProject, dir: str, args: Vec<str>, step:
 }
 
 // Compose reads every override and env_file from a private mirror, never a half-written live file.
-priv fn file_validate(s: Settings, p: FileProject, name: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } fails { Problem } {
-    private_dir(s.state)?
-    let state = std.sys.Fs.resolve(s.state) ?? fail file_io()
-    let dir = "$state/.check-${random_hex()?}"
-    std.sys.Fs.create_dir_mode(dir,448) ?? fail file_io()
-    defer file_cleanup(dir)
-    let files = p.configs.clone()
-    if (p.environment ?? []).is_empty() || name == ".env" { files.push(".env") }
-    for f in p.environment ?? [] {
-        if f.starts_with("/") {
-            // External paths are from the label, never from page input. Compose alone reads them.
-            if f != "/dev/null" {
-                let target = std.sys.Fs.resolve(f) ?? fail file_io()
-                let st = std.sys.Fs.stat(target) ?? fail file_io()
-                if st.kind != .File || st.len > FILE_LIMIT { fail file_bad() }
-            }
-        } else if !files.contains(f) { files.push(f.clone()) }
-    }
-    let i: u64 = 0
-    while i < files.len() {
-        let f = files[i].clone()
-        i += 1
-        let _ = file_path(p.dir,f)?
-        let contents = text.clone()
-        if f != name {
-            if !p.configs.contains(f) && !(std.sys.Fs.exists("${p.dir}/$f") ?? fail file_io()) { continue }
-            contents = file_read(p.dir,f,false)?
-        }
-        if p.configs.contains(f) { file_envs(p.dir,contents,mut files,true)? }
-        let dest = file_path(dir,f)?
-        private_dir(std.path.parent(dest) ?? fail file_io())?
-        write_private(dest,contents)?
-    }
-    let args = file_args(p,dir)
-    args.push("config")
-    args.push("--quiet")
-    file_docker(s,p,dir,args,"Validation")?
+priv fn file_validate(s: Settings, p: FileProject, name: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let _ = file_model(s,p,name,text,false)?
 }
 
-priv fn file_down(s: Settings, p: FileProject) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn file_model(s: Settings, p: FileProject, name: str, text: str, inspect: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    private_dir(s.state)?
+    let state = std.sys.Fs.resolve(s.state) ?? fail file_io()
+    let root = "$state/.check-${random_hex()?}"
+    std.sys.Fs.create_dir_mode(root,448) ?? fail file_io()
+    defer file_cleanup(root)
+    let dir = "$root${p.dir}"
+    let snapshot = file_snapshot(s,p,name,text)?
+    file_mirror(p,snapshot,root,dir)?
+    let args = file_args(p,dir)
+    let op = if s.rest.is_empty() { "" } else { s.rest[0].clone() }
+    // A renamed stack is not new: names it already ran without stay a warning.
+    if op != "down" {
+        if (try variable_check(s.state,s.socket,args,p.active || op == "rename" || op == "recover")) is .Err(e) {
+            // The interpolation probe can fail before validation reports the import field.
+            for note in snapshot.notes {
+                if note.contains("could not be resolved") { fail Problem { code:e.code,message:"${e.message} $note" } }
+            }
+            fail e.clone()
+        }
+    }
+    args.push("config")
+    let output = "$dir/.model-${random_hex()?}"
+    if inspect {
+        args.push("--format"); args.push("json"); args.push("--no-path-resolution")
+        args.push("-o"); args.push(output.clone())
+    } else { args.push("--quiet") }
+    if (try file_docker(s,p,dir,args,"Validation")) is .Err(e) {
+        for note in snapshot.notes { if note.contains("could not be resolved") { fail Problem { code:422,message:"Validation failed. $note" } } }
+        fail e.clone()
+    }
+    if !inspect { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded(output,8388608) ?? fail file_io()
+    bytes.to_str() ?? fail file_io()
+}
+
+priv fn file_down(s: Settings, p: FileProject) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let volumes: Vec<str> = []
     if s.rest.contains("--volumes") {
         volumes = file_volumes(s.socket,p.name)?
@@ -231,13 +197,44 @@ priv fn file_stdin() -> str needs { std.sys.Stdio } fails { Problem } {
     file_text(bytes)?
 }
 
-priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, Journal } fails { Problem } {
     let a = s.rest.clone()
     let op = a[0].clone()
     let create = op == "create" || op == "create-deploy" || op == "check-new"
+    let pending = conf_read(s.state,move_index(a[1]))?
+    let admin = true
+    if (op == "recover" || op == "rename") && std.sys.Env.var_non_empty("HEMODOCK_TICKET") is .Some(_) {
+        admin = file_stdin()? == "admin"
+    }
+    if op == "recover" {
+        let job = std.json.decode<FileMove>(pending) ?? fail Problem { message:"No pending rename for this stack." }
+        if job.old != a[1] || job.socket != s.socket || !valid_name(job.target,true) { fail file_bad() }
+        let .Some(lock) = (std.sys.Fs.try_lock_path("${s.state}/files-${job.target}.lock") ?? fail file_io()) else { fail Problem { code:409,message:"The destination is busy. Retry later." } }
+        defer std.sys.Fs.Lock.release(move lock)
+        let moving = variable_lock(s.state,"variables-move")?
+        defer std.sys.Fs.Lock.release(move moving)
+        move_authorize(s.state,job.old,job.target,admin)?
+        move_rollback(s,mut job)?
+        return
+    }
+    if !pending.is_empty() && op != "show" && op != "list" && op != "check" && op != "versions" { fail Problem { message:"Run file recover ${a[1]} first." } }
     let p = file_project(s,a[1],create)?
+    if op == "duplicate" || op == "rename" {
+        if a.len() == 4 && file_stamp(p)? != a[3] { fail file_changed() }
+        let .Some(lock) = (std.sys.Fs.try_lock_path("${s.state}/files-${a[2]}.lock") ?? fail file_io()) else { fail Problem { code:409,message:"The destination is busy. Retry later." } }
+        defer std.sys.Fs.Lock.release(move lock)
+        if op == "duplicate" { let _ = file_copy(s,p,a[2],.None)? }
+        else {
+            let moving = variable_lock(s.state,"variables-move")?
+            defer std.sys.Fs.Lock.release(move moving)
+            move_authorize(s.state,p.name,a[2],admin)?
+            file_move(s,p,a[2])?
+        }
+        return
+    }
     if op == "delete" {
         if p.active || !p.managed || p.dir != "${file_root(s)?}/${p.name}" { fail Problem { message: "Take down this managed stack first." } }
+        let _ = try { file_binds(s.socket,p.dir,p.name,FilePlan {},true)? } catch { std.json.Bad { .. } => fail file_io(), _ => ? }
         let list = std.sys.Fs.list_lossless(p.dir) ?? fail file_io()
         if !list.invalid.is_empty() { fail file_bad() }
         for e in list.entries {
@@ -253,7 +250,7 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     if op == "down" { file_down(s,p)?; return }
     if op == "list" {
         for f in p.files { emit("$f\n") }
-        if file_external(p) { std.sys.Stdio.eprintln("Compose also uses an environment file outside this folder. It cannot be opened here.") }
+        for note in p.notes ?? [] { std.sys.Stdio.eprintln(clean(note,false)) }
         return
     }
     if op == "check" && a.len() == 2 { file_validate(s,p,"","")?; emit("Compose check passed.\n"); return }
@@ -261,6 +258,7 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     let old = ""
     let text = ""
     let dir = ""
+    let before = file_stamp(p)?
     if create {
         if op == "create" && std.sys.Stdio.is_tty(0) { text = "services: {}\n" }
         else { text = file_stdin()? }
@@ -270,7 +268,7 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         f = if web { file_pick(p,a[2])? } else { a[2].clone() }
         if !p.files.contains(f) { fail file_bad() }
         old = file_read(p.dir,f,!p.configs.contains(f))?
-        if web && file_digest(old) != a[3] { fail file_changed() }
+        if web && before != a[3] { fail file_changed() }
         if op == "show" { emit(clean(old,true)); return }
         dir = file_versions_dir(s,p,f)?
         if op == "versions" { for v in file_versions(dir)? { emit("$v\n") }; return }
@@ -280,7 +278,12 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
             text = file_read(dir,version,false)?
         } else { text = file_stdin()? }
     }
+    let candidate = p.clone()
+    file_discover(s,mut candidate,f,text)?
+    let expected = file_stamp(candidate,f,text)?
     file_validate(s,p,f,text)?
+    if file_stamp(p)? != before { fail file_changed() }
+    if file_stamp(candidate,f,text)? != expected { fail file_changed() }
     if op == "check" || op == "check-new" { emit("Compose check passed.\n"); return }
     if create {
         private_dir(file_root(s)?)?
@@ -291,8 +294,15 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     emit("Saved.\n")
     if op == "deploy" || op == "create-deploy" {
         let args = file_args(p,p.dir)
+        if p.duplicate ?? false {
+            let current = file_project(s,p.name,false)?
+            file_collisions(s,current,file_plan(file_model(s,current,"","",true)?,current.name)?)?
+        }
+        if file_stamp(candidate)? != expected { fail file_changed() }
         args.push("up"); args.push("-d")
+        let before = variable_read(s.state)?
         file_docker(s,p,p.dir,args,"Deployment")?
+        variable_record(s.state,p.name,before)
         emit("Deployed.\n")
     }
 }
@@ -300,11 +310,12 @@ priv fn file_apply(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
 priv fn command_files(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
     let a = s.rest.clone()
     if a.len() == 1 && a[0] == "preflight" { file_preflight(s); return }
-    let bad = Usage { message: "file list|show|check|save|versions|restore|create|down|delete STACK [FILE] [VERSION]" }
+    let bad = Usage { message: "file list|show|check|save|versions|restore|create|down|delete|duplicate|rename|recover STACK [FILE] [VERSION]" }
     if !s.server.is_empty() || a.len() < 2 || !valid_name(a[1],true) { fail bad }
     let n = a.len()
     let valid = match a[0] {
-        "list" | "create" | "create-deploy" | "check-new" | "delete" => n == 2
+        "duplicate" | "rename" => (n == 3 || n == 4) && valid_name(a[2],true) && a[2] != a[1]
+        "recover" | "list" | "create" | "create-deploy" | "check-new" | "delete" => n == 2
         "show" | "versions" => n == 3
         "save" | "deploy" => n == 3 || n == 4
         "restore" => n == 4 || n == 5

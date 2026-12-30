@@ -174,8 +174,9 @@ priv fn reserved(mut db: bsqlite.Database, ticket: str, claimed: i64) -> Event n
     event_line((rows.cell(0,0) ?? fail bad).as_str() ?? fail bad) ?? fail bad
 }
 
-// The HTTP process commits the reservation before spawning. Only the child
-// which transitions it from unclaimed to claimed may issue the Docker call.
+// HTTP jobs reserve before spawning, except socket uploads whose worker
+// reserves before reading the body. Only the child which transitions the
+// ticket from unclaimed to claimed may issue the Docker call.
 priv fn reserve(dir: str, ticket: str, e: Event, claim: bool) needs { std.sys.Fs, Journal } fails { Problem } {
     let fd = history_lock(dir)?
     defer Journal.unlock(fd)
@@ -194,6 +195,9 @@ priv fn reserve(dir: str, ticket: str, e: Event, claim: bool) needs { std.sys.Fs
         for i in 0..rows.len() {
             if (rows.cell(i,0) ?? fail bad).as_str() == .Some(ticket.clone()) { fail bad }
             let held = event_line((rows.cell(i,1) ?? fail bad).as_str() ?? fail bad) ?? fail bad
+            if e.kind == held.kind && (e.kind == "image-import" || e.kind == "remote-image-import") {
+                fail Problem { code:409, message:"An earlier image import is pending. Reconcile action history before retrying." }
+            }
             if held.source != "terminal" && e.source != "terminal" && held.kind == e.kind && held.target == e.target { fail Problem { code: 409, message: "an action on ${e.target} is still pending; check history-pending" } }
         }
         let claimed: i64 = if e.source != "terminal" { 0 } else { 1 }
@@ -236,13 +240,13 @@ pub struct TargetOutcome {
     pub status: TargetStatus
 }
 
-priv fn end_turn(state: str, t: Turn, ok: bool) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
-    end_targets(state,t,ok,[])?
+priv fn end_turn(state: str, t: Turn, ok: bool, image_reviewed: bool = false) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+    end_targets(state,t,ok,[],image_reviewed)?
 }
 
-priv fn end_targets(state: str, t: Turn, ok: bool, outcomes: Vec<TargetOutcome>) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+priv fn end_targets(state: str, t: Turn, ok: bool, outcomes: Vec<TargetOutcome>, image_reviewed: bool = false) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
     defer Journal.release(t.lease)
-    if !(try complete_targets(state,t.ticket,ok,1,outcomes)).is_ok() {
+    if !(try complete_targets(state,t.ticket,ok,1,outcomes,image_reviewed)).is_ok() {
         let outcome = if ok { "succeeded" } else { "failed" }
         fail Problem { message: "action $outcome; history commit uncertain (${t.ticket}); check history-pending, do not retry Docker" }
     }
@@ -256,12 +260,12 @@ priv fn action_lease(dir: str, exclusive: i32) -> i32 needs { std.sys.Fs, Journa
     lease
 }
 
-priv fn complete(dir: str, ticket: str, ok: bool, claimed: i64) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
-    complete_targets(dir,ticket,ok,claimed,[])?
+priv fn complete(dir: str, ticket: str, ok: bool, claimed: i64, image_reviewed: bool = false) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+    complete_targets(dir,ticket,ok,claimed,[],image_reviewed)?
 }
 
 // Close the admission ticket and publish every outcome in one transaction.
-priv fn complete_targets(dir: str, ticket: str, ok: bool, claimed: i64, outcomes: Vec<TargetOutcome>) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+priv fn complete_targets(dir: str, ticket: str, ok: bool, claimed: i64, outcomes: Vec<TargetOutcome>, image_reviewed: bool = false) needs { std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
     let fd = history_lock(dir)?
     defer Journal.unlock(fd)
     let bad = history_error()
@@ -270,6 +274,11 @@ priv fn complete_targets(dir: str, ticket: str, ok: bool, claimed: i64, outcomes
     let _ = db.exec("BEGIN") ?? fail bad
     validate(mut db)?
     let e = reserved(mut db,ticket,claimed)?
+    if image_reviewed {
+        if !outcomes.is_empty() || !ok || claimed != 1 || e.action != "upload" || e.target != "archive" || (e.kind != "image-import" && e.kind != "remote-image-import") { fail bad }
+        e.kind = if is_remote(e.kind) { remote_kind("image-archive") } else { "image-archive" }
+        e.action = "check"
+    }
     e.ok = ok
     e.seconds = elapsed(e.at)
     let total = 1

@@ -8,3 +8,5 @@
 *.obj
 /hemodock
 __pycache__/
+/client_asset.blood
+/out/

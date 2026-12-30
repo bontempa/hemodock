@@ -1,0 +1,202 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct SharedVariable {
+    pub name: str
+    pub secret: bool = false
+    pub value: str = ""
+    pub note: str = ""
+    pub stacks: Vec<str> = []
+    pub all: bool = false
+    pub id: str = ""
+    pub changed: u64 = 0
+    pub revision: str = ""
+    /// Internal ownership of a temporary rename grant. Never accepted from input.
+    pub provisional: str = ""
+}
+
+@derive(std.Json)
+pub struct VariableStamp {
+    pub stack: str
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct VariableBook {
+    pub key: str
+    pub items: Vec<SharedVariable>
+    pub withdrawn: Vec<str>
+    pub deployed: Vec<VariableStamp>
+}
+
+priv fn variable_target(server: str, stack: str) -> str {
+    if server.is_empty() { stack.clone() } else { "$server/$stack" }
+}
+
+priv fn variable_stack(target: str) -> bool {
+    let pair = target.split("/")
+    if pair.len() == 1 { return valid_name(target,true) }
+    pair.len() == 2 && valid_name(pair[0],true) && valid_name(pair[1],true)
+}
+
+priv fn variable_key(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    for i in 0..name.len() { if !alnum(name.byte(i),false) && name.byte(i) != '_' { return false } }
+    true
+}
+
+priv fn variable_safe(name: str, secret: bool) -> bool {
+    if !variable_key(name) { return false }
+    let k = std.text.lower(name)
+    let blocked: Vec<str> = ["path","home","pwd","oldpwd","user","shell","shlvl","env","ifs","cdpath","tmpdir","tmp","temp","term","lang","localdomain","hostaliases","res_options","gconv_path","glibc_tunables","xdg_runtime_dir","node_options","rubyopt","rubylib","java_tool_options","_java_options","jlink_vm_options","httpoxy","netrc","editor","pager","makeflags","_","sslkeylogfile","bashopts","shellopts"]
+    if blocked.contains(k) || (secret && k.ends_with("_proxy")) { return false }
+    let prefixes: Vec<str> = ["ld_","dyld_","docker_","compose_","hemodock_","bash_","git_","ssh_","xdg_","python","perl","ssl_","openssl_","curl_","lc_","godebug","gomaxprocs","gotraceback","gocache","goenv","gopath","buildkit_","buildx_","kubeconfig","x509_","otel_","aws_","gnupg","http_user_agent"]
+    for prefix in prefixes { if k.starts_with(prefix) { return false } }
+    true
+}
+
+priv fn variable_length(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) < 128 || text.byte(i) >= 192 { n += 1 } }
+    n
+}
+
+priv fn variable_validate(items: Vec<SharedVariable>) fails { Problem } {
+    let bad = Problem { code: 400, message: "Invalid variable, stack or size limit exceeded." }
+    if items.len() > 256 { fail bad }
+    let total: u64 = 0
+    let used: Set<str> = Set.new()
+    let named: Set<str> = Set.new()
+    let ids: Vec<str> = []
+    for v in items {
+        if !variable_safe(v.name,v.secret) { fail Problem { code: 400, message: "Invalid or reserved variable name. Proxies must be plain." } }
+        if v.secret && v.all { fail Problem { code: 400, message: "Give secrets only to specific stacks." } }
+        if v.secret && variable_length(v.value) < 4 { fail Problem { code: 400, message: "Secrets need at least 4 characters so masking does not hide ordinary text." } }
+        total += v.value.len()
+        if v.id.is_empty() || ids.contains(v.id) || v.revision.is_empty() || total > 524288 || v.value.len() > 32768 || v.note.len() > 512 || v.stacks.len() > 128 || (v.all && !v.stacks.is_empty()) { fail bad }
+        ids.push(v.id.clone())
+        for i in 0..v.value.len() { if v.value.byte(i) == 0 { fail bad } }
+        let conflict = Problem { code: 409, message: "A stack cannot have two values for the same name." }
+        if used.contains("${v.name}:*") { fail conflict }
+        if v.all {
+            if named.contains(v.name) { fail conflict }
+            used.insert("${v.name}:*")
+        }
+        for target in v.stacks {
+            if !variable_stack(target) { fail bad }
+            let key = "${v.name}:$target"
+            if used.contains(key) { fail conflict }
+            named.insert(v.name.clone())
+            used.insert(key.clone())
+        }
+    }
+    if used.len() > 2048 { fail bad }
+}
+
+priv fn variable_read(state: str) -> VariableBook needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "Cannot read variables. Repair conf/variables.json first." }
+    let st = std.sys.Fs.lstat("$state/conf/variables.json") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return VariableBook { key: "", items: [], withdrawn: [], deployed: [] }
+        std.sys.IoError { .. } => fail bad
+    }
+    if st.kind != .File { fail bad }
+    let b = std.json.decode<VariableBook>(conf_read(state,"variables")?) ?? fail bad
+    if b.key.is_empty() || b.withdrawn.len() > 8192 || b.deployed.len() > 4096 { fail bad }
+    variable_validate(b.items) ?? fail bad
+    b
+}
+
+priv fn variable_lock(state: str, name: str = "variables") -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    private_dir("$state/conf")?
+    let bad = Problem { code: 409, message: "Variables are busy. Refresh and retry." }
+    let lock = std.sys.Fs.try_lock_path("$state/conf/$name.lock") ?? fail bad
+    move lock ?? fail bad
+}
+
+priv fn variable_write(state: str, b: VariableBook) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    variable_validate(b.items)?
+    let data = std.json.encode(b)
+    if data.len() > 4194304 || b.withdrawn.len() > 8192 || b.deployed.len() > 4096 { fail Problem { message: "Variable storage full." } }
+    conf_write(state,"variables",data)?
+}
+
+/// Rename tracks identities; a duplicate only needs each name to be covered.
+priv fn variable_only(b: VariableBook, stack: str, other: str, by_name: bool = false) -> Vec<SharedVariable> {
+    let found: Vec<SharedVariable> = []
+    let covered: Set<str> = Set.new()
+    if by_name { for v in b.items { if v.stacks.contains(other) { covered.insert(v.name.clone()) } } }
+    for v in b.items {
+        if v.stacks.contains(stack) && !v.stacks.contains(other) && !covered.contains(v.name) { found.push(v.clone()) }
+    }
+    found
+}
+
+/// Moves assignments between two names of the same stack. Repeating a step changes nothing.
+priv fn variable_follow(mut b: VariableBook, ids: Vec<str>, add: str, drop: str, revision: str) fails { Problem } {
+    for i in 0..b.items.len() {
+        let v = b.items[i].clone()
+        if !ids.contains(v.id) { continue }
+        let stacks: Vec<str> = []
+        for x in v.stacks { if x != drop && x != add { stacks.push(x.clone()) } }
+        if !add.is_empty() { stacks.push(add.clone()) }
+        let withdrawn: Vec<str> = []
+        for x in b.withdrawn { if x != "${v.name}:$add" { withdrawn.push(x.clone()) } }
+        if v.stacks.contains(drop) && !withdrawn.contains("${v.name}:$drop") { withdrawn.push("${v.name}:$drop") }
+        b.withdrawn = withdrawn.clone()
+        b.items[i].stacks = stacks.clone()
+        b.items[i].revision = revision.clone()
+    }
+    let deployed: Vec<VariableStamp> = []
+    for d in b.deployed { if d.stack != drop { deployed.push(d.clone()) } }
+    b.deployed = deployed.clone()
+    variable_validate(b.items)?
+}
+
+// Only undo grants still owned by this journal. An edit that removed a
+// provisional target (even if later re-added) or a deleted row wins.
+priv fn variable_rename(state: str, job: FileMove, step: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { Problem } {
+    if job.variables.is_empty() { return }
+    if job.token.is_empty() { fail Problem { message:"Check variable assignments from the older rename before recovering." } }
+    let remote = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+    let old = variable_target(remote,job.old)
+    let target = variable_target(remote,job.target)
+    let held = variable_lock(state)?
+    defer std.sys.Fs.Lock.release(move held)
+    let b = variable_read(state)?
+    let ids: Vec<str> = []
+    let marker = "${job.token}:$target"
+    for i in 0..b.items.len() {
+        let v = b.items[i].clone()
+        if !job.variables.contains(v.id) { continue }
+        if step == "grant" {
+            if !v.provisional.is_empty() || !v.stacks.contains(old) || v.stacks.contains(target) { fail file_changed() }
+            b.items[i].provisional = marker.clone()
+        } else if step == "restore" {
+            // Only a crash after commit can require restoring the old name.
+            if v.revision != job.token || !v.stacks.contains(target) { continue }
+            b.items[i].provisional = marker.clone()
+        } else {
+            if v.provisional != marker { continue }
+            b.items[i].provisional = ""
+        }
+        ids.push(v.id.clone())
+    }
+    if (step == "grant" || step == "commit") && ids.len() != job.variables.len() { fail file_changed() }
+    if ids.is_empty() { return }
+    if step == "grant" { variable_follow(mut b,ids,target,"",random_hex()?)? }
+    else if step == "commit" { variable_follow(mut b,ids,"",old,job.token)? }
+    else if step == "restore" { variable_follow(mut b,ids,old,"",random_hex()?)? }
+    else { variable_follow(mut b,ids,"",target,random_hex()?)? }
+    variable_write(state,b)?
+}
+
+priv fn variable_pairs(b: VariableBook, target: str) -> Vec<str> {
+    let pairs: Vec<str> = []
+    for v in b.items { if v.all || v.stacks.contains(target) { pairs.push("${v.name}=${v.value}") } }
+    pairs
+}
+
+priv fn variable_digest(b: VariableBook, target: str) -> str {
+    let text = std.json.encode(variable_pairs(b,target))
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(b.key),std.bytes.of_str("$target:$text")))
+}

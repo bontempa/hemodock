@@ -41,8 +41,9 @@ const UI_ALERTS: str = r##"<style>
     for (let i = 0; i < 50; i++) {
       await new Promise(r => setTimeout(r, 150));
       const j = (await api('/api/jobs')).find(x => x.id === job.id);
-      if (j?.state === 'failed') throw Error(j.output || 'Could not save.');
-      if (j?.state === 'ok') { stamp = null; return refresh(); }
+      const result=DockClient.run(112,{feature:'alerts',state:j?.state});
+      if (result.state === 'failed') throw Error(j?.output || result.error);
+      if (result.state === 'ok') { stamp = null; return refresh(); }
     }
     toast('Check the job for the final result.');
   }
@@ -63,43 +64,45 @@ const UI_ALERTS: str = r##"<style>
     ], run:v => save('channel',v)});
     inputs.name.readOnly = !!c;
     (inputs.kind.onchange = () => {
-      const email = inputs.kind.value==='email', fixed = ['telegram','pushover'].includes(inputs.kind.value);
-      for (const [k,show] of Object.entries({url:!fixed&&!email,recipient:fixed||email,token:!email&&!['slack','discord'].includes(inputs.kind.value),server:email,port:email,sender:email,user:email,password:email})) {
+      const visible=DockClient.run(49,{kind:'alert-channel',value:inputs.kind.value});
+      for (const [k,show] of Object.entries(visible)) {
         inputs[k].parentNode.hidden = !show;
         if (!show) inputs[k].value = '';
       }
     })();
   }
-  function rule(r = {}) {
-    const list = v => v.split(/[, ]+/).filter(Boolean);
-    const {inputs} = dialog({title:r.name ? 'Edit rule' : 'Add rule', fields:[
+  function rule(draft = {}) {
+    const {rule:r,editing,containers,stacks}=DockClient.run(115,draft);
+    const list = value => DockClient.run(49,{kind:'alert-names',value});
+    const {inputs} = dialog({title:editing ? 'Edit rule' : 'Add rule', fields:[
       {name:'name',label:'Name',value:r.name,required:true,help:'Use letters, numbers, dots, dashes or underscores.'},
-      {name:'enabled',label:'On',type:'checkbox',value:r.enabled ?? true},
+      {name:'enabled',label:'On',type:'checkbox',value:r.enabled},
       {name:'kind',label:'Watch for',type:'select',options:Object.entries(kinds),value:r.kind},
-      {name:'threshold',label:'Above (%)',type:'number',value:r.threshold ?? 90},
-      {name:'count',label:'Restarts',type:'number',value:r.count ?? 3},
-      {name:'minutes',label:'Within this many minutes',type:'number',value:r.minutes ?? 5},
-      {name:'containers',label:'Containers',value:r.containers?.join(', '),help:'Separate names with commas. Leave both lists blank for everything.'},
-      {name:'stacks',label:'Stacks',value:r.stacks?.join(', ')},
-      {name:'wait',label:'Wait before sending (seconds)',type:'number',value:r.wait ?? 0},
-      {name:'reminder',label:'Repeat after (minutes, 0 for never)',type:'number',value:r.reminder ?? 0},
-      {name:'clear',label:'Send an all-clear message',type:'checkbox',value:r.clear ?? true}
+      {name:'threshold',label:'Above (%)',type:'number',value:r.threshold},
+      {name:'count',label:'Restarts',type:'number',value:r.count},
+      {name:'minutes',label:'Within this many minutes',type:'number',value:r.minutes},
+      {name:'containers',label:'Containers',value:containers,help:'Separate names with commas. Leave both lists blank for everything.'},
+      {name:'stacks',label:'Stacks',value:stacks},
+      {name:'wait',label:'Wait before sending (seconds)',type:'number',value:r.wait},
+      {name:'reminder',label:'Repeat after (minutes, 0 for never)',type:'number',value:r.reminder},
+      {name:'clear',label:'Send an all-clear message',type:'checkbox',value:r.clear}
     ], run:v => save('rule',{...v,containers:list(v.containers),stacks:list(v.stacks)})});
-    inputs.name.readOnly = !!r.name;
+    inputs.name.readOnly = editing;
     (inputs.kind.onchange = () => {
-      const k = inputs.kind.value;
-      inputs.threshold.parentNode.hidden = !['cpu','memory','disk'].includes(k);
-      inputs.count.parentNode.hidden = inputs.minutes.parentNode.hidden = k !== 'restart';
+      const visible=DockClient.run(49,{kind:'alert-rule',value:inputs.kind.value});
+      inputs.threshold.parentNode.hidden = !visible.threshold;
+      inputs.count.parentNode.hidden = inputs.minutes.parentNode.hidden = !visible.restart;
       for (const input of [inputs.containers,inputs.stacks]) {
-        input.parentNode.hidden = ['docker','disk'].includes(k);
+        input.parentNode.hidden = !visible.target;
         if (input.parentNode.hidden) input.value = '';
       }
     })();
   }
   function mute() {
     dialog({title:'Mute alerts',fields:[{name:'minutes',label:'Minutes',type:'number',value:60,required:true}],run:v => {
-      if (v.minutes < 1) throw Error('Choose at least one minute.');
-      return save('mute',v.minutes);
+      const result=DockClient.run(111,{minutes:v.minutes});
+      if(result.error) throw Error(result.error);
+      return save('mute',result.minutes);
     }});
   }
   const remove = (what,x) => button('Remove', () => HD.confirm('Remove ' + what + '?', 'Remove ' + x.name + ' from alerts?', 'Remove', () => save('remove-' + what + '/' + x.name)));
@@ -107,33 +110,33 @@ const UI_ALERTS: str = r##"<style>
     try { await api(path + '/test/' + c.name, {}); refresh(); } catch(e) { toast(e.message,true); }
   }
   function draw(a) {
-    const edit = can('manage'), admin = edit && HD.data.level >= 5, muted = a.muted > Date.now()/1000;
+    const {edit,admin,muted,open,recent}=DockClient.run(110,{manage:can('manage'),level:HD.data.level,muted:a.muted,now:Date.now()/1000,incidents:a.incidents.map(({ended,sent})=>({ended,sent}))});
     head(root,'Alerts',muted ? 'Muted until ' + date(a.muted) : 'This machine', ...(!edit ? [] : [button(muted?'Unmute':'Mute', () => muted ? save('unmute').catch(e=>toast(e.message,true)) : mute())]));
     if (a.warning) root.append(el('p',a.warning,'hot'));
-    function incidents(open) {
-      const rows = a.incidents.filter(x => !x.ended === open && x.sent).reverse();
-      head(root,open?'Open incidents':'Recent incidents',String(rows.length));
-      root.append(table({rows,key:x=>JSON.stringify(x),empty:open?'No open incidents.':'No recent all-clears.',columns:[
+    function incidents(isOpen, indexes) {
+      const rows = indexes.map(i=>a.incidents[i]);
+      head(root,isOpen?'Open incidents':'Recent incidents',String(rows.length));
+      root.append(table({rows,key:x=>JSON.stringify(x),empty:isOpen?'No open incidents.':'No recent all-clears.',columns:[
         {title:'Target',get:x=>x.target},{title:'Issue',get:x=>kinds[x.kind]},{title:'Rule',get:x=>x.rule},
-        {title:open?'Since':'Cleared',get:x=>date(open?x.since:x.ended)}
+        {title:isOpen?'Since':'Cleared',get:x=>date(isOpen?x.since:x.ended)}
       ]}));
     }
-    incidents(true);
+    incidents(true,open);
     head(root,'Rules','',...(edit?[button('Add rule',()=>rule(),'primary')]:[]));
     root.append(table({rows:a.rules,empty:'Choose what should trigger a notification.',columns:[
-      {title:'Name',get:r=>r.name},{title:'Watch for',get:r=>kinds[r.kind]},{title:'Scope',get:r=>[...r.containers,...r.stacks].join(', ')||'Everything'},
+      {title:'Name',get:r=>r.name},{title:'Watch for',get:r=>kinds[r.kind]},{title:'Scope',get:r=>DockClient.run(113,{containers:r.containers,stacks:r.stacks})},
       {title:'Status',get:r=>r.enabled?'On':'Off'},...(edit?[{title:'',get:r=>tools(button('Edit',()=>rule(r)),remove('rule',r))}]:[])
     ]}));
     head(root,'Channels','All rules send to every channel.',...(admin?[button('Add channel',()=>channel())]:[]));
-    root.append(table({rows:a.channels,empty:'Add a channel to receive messages away from this page.',columns:[
+    root.append(table({rows:a.channels.map(c=>({...c,labels:DockClient.run(114,{kind:c.kind,url:c.url,token:c.token,recipient:c.recipient,waiting:c.waiting,outcome:c.outcome})})),empty:'Add a channel to receive messages away from this page.',columns:[
       {title:'Name',get:c=>c.name},{title:'Service',get:c=>channelKinds.find(x=>x[0]===c.kind)?.[1]},
-      {title:'Saved',get:c=>[c.url&&'URL',c.token&&(c.kind==='email'?'Password':'Token'),c.recipient&&'Recipient'].filter(Boolean).join(', ')},
-      {title:'Delivery',get:c=>c.waiting?`${c.waiting} waiting to deliver`:c.outcome||'Not tested'},...(admin?[{title:'',get:c=>tools(button('Send a test',()=>test(c)),button('Replace',()=>channel(c)),remove('channel',c))}]:[])
+      {title:'Saved',get:c=>c.labels.saved},
+      {title:'Delivery',get:c=>c.labels.delivery},...(admin?[{title:'',get:c=>tools(button('Send a test',()=>test(c)),button('Replace',()=>channel(c)),remove('channel',c))}]:[])
     ]}));
-    incidents(false);
+    incidents(false,recent);
     root.querySelectorAll('.records').forEach(n=>n.classList.add('alert-grid'));
   }
   HD.hooks.event.push((name,message)=>{if(name==='alert'){toast(message); if(root) refresh();}});
-  HD.addView({id:'alerts',title:'Alerts',path:'M4 17h16l-2-3V9a6 6 0 1 0-12 0v5z M10 20h4',render,leave});
+  HD.addView({id:'alerts',render,leave});
 })();
 </script>"##

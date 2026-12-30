@@ -1,0 +1,134 @@
+/// Presentation and non-secret form inputs only. Passwords, codes and key values stay in the host.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionAccountAccess {
+    pub level: u32 = 0
+    pub manage: bool = false
+    pub limited: bool = false
+    pub passwordless: bool = false
+    pub remote: bool = false
+}
+
+@derive(std.Json)
+struct SectionAccountMenu { pub people: bool, pub apps: bool, pub account: bool }
+
+priv fn section_account_menu(d: SectionAccountAccess) -> SectionAccountMenu {
+    SectionAccountMenu { people: !d.passwordless && d.level >= 5 && !d.limited && d.manage, apps: !d.limited, account: !d.passwordless }
+}
+
+const ACCOUNT_ROLES: [str; 5] = ["viewer", "operator", "manager", "shell", "administrator"]
+const ACCOUNT_HELP: [str; 5] = ["Can see stacks, logs and activity.", "Can also start, stop, restart and deploy existing stacks.", "Can also create, change and remove resources.", "Can also open a command line in containers.", "Can also manage accounts, servers and secrets."]
+
+@derive(std.Json)
+struct SectionAccountProfile { pub name: str, pub role: str, pub two_step: bool = false }
+
+@derive(std.Json)
+struct SectionAccountControls { pub emergency: bool, pub password: bool, pub setup: bool, pub code: bool, pub roles: Vec<str> }
+
+priv fn section_account_controls(d: SectionAccountProfile) -> SectionAccountControls {
+    let account = d.name != "admin"
+    let roles: Vec<str> = []
+    for role in ACCOUNT_ROLES {
+        roles.push(role.clone())
+        if role == d.role { break }
+    }
+    SectionAccountControls { emergency: !account, password: account, setup: account && !d.two_step, code: account && d.two_step,
+        roles: if roles.contains(d.role) { move roles } else { [] } }
+}
+
+@derive(std.Json)
+struct SectionAccountGuide { pub role: str, pub help: str }
+
+priv fn section_account_guide() -> Vec<SectionAccountGuide> {
+    let rows: Vec<SectionAccountGuide> = []
+    for i in 0..ACCOUNT_ROLES.len() { rows.push(SectionAccountGuide { role: ACCOUNT_ROLES[i].clone(), help: ACCOUNT_HELP[i].clone() }) }
+    rows
+}
+
+@derive(std.Json)
+struct SectionPersonDraft { pub existing: str = "", pub name: str = "", pub role: str, pub stacks: str }
+
+@derive(std.Json)
+struct SectionPersonRequest { pub action: str, pub name: str, pub role: str, pub stacks: Vec<str> }
+
+priv fn section_person_request(d: SectionPersonDraft) -> SectionPersonRequest {
+    let stacks: Vec<str> = []
+    if !d.stacks.is_empty() { for stack in d.stacks.split(",") { stacks.push(stack.trim().clone()) } }
+    let edit = !d.existing.is_empty()
+    SectionPersonRequest { action: if edit { "role" } else { "add" }, name: if edit { d.existing.clone() } else { d.name.clone() }, role: d.role.clone(), stacks: move stacks }
+}
+
+@derive(std.Json)
+struct SectionPersonRow { pub name: str, pub user: str = "", pub disabled: bool = false, pub two_step: bool = false, pub stacks: Vec<str> = [] }
+
+@derive(std.Json)
+struct SectionPersonAction { pub label: str, pub action: str, pub disabled: bool }
+
+@derive(std.Json)
+struct SectionPersonControls { pub title: str, pub scope: str, pub reset_password: bool, pub actions: Vec<SectionPersonAction> }
+
+priv fn section_person_controls(d: SectionPersonRow) -> SectionPersonControls {
+    let next = !d.disabled
+    let actions: Vec<SectionPersonAction> = []
+    actions.push(SectionPersonAction { label: if d.disabled { "Enable" } else { "Disable" }, action: "disable", disabled: next })
+    if d.two_step { actions.push(SectionPersonAction { label: "Reset two-step", action: "reset-two-step", disabled: next }) }
+    actions.push(SectionPersonAction { label: "Remove account", action: "remove", disabled: next })
+    SectionPersonControls { title: if d.disabled { "${d.name} · Disabled" } else { d.name.clone() },
+        scope: if d.stacks.is_empty() { "All" } else { std.text.join(d.stacks, ", ") }, reset_password: !d.user.is_empty() && d.name != d.user, actions: move actions }
+}
+
+@derive(std.Json)
+struct SectionAccountAuditRow { pub at: u64, pub person: str, pub address: str, pub action: str, pub target: str, pub outcome: str }
+
+@derive(std.Json)
+struct SectionAccountAudit { pub rows: Vec<SectionAccountAuditRow>, pub query: str }
+
+priv fn section_account_audit(d: SectionAccountAudit) -> Vec<u64> {
+    let query = std.text.lower(d.query)
+    let picked: Vec<u64> = []
+    for i in 0..d.rows.len() {
+        let j = d.rows.len() - 1 - i
+        let x = d.rows[j]
+        let fields = "${x.at} ${x.person} ${x.address} ${x.action} ${x.target} ${x.outcome} $i"
+        if std.text.lower(fields).contains(query) { picked.push(j) }
+        if picked.len() == 200 { break }
+    }
+    picked
+}
+
+@derive(std.Json)
+struct SectionRegistryAccess { pub readable: bool, pub write: bool, pub message: str }
+
+priv fn section_registry_access(d: SectionAccountAccess) -> SectionRegistryAccess {
+    let readable = !d.remote && d.manage
+    SectionRegistryAccess { readable, write: readable && d.level >= 5, message: if d.remote { "Switch to the local server to manage shared registry logins." } else if !d.manage { "Management access is required to view registry logins." } else { "" } }
+}
+
+@derive(std.Json)
+struct SectionRegistryDraft { pub existing: str = "", pub address: str = "" }
+
+@derive(std.Json)
+struct SectionRegistryIdentity { pub address: str, pub editing: bool, pub title: str }
+
+priv fn section_registry_identity(d: SectionRegistryDraft) -> SectionRegistryIdentity {
+    let editing = !d.existing.is_empty()
+    SectionRegistryIdentity { address: if editing { d.existing.clone() } else { d.address.clone() }, editing,
+        title: if editing { "Replace password · ${d.existing}" } else { "Add registry" } }
+}
+
+@derive(std.Json)
+struct SectionRegistryRow { pub user: str, pub result: str = "", pub tested: u64 = 0, pub password_set: bool = false }
+
+@derive(std.Json)
+struct SectionRegistryStatus { pub label: str, pub tested: bool, pub rejected: bool }
+
+priv fn section_registry_status(d: SectionRegistryRow) -> SectionRegistryStatus {
+    let password = if d.password_set { "Password set" } else { "No password" }
+    SectionRegistryStatus { label: "${d.user} · $password", tested: d.tested != 0, rejected: d.result == "rejected" }
+}
+
+@derive(std.Json)
+struct SectionRegistryEvent { pub event: str, pub kind: str = "", pub state: str = "" }
+
+priv fn section_registry_event(d: SectionRegistryEvent) -> bool { d.event == "job" && d.kind == "registry" && d.state != "running" }

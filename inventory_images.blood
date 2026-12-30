@@ -21,17 +21,17 @@ priv fn image_step(line: str, build: bool) -> str {
         let c = layer.byte(i)
         if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" }
     }
-    for step in ["Pulling fs layer","Waiting","Downloading","Verifying Checksum","Download complete","Extracting","Already exists","Pull complete"] {
+    for step in ["Pulling fs layer","Waiting","Downloading","Verifying Checksum","Download complete","Extracting","Already exists","Pull complete","Preparing","Pushing","Pushed","Layer already exists","Mounted from"] {
         if line.contains(step) { return "${layer[0..12]}: $step\n" }
     }
     ""
 }
 
-priv fn image_progress(socket: str, name: str, build: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
-    let args: Vec<str> = if build { ["build","-t",name.clone(),"-"] } else { ["pull","--",name.clone()] }
+priv fn image_progress(state: str, socket: str, name: str, build: bool, push: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
+    let args: Vec<str> = if build { ["build","-t",name.clone(),"-"] } else { [if push { "push" } else { "pull" },"--",name.clone()] }
     let body = if build { resource_input()? } else { "" }
     let bad = Problem { message:"Image operation failed. Check the image name, registry sign-in or build instructions." }
-    let cmd = command("docker",args,socket,0,"")
+    let cmd = docker_command(state,socket,args,0)?
     let options = std.sys.SpawnOptions { stdin:if build { .Pipe } else { .Null },stdout:.Capture,stderr:.MergeStdout,own_group:true,reset_sigpipe:false,detached:false }
     let .Ok(child) = try std.sys.spawn_io(cmd,options) else { fail bad }
     let c = move child
@@ -39,7 +39,8 @@ priv fn image_progress(socket: str, name: str, build: bool) needs { std.sys.Unix
     let sent:u64 = 0
     let pending = ""
     let last = ""
-    emit("Working on $name\n")
+    let denied = false
+    if push { emit("Sending ${image_destination(name)}\n") } else { emit("Working on $name\n") }
     while true {
         if std.sys.Clock.now() >= until { std.sys.IoChild.abort(move c); fail bad }
         if sent < body.len() {
@@ -51,6 +52,10 @@ priv fn image_progress(socket: str, name: str, build: bool) needs { std.sys.Unix
         let n = c.read_stdout_within(mut chunk,10000000) ?? continue
         if n == 0 { break }
         pending.push(std.text.from_utf8_lossy(chunk.view_of()))
+        if push {
+            let msg = std.text.lower(pending)
+            if msg.contains("denied") || msg.contains("unauthorized") || msg.contains("no basic auth") || msg.contains("authentication required") { denied = true }
+        }
         while !pending.is_empty() {
             let i = pending.find("\n") ?? break
             let step = image_step(pending[0..i],build)
@@ -60,5 +65,405 @@ priv fn image_progress(socket: str, name: str, build: bool) needs { std.sys.Unix
         if pending.len() > 8192 { pending = "" }
     }
     let status = std.sys.IoChild.wait(move c) ?? fail bad
+    if status != .Code(0) && denied { fail Problem { message:"Registry denied the push. Sign in under Registries and check write access to this repository." } }
     if status != .Code(0) || sent != body.len() { fail bad }
+}
+
+priv fn image_destination(ref: str) -> str {
+    let first = ref.split("/")[0].clone()
+    if !ref.contains("/") { return "docker.io/library/$ref" }
+    if first.contains(":") || first.contains(".") || first == "localhost" { return ref.clone() }
+    "docker.io/$ref"
+}
+
+priv fn image_save(s: Settings, refs: Vec<str>, fd: i32, web: bool, mut started: bool) needs { TransferIO, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message:"Could not export the selected images." }
+    let args: Vec<str> = ["save","--"]
+    for ref in refs { if !image_ref(ref) { fail bad }; args.push(ref.clone()) }
+    let cmd = docker_command(s.state,s.socket,args,0)?
+    cmd.stderr = .Null
+    let options = std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:false,detached:false }
+    let .Ok(child) = try std.sys.spawn_io(cmd,options) else { fail bad }
+    let c = move child
+    let until = std.sys.Clock.now()+3600*1000000000
+    let any = false
+    while true {
+        if std.sys.Clock.now() >= until { std.sys.IoChild.abort(move c); fail bad }
+        let bytes = std.bytes.Bytes.new()
+        let n = c.read_stdout_within(mut bytes,100000000) ?? continue
+        if n == 0 { break }
+        let sent = try {
+            if web {
+                if !started { started = true; transfer_head(fd,"image.tar",.None)? }
+                transfer_chunk(fd,bytes.view_of())?
+            } else { transfer_write(fd,bytes.view_of())? }
+        }
+        if !sent.is_ok() { std.sys.IoChild.abort(move c); fail bad }
+        any = true
+    }
+    let status = std.sys.IoChild.wait(move c) ?? fail bad
+    if status != .Code(0) || !any { fail bad }
+    if web { transfer_finish(fd)? }
+}
+
+pub struct TarEntry { pub offset: u64, pub size: u64 }
+
+priv fn image_invalid() -> Problem { Problem { code:400,message:"Damaged or unsupported archive. Choose an uncompressed docker save tar with tagged images." } }
+priv fn image_room_error() -> Problem { Problem { code:507,message:"Not enough space for the archive and unpacked image layers." } }
+
+priv fn image_octal(field: [u8]) -> u64 fails { Problem } {
+    let value:u64 = 0
+    let ended = false
+    for c in field {
+        if c == 0 || c == ' ' { ended = true; continue }
+        if ended || c < '0' || c > '7' { fail image_invalid() }
+        value = value*8 + (c-'0').to_u64()
+    }
+    value
+}
+
+/// Accept only ordinary, short tar names. Never extract a member or open its name.
+priv fn image_tar(fd: i32, length: u64) -> Map<str,TarEntry> needs { TransferIO } fails { Problem } {
+    let files: Map<str,TarEntry> = Map.new()
+    let bad = image_invalid()
+    let buf: [u8;512] = [0;512]
+    let off:u64 = 0
+    let zeros:u64 = 0
+    if length%512 != 0 { fail bad }
+    for count in 0..8192 {
+        if off == length && zeros >= 2 { return files }
+        if TransferIO.at(fd,off,mut buf) != 512 { fail bad }
+        off += 512
+        let sum:u64 = 0
+        for i in 0..512 { sum += buf[i].to_u64() }
+        if sum == 0 { zeros += 1; continue }
+        if zeros != 0 { fail bad }
+        for i in 148..156 { sum -= buf[i].to_u64() }
+        if sum+256 != image_octal(buf[148..156])? { fail bad }
+        let size = image_octal(buf[124..136])?
+        let n:u64 = 0
+        while n < 100 && buf[n] != 0 { n += 1 }
+        let name = std.text.from_utf8_lossy(buf[0..n])
+        if buf[345] != 0 || name.starts_with("/") || !image_ref(if name.ends_with("/") { name[0..name.len()-1].clone() } else { name.clone() }) { fail bad }
+        if buf[156] == '5' && size == 0 { continue }
+        if (buf[156] != '0' && buf[156] != 0) || name.ends_with("/") || files.contains_str(name) || size > length-off { fail bad }
+        files.insert(name,TarEntry { offset:off,size })
+        off += (size+511)/512*512
+    }
+    fail bad
+}
+
+priv fn image_text(fd: i32, entry: TarEntry) -> str needs { TransferIO } fails { Problem } {
+    let bad = image_invalid()
+    if entry.size == 0 || entry.size > 1048576 { fail bad }
+    let buf: [u8;16384] = [0;16384]
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < entry.size {
+        let n = TransferIO.at(fd,entry.offset+bytes.len(),mut buf)
+        if n <= 0 { fail bad }
+        bytes.push_bytes(buf[0..std.num.min(entry.size-bytes.len(),n.to_u64())])
+    }
+    let text = bytes.to_str() ?? fail bad
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    cursor.skip_value() ?? fail bad
+    if !cursor.at_end() { fail bad }
+    text
+}
+
+priv fn image_tag(ref: str) -> str fails { Problem } {
+    if !image_ref(ref) || ref.contains("@") || image_id(ref) { fail image_invalid() }
+    let parts = ref.split("/")
+    let tag = parts[parts.len()-1].split(":")
+    if tag.len() != 2 || tag[0].is_empty() || tag[1].is_empty() { fail image_invalid() }
+    let full = image_destination(ref)
+    if full.starts_with("index.docker.io/") { return "docker.io/${update_canonical(full[16..].clone())}" }
+    if full.starts_with("docker.io/") { return "docker.io/${update_canonical(full)}" }
+    full
+}
+
+/// Validate both tag sources: classic Docker uses manifest.json; containerd
+/// uses index.json. A mismatched or extra annotation must not bypass preview.
+priv fn image_index(fd: i32, files: Map<str,TarEntry>, layers: Vec<str>, mut tags: Map<str,str>) needs { TransferIO } fails { Problem } {
+    let bad = image_invalid()
+    let index = files.get("index.json") ?? return
+    let data = image_text(fd,index)?
+    let root = std.json.Cursor.new(std.bytes.of_str(data))
+    let top = resource_fields(root) ?? fail bad
+    for key in top.keys() {
+        if key != "manifests" && key != "schemaVersion" && key != "mediaType" && key != "annotations" { fail bad }
+    }
+    let rows = root.field("manifests") ?? fail bad
+    let seen: Vec<str> = []
+    while (rows.next_elem() ?? fail bad) is .Some(row) {
+        let fields = resource_fields(row) ?? fail bad
+        for key in fields.keys() {
+            if key != "annotations" && key != "mediaType" && key != "digest" && key != "size" && key != "platform" { fail bad }
+        }
+        let a = row.field("annotations") ?? fail bad
+        let _ = resource_fields(a) ?? fail bad
+        let ref = image_tag(a.str_or("io.containerd.image.name","") ?? fail bad)?
+        let short = a.str_or("org.opencontainers.image.ref.name","") ?? fail bad
+        let id = row.str_or("digest","") ?? fail bad
+        if !image_id(id) || !files.contains_str("blobs/sha256/${id[7..]}") || !tags.contains_str(ref) || seen.contains(ref) { fail bad }
+        if !short.is_empty() && short != ref && !ref.ends_with(":$short") { fail bad }
+        // Do not let an unverified descriptor stand in for a local image ID.
+        // Also require that every layer Docker might load was budgeted below.
+        let manifest = image_text(fd,files.get("blobs/sha256/${id[7..]}") ?? fail bad)?
+        if file_digest(manifest) != id[7..] { fail bad }
+        let descriptor = std.json.Cursor.new(std.bytes.of_str(manifest))
+        let cfg = descriptor.field("config") ?? fail bad
+        if (cfg.str_or("digest","") ?? fail bad) != (tags.lookup_str(ref) ?? fail bad) { fail bad }
+        let blobs = descriptor.field("layers") ?? fail bad
+        while (blobs.next_elem() ?? fail bad) is .Some(blob) {
+            let digest = blob.str_or("digest","") ?? fail bad
+            if !image_id(digest) || !layers.contains("blobs/sha256/${digest[7..]}") { fail bad }
+        }
+        seen.push(ref.clone())
+        tags.insert(ref,id)
+    }
+    if seen.len() != tags.len() { fail bad }
+}
+
+priv struct ImageIdentities { pub descriptors: Map<str,str>, pub configs: Map<str,str> }
+
+priv fn image_manifest(fd: i32, length: u64, capacity: u64) -> ImageIdentities needs { TransferIO } fails { Problem } {
+    let bad = image_invalid()
+    let files = image_tar(fd,length)?
+    let data = image_text(fd,files.get("manifest.json") ?? fail bad)?
+    let rows = std.json.Cursor.new(std.bytes.of_str(data))
+    let tags: Map<str,str> = Map.new()
+    let layers: Vec<str> = []
+    let remaining = capacity
+    let count:u64 = 0
+    while (rows.next_elem() ?? fail bad) is .Some(row) {
+        count += 1
+        if count > 128 { fail bad }
+        let fields = resource_fields(row) ?? fail bad
+        for key in fields.keys() {
+            if key != "Config" && key != "RepoTags" && key != "Layers" && key != "LayerSources" && key != "Parent" { fail bad }
+        }
+        let config = row.str_or("Config","") ?? fail bad
+        let text = image_text(fd,files.get(config) ?? fail bad)?
+        let id = "sha256:${file_digest(text)}"
+        let names = strings(row,"RepoTags") ?? fail bad
+        if names.is_empty() { fail bad }
+        for name in names {
+            let ref = image_tag(name)?
+            if tags.len() >= 128 || tags.contains_str(ref) { fail bad }
+            tags.insert(ref,id.clone())
+        }
+        for layer in strings(row,"Layers") ?? fail bad {
+            if layers.contains(layer) { continue }
+            if layers.len() >= 2048 { fail bad }
+            layers.push(layer.clone())
+            let entry = files.get(layer) ?? fail bad
+            let magic: [u8;4] = [0;4]
+            if entry.size < 4 || TransferIO.at(fd,entry.offset,mut magic) != 4 { fail bad }
+            let expanded = entry.size
+            if magic[0] == 31 && magic[1] == 139 {
+                let size = transfer_inflated(fd,entry.offset,entry.size,remaining)
+                if size == -2 { fail image_room_error() }
+                if size < 0 { fail bad }
+                expanded = size.to_u64()
+            } else if entry.size%512 != 0 || (magic[0] == 40 && magic[1] == 181) { fail bad }
+            if expanded > remaining { fail image_room_error() }
+            remaining -= expanded
+        }
+    }
+    if tags.len() == 0 { fail bad }
+    let configs = tags.clone()
+    image_index(fd,files,layers,mut tags)?
+    ImageIdentities { descriptors:tags,configs }
+}
+
+priv fn image_capacity(s: Settings, temp: i32, held: u64, length: u64) -> u64 needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Problem } {
+    let disk:i32 = -1
+    if (std.sys.Env.var("HEMODOCK_REMOTE") ?? "").is_empty() {
+        let info = engine(s.socket,"/info",false) ?? fail Problem { message:"Docker is unavailable." }
+        let dir = std.json.Cursor.new(info).str_or("DockerRootDir","") ?? ""
+        if dir.starts_with("/") { disk = transfer_local(dir,2) }
+    }
+    defer transfer_close(disk)
+    let dest = if disk >= 0 { disk } else { temp }
+    let total = TransferIO.space(dest,0)
+    let free = TransferIO.space(dest,1)
+    if !room(total,free,held,length) { fail image_room_error() }
+    std.num.min(1099511627776,free-held-length-std.num.min(1073741824,total/20))
+}
+
+priv fn image_tags(socket: str) -> Map<str,str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message:"Could not check local image tags." }
+    let data = engine(socket,"/images/json?all=1",false) ?? fail bad
+    let rows = std.json.Cursor.new(data)
+    let current: Map<str,str> = Map.new()
+    while (rows.next_elem() ?? fail bad) is .Some(row) {
+        let id = row.str_or("Id","") ?? fail bad
+        for name in strings(row,"RepoTags") ?? fail bad {
+            // Docker can include immutable digest references in RepoTags.
+            // Only a name accepted by the manifest reader can collide here.
+            let key = image_tag(name) ?? continue
+            current.insert(key,id.clone())
+        }
+    }
+    current
+}
+
+@derive(std.Json)
+pub struct ImageChanges { pub created: Vec<str> = [], pub moved: Vec<str> = [], pub unchanged: Vec<str> = [] }
+
+priv fn image_changes(before: Map<str,str>, after: Map<str,str>, refs: Vec<str>) -> ImageChanges fails { Problem } {
+    let report = ImageChanges {}
+    for ref in refs {
+        let id = after.lookup_str(ref) ?? fail Problem { message:"Docker did not load every tag. Check Images before retrying." }
+        let old = before.lookup_str(ref) ?? ""
+        if old.is_empty() { report.created.push(ref.clone()) }
+        else if old != id { report.moved.push(ref.clone()) }
+        else { report.unchanged.push(ref.clone()) }
+    }
+    report
+}
+
+@derive(std.Json)
+pub struct ImageMove { pub tag: str, pub old: str, pub incoming: str }
+
+@derive(std.Json)
+pub struct ImageReview {
+    pub error: str
+    pub confirmation: str
+    pub tags: Vec<str>
+    pub moves: Vec<ImageMove>
+    pub already_loaded: bool = false
+}
+
+// Engines identify an image by either the validated OCI descriptor or its
+// config digest. Compare like identities without accepting an unverified alias.
+priv fn image_comparable(before: Map<str,str>, archive: ImageIdentities) -> Map<str,str> {
+    let comparable = archive.descriptors.clone()
+    for tag in archive.descriptors.keys() {
+        let config = archive.configs.lookup_str(tag) ?? continue
+        if before.lookup_str(tag) == .Some(config.clone()) { comparable.insert(tag.clone(),config.clone()) }
+    }
+    comparable
+}
+
+/// Bind the second POST to these exact bytes as well as the selected engine
+/// and the old/new ID of every tag. Fixed-size reads keep the digest bounded.
+priv fn image_archive_stamp(file: i32, length: u64) -> str needs { TransferIO } fails { Problem } {
+    let buf: [u8;65536] = [0;65536]
+    let off:u64 = 0
+    let stamp = "image-import-v1:$length"
+    while off < length {
+        let n = TransferIO.at(file,off,mut buf)
+        if n <= 0 || n.to_u64() != std.num.min(65536,length-off) { fail image_invalid() }
+        let block = std.enc.hex_str(std.crypto.sha256(buf[0..n.to_u64()]))
+        stamp = file_digest("$stamp:$block")
+        off += n.to_u64()
+    }
+    stamp
+}
+
+priv fn image_review(before: Map<str,str>, tags: Map<str,str>, archive: str, server: str, prior: str) -> ImageReview {
+    let names = tags.keys()
+    names.sort_by { a,b => a.cmp(b) }
+    let rows: Vec<ImageMove> = []
+    let moves: Vec<ImageMove> = []
+    for tag in names {
+        let old = before.lookup_str(tag) ?? ""
+        let incoming = tags.lookup_str(tag) ?? ""
+        let row = ImageMove { tag:tag.clone(),old:old.clone(),incoming:incoming.clone() }
+        if !old.is_empty() && old != incoming { moves.push(row.clone()) }
+        rows.push(row)
+    }
+    let bound: Vec<str> = [archive.clone(),server.clone(),std.json.encode(rows)]
+    let confirmation = file_digest(std.json.encode(bound))
+    let error = if prior.is_empty() { "Review the local tags that will move." } else { "The archive or local tags changed. Review the new plan before importing." }
+    ImageReview { error,confirmation,tags:names,moves }
+}
+
+priv fn image_receive(s: Settings, source: i32, length: u64, held: u64, expect: bool, web: bool, choice: str, mut review: str, mut loaded: bool) -> str needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let root = transfer_dir(s.state)
+    defer transfer_close(root)
+    let temp = transfer_subdir(root,"transfer",true)
+    if temp < 0 { fail transfer_error() }
+    defer transfer_close(temp)
+    if !room(TransferIO.space(temp,0),TransferIO.space(temp,1),held,length) { fail image_room_error() }
+    let file = transfer_temp(temp)
+    if file < 0 { fail transfer_error() }
+    defer transfer_close(file)
+    transfer_upload(source,file,length,expect)?
+    let capacity = image_capacity(s,temp,held,length)?
+    let identities = image_manifest(file,length,capacity)?
+    let lock = std.sys.Fs.try_lock_path("${s.state}/image-import.lock") ?? fail transfer_error()
+    let guard = move lock ?? fail Problem { code:409,message:"Another image import is running." }
+    defer std.sys.Fs.Lock.release(move guard)
+    let archive = if web { image_archive_stamp(file,length)? } else { "" }
+    let before = image_tags(s.socket)?
+    let tags = image_comparable(before,identities)
+    let plan = image_changes(before,tags,tags.keys())?
+    if web && plan.unchanged.len() == tags.len() {
+        let names = tags.keys()
+        names.sort_by { a,b => a.cmp(b) }
+        review = std.json.encode(ImageReview { error:"These image tags are already loaded. Nothing was imported.",confirmation:"",tags:names,moves:[],already_loaded:true })
+        fail Problem { code:409,message:"These image tags are already loaded." }
+    }
+    if web && (!plan.moved.is_empty() || !choice.is_empty()) {
+        let pending = image_review(before,tags,archive,std.sys.Env.var("HEMODOCK_REMOTE") ?? "",choice)
+        if pending.confirmation != choice {
+            review = std.json.encode(pending)
+            fail Problem { code:409,message:"Review the image import again." }
+        }
+    } else if !web && choice != "--replace" && !plan.moved.is_empty() {
+        fail Problem { code:409,message:"Tags: ${std.text.join(tags.keys(),", ")}. These local tags may move to another image: ${std.text.join(plan.moved,", ")}. Confirm replacement or use --replace." }
+    }
+    let cmd = docker_command(s.state,s.socket,["load","--quiet","--input","/proc/${TransferIO.parent()}/fd/$file"],3600*1000000000)?
+    cmd.stderr = .Null
+    cmd.stdout = .Null
+    let bad = Problem { message:"Docker could not load the archive. Check its format, disk space and local tags before retrying." }
+    let result = std.sys.Process.run_status(cmd) ?? fail bad
+    if result.timed_out || result.status != .Code(0) { fail bad }
+    loaded = true
+    let changes = image_changes(before,image_tags(s.socket)?,tags.keys())?
+    let text = std.json.encode(changes)
+    text
+}
+
+priv fn image_file(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, Journal } fails { Problem, Usage } {
+    let a = s.rest.clone()
+    let usage = Usage { message:"image export REF... FILE | image import FILE [--replace]" }
+    if a[0] == "export" {
+        if a.len() < 3 || a.len() > 130 { fail usage }
+        let path = a[a.len()-1].clone()
+        let parts = path.split("/")
+        let name = parts[parts.len()-1].clone()
+        if name.is_empty() { fail usage }
+        let parent = if path == name { "." } else { path[0..path.len()-name.len()].clone() }
+        let dir = transfer_local(parent,1)
+        if dir < 0 { fail transfer_error() }
+        defer transfer_close(dir)
+        let file = transfer_temp(dir)
+        if file < 0 { fail transfer_error() }
+        defer transfer_close(file)
+        let started = false
+        image_save(s,a[1..a.len()-1].to_vec(),file,false,mut started)?
+        if transfer_publish(file,dir,name) != 0 { fail Problem { message:"Could not create export. Choose a new filename." } }
+        return
+    }
+    let replace = a.len() == 3 && a[2] == "--replace"
+    if a.len() != 2 && !replace { fail usage }
+    let file = transfer_local(a[1],0)
+    if file < 0 { fail Problem { message:"Cannot open image archive." } }
+    defer transfer_close(file)
+    let length = TransferIO.size(file)
+    if length <= 0 { fail image_invalid() }
+    let turn = begin_turn(s.state,"image-import",if replace { "replace" } else { "archive" },"upload")?
+    let review = ""
+    let loaded = false
+    let result = try image_receive(s,file,length.to_u64(),0,false,false,if replace { "--replace" } else { "" },mut review,mut loaded)
+    if loaded && !result.is_ok() {
+        Journal.release(turn.lease)
+        fail Problem { message:IMAGE_UNCERTAIN }
+    }
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+    if result is .Ok(body) { emit("$body\n") }
 }

@@ -79,7 +79,7 @@ priv fn service_drift(rows: Vec<Record>, name: str, hashes: Map<str,str>) -> str
 }
 
 priv fn drift_local_path(path: str) -> bool {
-    path.starts_with("/") && !path.contains(":") && !path.contains("\\") && valid_target(path)
+    path.starts_with("/") && path.len() <= 4096 && !path.contains(":") && !path.contains("\\") && valid_target(path)
 }
 
 priv fn drift_file(path: str) -> bool needs { std.sys.Fs } {
@@ -88,16 +88,20 @@ priv fn drift_file(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && st.len <= 1048576
 }
 
-// Use the public editor's strict YAML subset: no include, extends or label_file.
-// Service env_file paths must be static, within the project and bounded regular files.
+// Do not let an unattended hash check fetch imports. Stacks with include or an external
+// extends file can still use the editor's explicit validation; they are unverified here.
+// Non-Compose side files that Compose reads must be local, bounded regular files.
 priv fn drift_config(path: str, dir: str) -> bool needs { std.sys.Fs } {
     if !drift_file(path) || path.ends_with(".git") || path.contains(".git#") { return false }
     let text = (std.sys.Fs.read_regular_bounded(path,1048576) ?? return false).to_str() ?? return false
-    let inputs: Vec<str> = []
-    file_envs(dir,text,mut inputs,true) ?? return false
-    for name in inputs {
-        let resolved = file_path(dir,name) ?? return false
-        if !drift_file(resolved) { return false }
+    let refs = file_refs(path,dir,text) ?? return false
+    for r in refs {
+        if r.compose { return false }
+        if r.kind != "env_file" && r.kind != "label_file" { continue }
+        if r.expr.contains("$") { return false }
+        let input = ref_absolute(dir,r.name) ?? return false
+        if r.optional && !(std.sys.Fs.exists(input) ?? true) { continue }
+        if !drift_file(input) { return false }
     }
     true
 }
@@ -122,9 +126,9 @@ priv fn hash_args(group: Stack, env: Vec<str>) -> Option<Vec<str>> needs { std.s
     .Some(args)
 }
 
-priv fn run_drift_hash(s: Settings, args: Vec<str>, dir: str, until: u64) -> Option<Map<str,str>> needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn run_drift_hash(s: Settings, args: Vec<str>, dir: str, until: u64) -> Option<Map<str,str>> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Clock.now() >= until { return .None }
-    let cmd = command("docker",args,s.socket,0,"")
+    let cmd = docker_command(s.state,s.socket,args,0) ?? return .None
     cmd.cwd = dir.clone()
     cmd.stderr = .Null
     let options = std.sys.SpawnOptions { stdin:.Null, stdout:.Capture, stderr:.Null, own_group:true, reset_sigpipe:false }
@@ -151,17 +155,13 @@ priv fn check_compose_drift(s: Settings) -> Map<str,DriftCheck> needs { std.sys.
         if out.len() >= DRIFT_PROJECTS || std.sys.Clock.now() >= until { break }
         if group.drift != .Some("unknown") || group.deploy_blocked.is_some() { continue }
         let env: Vec<str> = []
-        let comparable = for row in rows {
+        let comparable = false
+        for row in rows {
             if !belongs(row,group.name) { continue }
-            if valid_name(row.summary.service ?? "",false) && hash_label(row.config_hash) {
-                env = env_files(row)
-                break true
-            }
-        } else { false }
+            env = env_files(row)
+            if valid_name(row.summary.service ?? "",false) && hash_label(row.config_hash) { comparable = true; break }
+        }
         if !comparable { continue }
-        // These fallback paths are not present in the container labels. Don't pass an
-        // unverified list to Compose when no explicit --env-file would override it.
-        if env.is_empty() && (std.sys.Env.var_non_empty("COMPOSE_ENV_FILES")).is_some() { continue }
         let args = hash_args(group,env) ?? continue
         let deadline = std.num.min(until,std.sys.Clock.now() + DRIFT_PROJECT_NS)
         let hashes = run_drift_hash(s,args,group.directory ?? "",deadline)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Build with Blood 0.0.28 and embed the browser WebAssembly client in the native binary. Source builds require zlib development files.
+- Optional [standalone passkeys](docs/passkeys.md) use the system `openssl` command. Enrollment still requires the token or an admitted LAN session, and Docker editing remains opt-in.
+- Review Docker image import conflicts and recorded file, Compose and registry changes before applying them. The standalone updater can report receipt and hold status without contacting Docker.
+- Install the [native helper image](README.md#local-helper-image) on the selected daemon for volume browsing and opt-in terminal cancellation. The helper is packaged separately for Linux amd64 and arm64, uses no Python at runtime, and is never provisioned by the app. Source builds of the helpers require libarchive development files.
+
 ## 0.3.2
 
 - Publish Linux amd64 and arm64 container images from the tested native release binaries. The image starts in token mode without Docker Engine access by default.

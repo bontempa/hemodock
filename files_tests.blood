@@ -12,7 +12,7 @@ test "file selectors are project-specific and never paths" {
 
 test "file environment discovery considers only service env_file paths" {
     let files: Vec<str> = []
-    file_envs("/demo",r##"services:
+    for ref in file_refs("compose.yaml","",r##"services:
   web:
     image: test
     env_file:
@@ -24,26 +24,26 @@ test "file environment discovery considers only service env_file paths" {
     image: test
 x-example:
   env_file: ignored.env
-"##,mut files,true)?
+"##)? { files.push(ref.name.clone()) }
     assert files == ["web.env","config/more.env","db.env"]
-    assert !(try file_envs("/demo","services: {db: {env_file: ../private}}",mut files,true)).is_ok()
+    assert file_refs("compose.yaml","","services: {db: {env_file: ../private}}")?[0].name == "../private"
 }
 test "aliases and merge sequences respect explicit and first-map precedence" {
     let files: Vec<str> = []
-    file_envs("/demo",r##"x-path: &path one.env
+    for ref in file_refs("compose.yaml","",r##"x-path: &path one.env
 x-first: &one {env_file: [*path]}
 x-second: &two {env_file: two.env}
 x-merge: &both {<<: [*one, *two]}
 services:
   a: *both
   b: {<<: *two, env_file: explicit.env}
-"##,mut files,true)?
+"##)? { files.push(ref.name.clone()) }
     assert files == ["one.env","explicit.env"]
-    for feature in ["extends","label_file","env_file"] {
+    for feature in ["label_file","env_file"] {
         let source = "x-default: &base {$feature: ../outside}\nservices: {a: {<<: *base}}"
-        assert !(try file_envs("/demo",source,mut files,true)).is_ok()
+        assert file_refs("compose.yaml","",source)?[0].name == "../outside"
     }
-    assert !(try file_envs("/demo","x-base: &b {include: out}\n<<: *b\nservices: {}",mut files,true)).is_ok()
+    assert file_refs("compose.yaml","","x-base: &b {include: ../out}\n<<: *b\nservices: {}")?[0].name == "../out"
 }
 
 test "fixed deploy diagnoses never copy values from Docker" {
@@ -54,4 +54,31 @@ test "fixed deploy diagnoses never copy values from Docker" {
         assert reason.contains("Deployment failed for service web.") && reason.contains(expected[i]) && !reason.contains("PRIVATE_TOKEN")
     }
     assert !file_reason("Take down","<bad>","unknown failure").contains("<bad>")
+}
+
+test "include paths, extended files and label lists retain their own bases" {
+    let edges = file_refs("sub/main.yaml","part",r##"include:
+  - path: [a/one.yaml, a/two.yaml]
+    project_directory: here
+    env_file: custom.env
+services:
+  app:
+    extends: {file: ../base.yaml, service: common}
+    label_file: [labels, other]
+"##)?
+    assert edges[0].name == "part/a/one.yaml" && edges[1].base == "part/here"
+    assert edges[2].name == "part/here/custom.env" && edges[3].name == "base.yaml"
+    assert edges[4].name == "part/labels" && edges[5].name == "part/other"
+    for value in ["https://example.invalid/a","oci://repo","git@host:path","~/file"] {
+        assert !(try ref_path("",value)).is_ok()
+    }
+}
+
+test "unrelated edits preserve opaque GPU and other device requests" {
+    let inspect = std.json.Cursor.new(std.bytes.of_str(r##"{"Config":{"Labels":{}},"NetworkSettings":{},"HostConfig":{"DeviceRequests":[{"Driver":"custom","Count":-1,"Capabilities":[["gpu"]],"Options":{"level":"fast"}},{"Count":2,"Capabilities":[["other"]]}]}}"##))
+    let edit = std.json.Cursor.new(std.bytes.of_str(r##"{"HostConfig":{"Memory":1234}}"##))
+    let body = revised_config(inspect,edit)?
+    let before = resource_fields(inspect.field("HostConfig")?)?
+    let after = resource_fields(std.json.Cursor.new(std.bytes.of_str(body)).field("HostConfig")?)?
+    assert before.lookup_str("DeviceRequests") == after.lookup_str("DeviceRequests")
 }

@@ -1,0 +1,130 @@
+namespace hemodock
+
+pub struct VariablesState {}
+
+
+priv fn variable_bad() -> Problem { Problem { message: "Check the variable name, stacks and value.", code: 400 } }
+
+priv fn variable_old(b: VariableBook, v: SharedVariable, op: str, web: bool) -> Option<u64> fails { Problem } {
+    let found: Option<u64> = .None
+    for i in 0..b.items.len() {
+        let x = b.items[i].clone()
+        if x.name != v.name { continue }
+        if web && v.id != x.id { continue }
+        if !web && op == "set" && x.stacks != v.stacks { continue }
+        if op == "take" && !x.stacks.contains(v.stacks[0]) { continue }
+        if found is .Some(_) { fail Problem { message: "Choose the specific variable on the Variables page." } }
+        found = .Some(i)
+    }
+    if found is .None && (op != "set" || !v.id.is_empty()) { fail Problem { message: "Variable not found.", code: 404 } }
+    found
+}
+
+priv fn variable_edit(mut b: VariableBook, op: str, v: SharedVariable, admin: bool, web: bool) needs { std.sys.Random, std.sys.Clock } fails { Problem } {
+    let denied = Problem { code: 403, message: "Only an administrator can change a secret." }
+    if !variable_key(v.name) { fail variable_bad() }
+    if v.secret && !admin { fail denied }
+    let next = v.clone()
+    next.provisional = ""
+    let where = variable_old(b,v,op,web)?
+    if where is .Some(i) {
+        let old = b.items[i].clone()
+        if old.secret && !admin { fail denied }
+        if web && old.revision != v.revision { fail Problem { code: 409, message: "Variable changed. Reload and try again." } }
+        if op == "take" || op == "give" {
+            next = old.clone()
+            if old.all { fail variable_bad() }
+            if op == "give" { next.stacks.push(v.stacks[0].clone()) }
+            else {
+                next.stacks = []
+                for target in old.stacks { if target != v.stacks[0] { next.stacks.push(target.clone()) } }
+            }
+        } else if op == "set" {
+            if old.secret != next.secret { fail Problem { code: 409, message: "Remove the old variable before changing its type." } }
+            if web && old.secret && next.value.is_empty() { next.value = old.value.clone() }
+        }
+        next.provisional = ""
+        for target in next.stacks {
+            if old.provisional.ends_with(":$target") { next.provisional = old.provisional.clone() }
+        }
+        next.id = old.id.clone()
+        next.changed = old.changed
+        if next.value != old.value { next.changed = wall_seconds() }
+        let targets = old.stacks.clone()
+        if old.all { targets.push("*") }
+        for target in targets {
+            if op != "remove" && (next.all || next.stacks.contains(target)) { continue }
+            let key = "${old.name}:$target"
+            if !b.withdrawn.contains(key) { b.withdrawn.push(key.clone()) }
+        }
+        next.revision = random_hex()?
+        if op == "remove" { let _ = b.items.try_remove(i) }
+        else { b.items[i] = next.clone() }
+    } else {
+        next.id = random_hex()?
+        next.revision = random_hex()?
+        next.changed = wall_seconds()
+        b.items.push(next.clone())
+    }
+    variable_validate(b.items)?
+}
+
+priv fn variable_save(state: str, op: str, v: SharedVariable, admin: bool, web: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    // Exclude live renames, not deployment digest updates or readers.
+    let moving = variable_lock(state,"variables-move")?
+    defer std.sys.Fs.Lock.release(move moving)
+    let held = variable_lock(state)?
+    defer std.sys.Fs.Lock.release(move held)
+    let book = variable_read(state)?
+    if book.key.is_empty() { book.key = random_hex()? }
+    variable_edit(mut book,op,v,admin,web)?
+    variable_write(state,book)?
+}
+
+priv fn route_variables(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    if !req.who.stacks.is_empty() { return refuse(404,"not found") }
+    if !req.server.is_empty() { return refuse(409,"Manage all servers' variables from this machine.") }
+    if !req.post && parts.len() == 3 { return park_read(mut s,req,"variables","","","",.None)? }
+    if !req.post || parts.len() != 4 || (parts[3] != "set" && parts[3] != "remove") { return refuse(404,"not found") }
+    let v = std.json.decode<SharedVariable>(body) ?? fail variable_bad()
+    let admin = may(s,req,ADMIN)
+    let b = variable_read(s.settings.state)?
+    variable_edit(mut b,parts[3],v,admin,true)?
+    start_job(mut s,JobSpec { kind: "variable", target: v.name.clone(), action: parts[3].clone(), by: req.who.name.clone(), peer: req.peer.clone(), server: req.server.clone(), args: ["variable",parts[3].clone(),v.name.clone(),if admin { "--admin-input" } else { "--plain-input" }], input: body.clone() })?
+}
+
+priv fn tick_variables(mut _s: Server, _now: u64) {}
+priv fn done_variables(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) {}
+
+priv fn command_variables(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let a = s.rest.clone()
+    if a.len() == 1 && a[0] == "list" { emit(variable_list(s)?); emit("\n"); return }
+    let bad = Usage { message: "Use variable list, set NAME [--secret] [--stack STACK]..., give NAME STACK, take NAME STACK or remove NAME." }
+    if a.len() < 2 || !variable_key(a[1]) { fail bad }
+    let op = a[0].clone()
+    let v = SharedVariable { name: a[1].clone() }
+    let web = a.len() == 3 && (a[2] == "--admin-input" || a[2] == "--plain-input")
+    if web {
+        if op != "set" && op != "remove" { fail bad }
+        v = std.json.decode<SharedVariable>(file_stdin()?) ?? fail variable_bad()
+        if v.name != a[1] { fail bad }
+    } else if op == "set" {
+        let i: u64 = 2
+        while i < a.len() {
+            if a[i] == "--secret" { v.secret = true }
+            else if a[i] == "--stack" && i+1 < a.len() { i += 1; v.stacks.push(a[i].clone()) }
+            else if a[i] == "--note" && i+1 < a.len() { i += 1; v.note = a[i].clone() }
+            else { fail bad }
+            i += 1
+        }
+        v.all = v.stacks.is_empty() && !v.secret
+        v.value = file_stdin()?
+    } else if (op == "give" || op == "take") && a.len() == 3 && variable_stack(a[2]) { v.stacks.push(a[2].clone()) }
+    else if op != "remove" || a.len() != 2 { fail bad }
+    let turn = begin_turn(s.state,"variable",v.name,op)?
+    let result = try variable_save(s.state,op,v,!web || a[2] == "--admin-input",web)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+    emit("Variable settings saved.\n")
+}

@@ -1,0 +1,140 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct VariableList {
+    pub items: Vec<SharedVariable>
+    pub stale: Vec<str>
+    pub warnings: Vec<str>
+}
+
+priv fn variable_collisions(b: VariableBook, stack: str, args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let applies = false
+    for v in b.items { if v.all || v.stacks.contains(stack) { applies = true; break } }
+    if !applies { return [] }
+    let paths: Vec<str> = []
+    let warnings: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i-1] == "--project-directory" { paths.push("${args[i]}/.env") }
+        if args[i-1] == "--env-file" { paths.push(args[i].clone()) }
+    }
+    let names: Vec<str> = []
+    for path in paths {
+        let data = std.sys.Fs.read_regular_bounded(path,1048576) ?? continue
+        for line in std.text.from_utf8_lossy(data.view_of()).lines() {
+            let key = line[0..line.find("=") ?? continue].trim().clone()
+            if key.starts_with("export ") { key = key[7..].trim().clone() }
+            if variable_key(key) { names.push(key.clone()) }
+        }
+    }
+    for v in b.items {
+        if !v.all && !v.stacks.contains(stack) { continue }
+        if names.contains(v.name) { warnings.push("$stack: ${v.name} overrides an environment file.") }
+        if std.sys.Env.var(v.name) is .Some(_) { warnings.push("$stack: ${v.name} overrides the service environment.") }
+    }
+    warnings
+}
+
+priv fn variable_list(s: Settings) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let b = variable_read(s.state)?
+    let view = VariableList { items: [], stale: [], warnings: [] }
+    let targets: Vec<str> = []
+    for v in b.items {
+        let item = v.clone()
+        item.provisional = ""
+        if item.secret { item.value = "" }
+        view.items.push(item.clone())
+        for target in v.stacks { if !targets.contains(target) { targets.push(target.clone()) } }
+        if v.all && std.sys.Env.var(v.name) is .Some(_) { view.warnings.push("${v.name} overrides the service environment.") }
+    }
+    for d in b.deployed {
+        if d.digest != variable_digest(b,d.stack) { view.stale.push(d.stack.clone()) }
+        if !targets.contains(d.stack) { targets.push(d.stack.clone()) }
+    }
+    if b.items.is_empty() { return std.json.encode(view) }
+    let rows = records(s.socket) ?? []
+    for row in rows {
+        let name = row.summary.stack ?? continue
+        if valid_name(name,true) && !targets.contains(name) { targets.push(name.clone()) }
+    }
+    for target in targets {
+        if target.contains("/") { continue }
+        let args: Vec<str> = []
+        for row in rows {
+            if !belongs(row,target) { continue }
+            args.push("--project-directory"); args.push(row.directory.clone())
+            for path in env_files(row) { args.push("--env-file"); args.push(path.clone()) }
+            break
+        }
+        if args.is_empty() {
+            let root = file_root(s) ?? continue
+            args.push("--project-directory"); args.push("$root/$target")
+        }
+        for warning in variable_collisions(b,target,args) { view.warnings.push(warning.clone()) }
+    }
+    std.json.encode(view)
+}
+
+// --variables cannot distinguish ${X} from ${X:-}, nor tell which nested
+// defaults are active. Ask the installed Compose to interpolate privately.
+priv fn variable_missing(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for line in text.lines() {
+        let plain = std.text.join(line.split("\\\""),"\"")
+        let name = ""
+        if (try plain.find("The \"")) is .Ok(i) {
+            let rest = plain[i+5..].clone()
+            if (try rest.find("\" variable is not set.")) is .Ok(j) { name = rest[0..j].clone() }
+        }
+        if (try plain.find("required variable ")) is .Ok(i) {
+            let rest = plain[i+18..].clone()
+            if (try rest.find(" is missing a value")) is .Ok(j) { name = rest[0..j].clone() }
+        }
+        if variable_key(name) && !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn variable_check(state: str, socket: str, args: Vec<str>, legacy: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let b = variable_read(state)?
+    let stack = variable_target(std.sys.Env.var("HEMODOCK_REMOTE") ?? "",args[2])
+    let check = args.clone()
+    check.push("config"); check.push("--quiet")
+    let cmd = docker_command(state,socket,check,30000000000)?
+    let bad = Problem { message: "Cannot check Compose variables." }
+    let r = std.sys.Process.run_status(cmd) ?? fail bad
+    if r.timed_out { fail bad }
+    for msg in variable_collisions(b,stack,args) { std.sys.Stdio.eprintln("Warning: $msg") }
+    let names = variable_missing(r.stdout)
+    if names.is_empty() { return }
+    let known = legacy
+    for d in b.deployed { if d.stack == stack { known = true } }
+    let strict = !known || r.status != .Code(0)
+    for name in names {
+        if b.withdrawn.contains("$name:$stack") || b.withdrawn.contains("$name:*") { strict = true }
+    }
+    let message = "Missing Compose variables: ${std.text.join(names,", ")}."
+    if strict { fail Problem { code: 422, message } }
+    std.sys.Stdio.eprintln("Warning: $message Compose will use empty text.")
+}
+
+priv fn variable_stamp(state: str, stack: str, before: VariableBook) needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { Problem } {
+    let target = variable_target(std.sys.Env.var("HEMODOCK_REMOTE") ?? "",stack)
+    let held = variable_lock(state)?
+    defer std.sys.Fs.Lock.release(move held)
+    let b = variable_read(state)?
+    if b.key.is_empty() { b.key = random_hex()? }
+    let snapshot = before.clone()
+    snapshot.key = b.key.clone()
+    let next: Vec<VariableStamp> = []
+    for d in b.deployed { if d.stack != target { next.push(d.clone()) } }
+    next.push(VariableStamp { stack: target.clone(), digest: variable_digest(snapshot,target) })
+    b.deployed = next.clone()
+    variable_write(state,b)?
+}
+
+// Docker has already committed its changes. Never roll it back on a bookkeeping error.
+priv fn variable_record(state: str, stack: str, before: VariableBook) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    if !(try variable_stamp(state,stack,before)).is_ok() {
+        std.sys.Stdio.eprintln("Deployed, but could not record the variable comparison. Check the variables settings.")
+    }
+}

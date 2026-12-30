@@ -1,0 +1,55 @@
+namespace hemodock_update
+
+pub extern service ReceiptRead {
+    fn open(path: [u8]) -> i32 = "hdu_status_open";
+    fn next(mut name: [u8], mut pending: i32) -> i32 = "hdu_status_next";
+    fn line(mut data: [u8]) -> i32 = "hdu_status_line";
+}
+
+@derive(std.Json)
+priv struct ReceiptStatus { name: str, status: str }
+
+@derive(std.Json)
+priv struct ReceiptStatusList { pending: bool, receipts: Vec<ReceiptStatus> }
+
+priv fn read_receipt() -> str needs { ReceiptRead } fails { Fault } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let started = false
+    let completed = false
+    loop {
+        let data = buf.slice_mut(0, buf.len())
+        let count = ReceiptRead.line(mut data)
+        if count == -1 { fail Fault { reason: "receipt read failed" } }
+        if count == 0 { return if completed { "completed" } else { "incomplete" } }
+        if count < 0 || completed { return "incomplete" }
+        let text = buf.to_str_range(0, count.to_u64()) ?? return "incomplete"
+        let row = std.json.decode<Receipt>(text) ?? return "incomplete"
+        if row.event.is_empty() { return "incomplete" }
+        if !started {
+            if !row.target.is_empty() || (row.event != "dry-run" && row.event != "apply") { return "incomplete" }
+            started = true
+        } else if row.event == "completed" {
+            if !row.target.is_empty() || !row.old.is_empty() || !row.candidate.is_empty() || !row.digest.is_empty() { return "incomplete" }
+            completed = true
+        }
+    }
+}
+
+pub fn receipt_status(path: str) -> str needs { ReceiptRead } fails { Fault } {
+    let pending = ReceiptRead.open(std.bytes.of_str(path))
+    if pending < 0 { fail Fault { reason: "state directory unsafe, missing or locked" } }
+    let receipts: Vec<ReceiptStatus> = []
+    let buf = std.bytes.Bytes.zeroed(256)
+    loop {
+        let current = 0
+        let data = buf.slice_mut(0, buf.len())
+        let count = ReceiptRead.next(mut data, mut current)
+        if count < 0 { fail Fault { reason: "receipt enumeration failed" } }
+        if count == 0 { break }
+        let name = buf.to_str_range(0, count.to_u64()) ?? fail Fault { reason: "invalid receipt name" }
+        let status = if current != 0 { "pending" } else { read_receipt()? }
+        receipts.push(ReceiptStatus { name, status })
+    }
+    std.sort.sort_by_key(mut receipts, |row: ReceiptStatus| { row.name.clone() })
+    std.json.encode(ReceiptStatusList { pending: pending != 0, receipts })
+}

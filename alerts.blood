@@ -182,7 +182,7 @@ priv fn command_alerts(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.P
     if a == "list" && n == 1 { emit("${alert_view(s.state,book,AlertsState {})?}\n"); return }
     if a == "test" && n == 2 {
         let input = std.json.encode(alert_test(book,s.rest[1])?)
-        let _ = automation_pipe(task_command(TaskSpec { kind: "alerts", args: ["--state",s.state.clone(),"alert","send"] })?,input)?
+        let _ = automation_pipe(task_command(s.state,TaskSpec { kind: "alerts", args: ["--state",s.state.clone(),"alert","send"] })?,input)?
         emit("Test sent.\n")
         return
     }

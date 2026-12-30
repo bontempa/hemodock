@@ -1,0 +1,297 @@
+/// Standalone container editor, action reviews, and recovery projections.
+namespace hemodock_client
+
+@derive(std.Json)
+struct DockControlField {
+    pub name: str
+    pub label: str
+    pub type: str = "text"
+    pub help: str = ""
+    pub value: std.json.Value = .Null
+    pub required: bool = false
+    pub placeholder: str = ""
+    pub rows: u64 = 0
+    pub options: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+struct DockDialog {
+    pub title: str = ""
+    pub note: str = ""
+    pub accept: str = "Save"
+    pub danger: bool = false
+    pub wide: bool = false
+    pub fields: Vec<DockControlField> = []
+}
+
+priv fn dock_options(values: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for value in values { out.push(.Str(value.clone())) }
+    out
+}
+
+priv fn dock_option(id:str, label:str) -> std.json.Value {
+    let pair: Vec<str> = [id.clone(),label.clone()]
+    std.json.decode<std.json.Value>(std.json.encode(pair)) ?? .Null
+}
+
+@derive(std.Json)
+struct DockEdit {
+    pub name: str = ""
+    pub config: std.json.Value = .Null
+    pub id: str = ""
+    pub running: bool = false
+    pub missing: bool = false
+    pub gpu: bool = false
+    pub draft: std.json.Value = .Null
+    pub current: bool = true
+}
+
+struct DockConfigField { pub key: str, pub label: str, pub kind: str = "text", pub help: str = "", pub host: bool = false, pub empty: str = "{}", pub scale: f64 = 1.0 }
+
+priv fn dock_config_fields() -> Vec<DockConfigField> {
+    [DockConfigField { key:"Image",label:"Image",help:"Use a local image, or pull it first." },
+     DockConfigField { key:"NetworkMode",label:"Network",host:true,help:"Network name, bridge, none or host. Changing it replaces all connections." },
+     DockConfigField { key:"RestartPolicy",label:"Restart",kind:"select",host:true },
+     DockConfigField { key:"Cmd",label:"Command",kind:"lines",help:"One argument per line, starting with the program." },
+     DockConfigField { key:"Entrypoint",label:"Entrypoint",kind:"lines",help:"One argument per line." },
+     DockConfigField { key:"Env",label:"Environment",kind:"lines",help:"One NAME=value per line. Values are private." },
+     DockConfigField { key:"Binds",label:"Volumes and bind mounts",kind:"lines",host:true,help:"One per line: volume:/data or /host/path:/data:ro." },
+     DockConfigField { key:"CapAdd",label:"Add capabilities",kind:"lines",host:true,help:"One per line." },
+     DockConfigField { key:"CapDrop",label:"Drop capabilities",kind:"lines",host:true,help:"One per line." },
+     DockConfigField { key:"Labels",label:"Labels",kind:"json",help:"Example: {\"team\":\"home\"}" },
+     DockConfigField { key:"PortBindings",label:"Published ports",kind:"json",host:true,help:"Example: {\"80/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"8080\"}]}" },
+     DockConfigField { key:"Mounts",label:"Additional mounts",kind:"json",host:true,empty:"[]",help:"Example: [{\"Type\":\"volume\",\"Source\":\"photos\",\"Target\":\"/data\"}]" },
+     DockConfigField { key:"Devices",label:"Devices",kind:"json",host:true,empty:"[]",help:"Example: [{\"PathOnHost\":\"/dev/video0\",\"PathInContainer\":\"/dev/video0\",\"CgroupPermissions\":\"rwm\"}]" },
+     DockConfigField { key:"Healthcheck",label:"Health check",kind:"json",empty:"{\"Test\":[\"NONE\"]}",help:"Example: {\"Test\":[\"CMD\",\"true\"],\"Interval\":30000000000}. Times are in nanoseconds." },
+     DockConfigField { key:"User",label:"User" }, DockConfigField { key:"WorkingDir",label:"Working folder" },
+     DockConfigField { key:"Memory",label:"Memory limit (MiB)",kind:"scaled",host:true,scale:1048576.0,help:"0 means no limit." },
+     DockConfigField { key:"NanoCpus",label:"CPU limit (cores)",kind:"scaled",host:true,scale:1000000000.0,help:"0 means no limit." },
+     DockConfigField { key:"Privileged",label:"Privileged",kind:"checkbox",host:true,help:"Grants broad access to this machine." }]
+}
+
+priv fn dock_original(f: DockConfigField, cfg: std.json.Cursor) -> std.json.Value {
+    let root = if f.host { cfg.field("HostConfig") ?? cfg } else { cfg }
+    let row = root.field(f.key) ?? std.json.Cursor.new(b"null")
+    if f.kind == "checkbox" { return .Bool(row.as_bool() ?? false) }
+    let text = match f.kind {
+        "select" => {
+            let policy = (row.field("Name") ?? row).as_str() ?? ""
+            if policy.is_empty() { "no" } else { policy }
+        },
+        "lines" => std.text.join(row.decode<Vec<str>>() ?? [], "\n"),
+        "json" => {
+            let value = row.decode<std.json.Value>() ?? .Null
+            if value is .Null { "" } else { std.json.encode_pretty(value) }
+        },
+        "scaled" => {
+            let n = (row.decode<f64>() ?? 0.0) / f.scale
+            if n >= 0.0 && n <= 9007199254740991.0 && n == n.to_u64().to_f64() { std.json.encode(n.to_u64()) } else { std.json.encode(n) }
+        },
+        _ => row.as_str() ?? "",
+    }
+    .Str(text)
+}
+
+priv fn dock_edit_form(d: DockEdit) -> DockDialog {
+    let editing = !d.id.is_empty()
+    let fields: Vec<DockControlField> = []
+    if editing && d.missing {
+        fields.push(DockControlField { name:"keepDefaults", type:"checkbox", required:true,
+            label:"Keep the current settings, including old image defaults", help:"The original image is no longer available locally. Check the command, environment and other settings before continuing." })
+    }
+    if editing && !d.running { fields.push(DockControlField { name:"start", type:"checkbox", label:"Start after saving" }) }
+    if !editing { fields.push(DockControlField { name:"name",label:"Container name",value:.Str(d.name.clone()),required:true }) }
+    let data = std.bytes.of_str(std.json.encode(d.config))
+    let cfg = std.json.Cursor.new(data)
+    for f in dock_config_fields() {
+        let kind = match f.kind { "lines" | "json" => "textarea", "scaled" => "text", _ => f.kind.clone() }
+        let options = if f.kind == "select" { dock_options(["no","always","unless-stopped","on-failure"]) } else { [] }
+        let value = dock_original(f, cfg)
+        fields.push(DockControlField { name:f.key.clone(),label:f.label.clone(), type:kind,help:f.help.clone(),value,required:f.key=="Image",options })
+        if f.key == "Image" && d.gpu {
+            let gpu_options: Vec<std.json.Value> = []
+            if editing { gpu_options.push(dock_option("keep","Keep current requests")) }
+            for pair in [["none","None"],["all","All"],["count","Count"],["ids","Device IDs"]] { gpu_options.push(dock_option(pair[0],pair[1])) }
+            fields.push(DockControlField { name:"gpu",label:"GPUs",type:"select",options:gpu_options,value:.Str(if editing { "keep" } else { "none" }) })
+            fields.push(DockControlField { name:"gpuValue",label:"GPU count or IDs",help:"Enter a count or comma-separated device IDs. Changing GPUs replaces all device requests." })
+        }
+    }
+    let name = d.name
+    let note = if d.running { "The replacement must pass its health check or stay running for 10 seconds." } else { "The replacement stays stopped unless you choose to start it." }
+    DockDialog { title:if editing { "Edit and recreate $name" } else { "New container" }, wide:true, fields,
+        note:if editing { "$note Files outside mounts are lost. Changing the image replaces its inherited defaults." } else { "The container will start immediately." },
+        accept:if editing { "Replace container" } else { "Create and start" }, danger:editing }
+}
+
+priv fn dock_number(text: str) -> Option<f64> {
+    let s = std.text.trim(text)
+    if s.is_empty() { return .Some(0.0) }
+    let lower = std.text.ascii_lower_str(s)
+    let radix: u8 = if lower.starts_with("0x") { 16u8 } else if lower.starts_with("0o") { 8u8 } else if lower.starts_with("0b") { 2u8 } else { 0u8 }
+    if radix != 0u8 {
+        let n = std.num.parse_u64_radix(s[2..],radix) ?? return .None
+        return .Some(n.to_f64())
+    }
+    let raw = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if raw.is_empty() { return .None }
+    // JSON numbers give us a bounded float parser; normalize familiar decimal inputs.
+    let neg = raw.starts_with("-")
+    let mag = if neg { raw[1..].clone() } else { raw.clone() }
+    let at = mag.find("e") ?? mag.find("E") ?? mag.len()
+    let body = mag[0..at].clone()
+    let exp = mag[at..].clone()
+    let i = 0u64
+    while i+1 < body.len() && body.byte(i) == 48u8 && body.byte(i+1) >= 48u8 && body.byte(i+1) <= 57u8 { i += 1 }
+    let mantissa = body[i..].clone()
+    if mantissa.is_empty() || mantissa == "." { return .None }
+    let sign = if neg { "-" } else { "" }
+    let prefix = if mantissa.starts_with(".") { "0" } else { "" }
+    let suffix = if mantissa.ends_with(".") { "0" } else { "" }
+    let n = std.json.decode<f64>("$sign$prefix$mantissa$suffix$exp") ?? return .None
+    .Some(n)
+}
+
+priv fn dock_edit_request(d: DockEdit) -> str {
+    if !d.current { return section_error("This Docker target has changed. Open the editor again.") }
+    let editing = !d.id.is_empty()
+    let config_data = std.bytes.of_str(std.json.encode(d.config))
+    let draft_data = std.bytes.of_str(std.json.encode(d.draft))
+    let cfg = std.json.Cursor.new(config_data)
+    let draft = std.json.Cursor.new(draft_data)
+    let keep = (draft.field("keepDefaults") ?? draft).as_bool() ?? false
+    let start = (draft.field("start") ?? draft).as_bool() ?? false
+    if editing && d.missing && !keep { return section_error("Confirm that you want to keep the current settings.") }
+    let name = if editing { d.name.clone() } else { (draft.field("name") ?? draft).as_str() ?? "" }
+    if name.is_empty() { return section_error("Enter a container name.") }
+    let config: Vec<str> = []
+    let host: Vec<str> = []
+    for f in dock_config_fields() {
+        let row = draft.field(f.key) ?? continue
+        let old = dock_original(f, cfg)
+        let encoded = if f.kind == "checkbox" {
+            let checked = row.as_bool() ?? return section_error("Check ${f.label}.")
+            if old is .Bool(value) && checked == value { continue }
+            std.json.encode(checked)
+        } else {
+            let text = row.as_str() ?? return section_error("Check ${f.label}.")
+            if f.key == "Image" && text.is_empty() { return section_error("Enter an image.") }
+            if old is .Str(value) && text == value { continue }
+            match f.kind {
+                "select" => "{\"Name\":${std.json.encode(text)}}",
+                "lines" => std.json.encode(if text.is_empty() { [] } else { text.split("\n") }),
+                "json" => {
+                    let raw = if text.is_empty() { f.empty.clone() } else { text.clone() }
+                    let value = std.json.decode<std.json.Value>(raw) ?? return section_error("Check the JSON in ${f.label}.")
+                    if f.key == "PortBindings" {
+                        // ExposedPorts mirrors the validated object keys, including an empty object.
+                        let .Object { keys, values:_ } = value else { return section_error("Check the JSON in ${f.label}.") }
+                        let ports: Vec<str> = []
+                        for i in 0..keys.len() { ports.push("${std.json.encode(keys[i])}:{}") }
+                        config.push("\"ExposedPorts\":{${std.text.join(ports, ",")}}")
+                    }
+                    std.json.encode(value)
+                },
+                "scaled" => {
+                    let n = dock_number(text) ?? return section_error("Check ${f.label}")
+                    let units = n*f.scale
+                    if !(units >= -0.5 && units <= 9007199254740991.0) { return section_error("Check ${f.label}") }
+                    let lower = if units < 0.0 { 0u64 } else { units.to_u64() }
+                    let rounded = if units - lower.to_f64() >= 0.5 { lower+1 } else { lower }
+                    std.json.encode(rounded)
+                },
+                _ => std.json.encode(text),
+            }
+        }
+        let pair = "${std.json.encode(f.key)}:$encoded"
+        if f.host { host.push(pair) } else { config.push(pair) }
+    }
+    if d.gpu {
+        let mode = (draft.field("gpu") ?? draft).as_str() ?? (if editing { "keep" } else { "none" })
+        let arg = (draft.field("gpuValue") ?? draft).as_str() ?? ""
+        let ids: Vec<str> = []
+        let count = 0i64
+        match mode {
+            "count" => {
+                let n = dock_number(arg) ?? 0.0
+                if !(n >= 1.0 && n <= 1024.0) || n != n.to_i64().to_f64() { return section_error("Enter a GPU count from 1 to 1024.") }
+                count = n.to_i64()
+            },
+            "ids" => for entry in arg.split(",") {
+                let id = std.text.trim(entry)
+                if id.is_empty() || ids.contains(id) { return section_error("Enter distinct GPU IDs.") }
+                ids.push(id.clone())
+            },
+            "all" => count = -1,
+            "none" | "keep" => {},
+            _ => return section_error("Choose a GPU mode."),
+        }
+        if mode != "keep" && (mode != "none" || editing) {
+            let requests = if mode == "none" { "[]" } else { "[{\"Count\":$count,\"DeviceIDs\":${std.json.encode(ids)},\"Capabilities\":[[\"gpu\"]]}]" }
+            host.push("\"DeviceRequests\":$requests")
+        }
+    }
+    if !host.is_empty() { config.push("\"HostConfig\":{${std.text.join(host, ",")}}") }
+    if config.is_empty() { return section_error("Change a setting first.") }
+    let action = if editing { "recreate" } else { "create" }
+    section_request("/api/control/$action", "{\"name\":${std.json.encode(name)},\"id\":${std.json.encode(d.id)},\"start\":${std.json.encode(start)},\"keepDefaults\":${std.json.encode(keep)},\"config\":{${std.text.join(config, ",")}}}")
+}
+
+@derive(std.Json)
+struct DockAction { pub id: str, pub label: str, pub target: str = "", pub options: Vec<str> = [], pub danger: bool = false, pub form: DockDialog = DockDialog {} }
+
+@derive(std.Json)
+struct DockControls { pub name: str, pub state: str = "", pub stack: str = "", pub act: bool = false, pub manage: bool = false }
+
+@derive(std.Json)
+struct DockControlsView { pub note: str, pub actions: Vec<DockAction> }
+
+priv fn dock_control_buttons(d: DockControls) -> DockControlsView {
+    let name = d.name
+    let actions: Vec<DockAction> = []
+    if d.act && d.state == "paused" { actions.push(DockAction { id:"unpause",label:"Unpause" }) }
+    if d.act && d.state == "running" {
+        actions.push(DockAction { id:"pause",label:"Pause" })
+        actions.push(DockAction { id:"kill",label:"Send signal",form:DockDialog { title:"Send signal to $name",note:"Some signals immediately stop the container.",accept:"Send",danger:true,
+            fields:[DockControlField { name:"value",label:"Signal",value:.Str("SIGTERM"),required:true }] } })
+    }
+    if !d.manage { return DockControlsView { note:"Editing requires management access.", actions } }
+    let stack = d.stack
+    if stack.is_empty() { actions.push(DockAction { id:"edit",label:"Edit and recreate" }) }
+    actions.push(DockAction { id:"rename",label:"Rename",form:DockDialog { title:"Rename $name",fields:[DockControlField { name:"value",label:"New name",required:true }] } })
+    actions.push(DockAction { id:"rm",label:"Remove",danger:true,form:DockDialog { title:"Remove $name?",accept:"Remove",danger:true,
+        note:"Files inside the container will be lost. Named volumes are kept.",fields:[DockControlField { name:"force",label:"Force removal even if running",type:"checkbox" }, DockControlField { name:"volumes",label:"Also delete anonymous volumes and their data",type:"checkbox" }] } })
+    DockControlsView { note:if stack.is_empty() { "" } else { "Use the stack editor for $stack." }, actions }
+}
+
+priv fn dock_recoveries(names: Vec<str>) -> Vec<DockAction> {
+    let actions: Vec<DockAction> = []
+    for name in names {
+        actions.push(DockAction { id:"recover",label:"Recover $name",target:name.clone(),form:DockDialog {
+            title:"Recover $name?",accept:"Recover",danger:true,
+            note:"Restore the original container and remove the unfinished replacement. A completed replacement is kept if the original was already removed." } })
+    }
+    actions
+}
+
+@derive(std.Json)
+struct DockControlAction { pub action: str, pub name: str, pub value: str = "", pub force: bool = false, pub volumes: bool = false, pub current: bool = true }
+
+priv fn dock_control_action(d: DockControlAction) -> str {
+    if !d.current { return section_error("This Docker target has changed. Review the action again.") }
+    let more = match d.action {
+        "pause" | "unpause" | "recover" => "",
+        "kill" | "rename" => ",\"value\":${std.json.encode(d.value)}",
+        "rm" => ",\"force\":${std.json.encode(d.force)},\"volumes\":${std.json.encode(d.volumes)}",
+        _ => return section_error("Unknown container action."),
+    }
+    section_request("/api/control/${d.action}", "{\"name\":${std.json.encode(d.name)}$more}")
+}
+
+priv fn dock_bulk_form(names: Vec<str>, manage: bool) -> DockDialog {
+    let opts: Vec<std.json.Value> = [dock_option("start","Start"),dock_option("stop","Stop"),dock_option("restart","Restart")]
+    if manage { opts.push(dock_option("rm","Remove stopped containers")) }
+    let fields: Vec<DockControlField> = [DockControlField { name:"action",label:"Action",type:"select",options:opts }]
+    for i in 0..names.len() { fields.push(DockControlField { name:"n$i",label:names[i].clone(),type:"checkbox" }) }
+    DockDialog { title:"Manage several containers",accept:"Review",fields }
+}

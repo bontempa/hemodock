@@ -1,0 +1,170 @@
+/// Server list and SSH trust choices. The host owns the network and dialog lifetime.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionServerNames { pub names: Vec<str>, pub selected: str }
+
+priv fn section_server_names(d: SectionServerNames) -> Vec<str> {
+    let names = d.names.clone()
+    if !d.selected.is_empty() && !names.contains(d.selected) { names.push(d.selected.clone()) }
+    names
+}
+
+@derive(std.Json)
+struct SectionRemoteDraft {
+    pub name: str
+    pub host: str
+    pub user: str
+    pub port: u64
+    pub key: str
+    pub socket: str
+    pub enabled: bool
+    pub fingerprint: str = ""
+}
+
+@derive(std.Json)
+struct SectionTrust { pub draft: SectionRemoteDraft, pub fingerprint: str, pub previous: Option<str> = .None }
+
+@derive(std.Json)
+struct SectionServerReview {
+    pub title: str
+    pub note: str
+    pub danger: bool
+    pub action: str
+    pub request: SectionRemoteDraft
+}
+
+priv fn section_server_review(d: SectionTrust) -> SectionServerReview {
+    let changed = match d.previous { .Some(old) => old != d.fingerprint, .None => false }
+    let request = d.draft.clone()
+    request.fingerprint = d.fingerprint.clone()
+    SectionServerReview { title: if changed { "SSH host key changed" } else { "Verify the SSH host key" },
+        note: "Check this fingerprint with the owner of ${request.host} before trusting it. If it does not match, cancel.",
+        danger: changed, action: if d.previous.is_some() { "edit" } else { "add" }, request: move request }
+}
+
+@derive(std.Json)
+struct SectionServerLeave { pub selected: str, pub name: str, pub action: str, pub enabled: bool = false }
+
+priv fn section_server_leave(d: SectionServerLeave) -> bool {
+    d.selected == d.name && (d.action == "remove" || !d.enabled)
+}
+
+@derive(std.Json)
+struct SectionContainerState { pub state: str }
+
+@derive(std.Json)
+struct SectionUsage { pub cpu: Vec<f64>, pub memory: Vec<f64> }
+
+@derive(std.Json)
+struct SectionLocal {
+    pub usage: Vec<SectionUsage>
+    pub containers: Vec<SectionContainerState>
+    pub docker: str = ""
+    pub cores: u64 = 0
+    pub memory: u64 = 0
+    pub level: u64 = 0
+    pub manage_allowed: bool = false
+}
+
+@derive(std.Json)
+struct SectionLocalCard {
+    pub name: str = ""
+    pub status: str = "Connected"
+    pub docker: str
+    pub containers: u64
+    pub running: u64
+    pub cores: u64
+    pub memory: u64
+    pub cpu: f64
+    pub used: f64
+    pub may_add: bool
+}
+
+priv fn section_local_card(d: SectionLocal) -> SectionLocalCard {
+    let running = 0u64
+    for c in d.containers { if c.state == "running" { running += 1 } }
+    let cpu = 0.0
+    let used = 0.0
+    for u in d.usage {
+        if !u.cpu.is_empty() { cpu += u.cpu[u.cpu.len() - 1] }
+        if !u.memory.is_empty() { used += u.memory[u.memory.len() - 1] }
+    }
+    SectionLocalCard { docker: d.docker.clone(), containers: d.containers.len(), running, cores: d.cores,
+        memory: d.memory, cpu, used, may_add: d.level >= 5 && d.manage_allowed }
+}
+
+@derive(std.Json)
+struct SectionServerStatus { pub name: str, pub status: str, pub selected: str, pub config: bool }
+
+@derive(std.Json)
+struct SectionServerControls { pub open: bool, pub configure: bool, pub tone: str }
+
+priv fn section_server_controls(d: SectionServerStatus) -> SectionServerControls {
+    SectionServerControls { open: d.status == "Connected" && d.selected != d.name, configure: d.config,
+        tone: match d.status { "Connected" => "ok", "Off" | "Connecting" => "dim", _ => "hot" } }
+}
+
+@derive(std.Json)
+struct SectionServerScan {
+    pub name: str
+    pub host: str
+    pub user: str
+    pub port: f64
+    pub key: str
+    pub socket: str
+    pub enabled: bool
+}
+
+@derive(std.Json)
+struct SectionServerEditorInput { pub config: Option<SectionServerScan> = .None, pub scan: Option<SectionServerScan> = .None }
+
+priv fn section_server_editor(d: SectionServerEditorInput) -> str {
+    if d.scan is .Some(scan) { return std.json.encode(scan) }
+    let edit = d.config.is_some()
+    let r = d.config ?? SectionServerScan { name: "", host: "", user: "", port: 22.0, key: "", socket: "/var/run/docker.sock", enabled: true }
+    let name = r.name
+    let port = r.port
+    std.json.encode(SectionForm { title: if edit { "Edit $name" } else { "Add server" }, read_only: edit, fields: [
+        SectionField { name: "name", label: "Server name", value: r.name.clone(), required: true, help: "Lowercase letters, numbers, dashes or underscores." },
+        SectionField { name: "host", label: "Host name or IP address", value: r.host.clone(), required: true },
+        SectionField { name: "user", label: "SSH user", value: r.user.clone(), required: true },
+        SectionField { name: "port", label: "SSH port", type: "number", value: "$port", required: true },
+        SectionField { name: "key", label: "Key file on this machine", value: r.key.clone(), help: "Optional. Leave blank to use the default keys or SSH agent." },
+        SectionField { name: "socket", label: "Docker socket on the server", value: r.socket.clone(), required: true },
+        SectionField { name: "enabled", label: "Keep connected", type: "checkbox", checked: r.enabled }] })
+}
+
+@derive(std.Json)
+struct SectionServerCommandInput { pub name: str, pub docker: Option<str> = .None }
+
+@derive(std.Json)
+struct SectionServerCommand { pub title: str, pub note: str, pub test_path: str = "/api/servers/test", pub result: str, pub request: SectionUpdateMember }
+
+priv fn section_server_command(d: SectionServerCommandInput) -> SectionServerCommand {
+    let name = d.name
+    let result = match d.docker { .Some(v) => "$name answered · Docker $v", .None => "" }
+    SectionServerCommand { title: "Remove $name?", note: "This deletes the saved connection and trusted host key. Containers on the server keep running.",
+        result, request: SectionUpdateMember { name: name.clone() } }
+}
+
+@derive(std.Json)
+struct SectionServerPoll {
+    pub signed: bool = false
+    pub hidden: bool = false
+    pub loading: bool = false
+    pub active: bool = false
+    pub remote: bool = false
+    pub cached: bool = false
+    pub event: str = ""
+    pub kind: str = ""
+    pub state: str = ""
+}
+
+@derive(std.Json)
+struct SectionServerRefresh { pub path: str, pub read_local: bool, pub event_delay: u64 }
+
+priv fn section_server_refresh(d: SectionServerPoll) -> SectionServerRefresh {
+    let path = if !d.signed || d.hidden || d.loading { "" } else if d.active { "/api/servers?watch=1" } else { "/api/servers" }
+    SectionServerRefresh { path, read_local: d.active && (d.remote || !d.cached), event_delay: if d.event == "job" && d.kind == "server" && d.state != "running" { 1100 } else { 0 } }
+}

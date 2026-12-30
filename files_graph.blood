@@ -1,0 +1,286 @@
+namespace hemodock
+
+// Keep paths logical in the private copy. Never print an untrusted scalar (a URL
+// can contain credentials); identify a reference by source, field and position.
+pub struct FileRef {
+    pub kind: str
+    pub name: str
+    pub base: str = ""
+    pub compose: bool = false
+    pub optional: bool = false
+    pub expr: str = ""
+    pub parent: str = ""
+    pub scope: Vec<str> = []
+    pub project: str = ""
+    pub anchor: str = ""
+    pub defaults: bool = false
+}
+
+priv fn ref_error(source: str, kind: str) -> Problem {
+    Problem { code:422, message:"Check $kind in $source. Use a local regular file. Git imports must stay inside the checkout." }
+}
+
+priv fn ref_path(base: str, raw: str) -> str fails { Problem } {
+    if !valid_target(raw) || raw.starts_with("~") || raw.contains("://") || raw.contains("\\") || raw.starts_with("git@") || raw.ends_with(".git") || raw.contains(".git#") { fail file_bad() }
+    if raw.contains("$") { return raw.clone() }
+    if raw.contains(":") { fail file_bad() }
+    let full = if raw.starts_with("/") || base.is_empty() { raw.clone() } else { "$base/$raw" }
+    let absolute = full.starts_with("/")
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !parts.is_empty() && parts[parts.len()-1] != ".." {
+            let _ = parts.try_remove(parts.len()-1)
+        } else if part != ".." || !absolute { parts.push(part.clone()) }
+    }
+    let result = ""
+    for part in parts { if absolute || !result.is_empty() { result.push("/") }; result.push(part) }
+    if absolute && result.is_empty() { return "/" }
+    result
+}
+
+priv fn ref_items(doc: yaml.Doc, entry: yaml.NodeId, mut budget: u64) -> Vec<yaml.NodeId> fails { Problem } {
+    if doc.kind(entry) != .Seq { return [entry] }
+    let items: Vec<yaml.NodeId> = []
+    let at = doc.first_child(entry)
+    while at is .Some(item) { items.push(file_node(doc,item,mut budget)?); at = doc.next_child(entry,item) }
+    items
+}
+
+priv fn ref_entries(doc: yaml.Doc, entry: yaml.NodeId, source: str, base: str, kind: str, mut out: Vec<FileRef>, mut budget: u64) fails { Problem } {
+    for item in ref_items(doc,entry,mut budget)? {
+        let bad = ref_error(source,"$kind #${out.len()+1}")
+        let path = item
+        let project: Option<str> = .None
+        let env: Option<yaml.NodeId> = .None
+        let optional = false
+        if doc.kind(item) == .Map {
+            for opt in file_fields(doc,item,mut budget)? {
+                if opt.key == "path" { path = opt.value }
+                if opt.key == "project_directory" { project = .Some(ref_path(base,doc.as_str(opt.value) ?? fail bad) ?? fail bad) }
+                if opt.key == "env_file" { env = .Some(opt.value) }
+                if opt.key == "required" && (doc.as_str(opt.value) ?? "") == "false" { optional = true }
+            }
+        }
+        let explicit = (project ?? "").clone()
+        let first = out.len()
+        for value in ref_items(doc,path,mut budget)? {
+            let expr = doc.as_str(value) ?? fail bad
+            let name = ref_path(base,expr) ?? fail bad
+            if name.is_empty() { fail bad }
+            if kind == "include" {
+                if project is .None { project = .Some(std.path.parent(name) ?? "") }
+                out.push(FileRef { kind:kind.clone(), expr:expr.clone(),parent:base.clone(), name, project:explicit.clone(), base:(project ?? "").clone(), compose:true })
+            } else { out.push(FileRef { kind:kind.clone(), expr:expr.clone(),parent:base.clone(), name, optional }) }
+        }
+        if kind == "include" {
+            let folder = project ?? fail bad
+            let index = out.len()
+            if env is .Some(e) { ref_entries(doc,e,source,folder,"include.env_file",mut out,mut budget)? }
+            else { out.push(FileRef { kind:"include.env_file", name:ref_path(folder,".env")?, expr:".env", optional:true }) }
+            let scope: Vec<str> = []
+            for i in index..out.len() { scope.push(out[i].expr.clone()) }
+            let anchor = out[first].expr.clone()
+            for i in first..index {
+                out[i].scope = scope.clone()
+                out[i].anchor = anchor.clone()
+                out[i].defaults = env is .None
+            }
+        }
+    }
+}
+
+priv fn file_refs(source: str, base: str, text: str) -> Vec<FileRef> fails { Problem } {
+    let out: Vec<FileRef> = []
+    let doc = yaml.Doc.parse(text) ?? fail file_yaml_error()
+    let root = doc.root_id() ?? return out
+    let budget: u64 = 65536
+    file_tree(doc,root,0,mut budget)?
+    for field in file_fields(doc,root,mut budget)? {
+        if field.key == "include" { ref_entries(doc,field.value,source,base,"include",mut out,mut budget)? }
+        if field.key != "services" && field.key != "configs" && field.key != "secrets" { continue }
+        for service in file_fields(doc,field.value,mut budget)? {
+            for setting in file_fields(doc,service.value,mut budget)? {
+                let key = setting.key.clone()
+                if field.key != "services" {
+                    if key == "file" { ref_entries(doc,setting.value,source,base,field.key,mut out,mut budget)? }
+                } else if key == "env_file" || key == "label_file" {
+                    ref_entries(doc,setting.value,source,base,key,mut out,mut budget)?
+                } else if key == "extends" {
+                    let bad = ref_error(source,key)
+                    if doc.kind(setting.value) != .Map {
+                        if !valid_name(doc.as_str(setting.value) ?? fail bad,false) { fail bad }
+                        continue
+                    }
+                    for opt in file_fields(doc,setting.value,mut budget)? {
+                        if opt.key != "file" { continue }
+                        let name = ref_path(std.path.parent(source) ?? "",doc.as_str(opt.value) ?? fail bad) ?? fail bad
+                        out.push(FileRef { kind:"extends", expr:(doc.as_str(opt.value) ?? fail bad).clone(),parent:(std.path.parent(source) ?? "").clone(),base:std.path.parent(name) ?? "", name, compose:true })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct FileWalk {
+    pub files: Vec<str> = []
+    pub outside: Vec<str> = []
+    pub notes: Vec<str> = []
+    pub contents: Map<str,str> = Map.new()
+    pub visits: u64 = 0
+    pub seen: Vec<str> = []
+    pub stack: Vec<str> = []
+    pub bytes: u64 = 0
+    pub strict: bool = false
+}
+
+priv fn ref_absolute(dir: str, name: str) -> str fails { Problem } {
+    let path = if name.starts_with("/") { name.clone() } else { "$dir/$name" }
+    ref_path("",path)?
+}
+
+priv fn external_digest(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(path) ?? fail file_io()) { return "missing" }
+    let st = std.sys.Fs.stat(path) ?? fail file_io()
+    if st.kind != .File { fail file_bad() }
+    let fd = std.sys.Fs.open(path,.ReadNonBlock) ?? fail file_io()
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail file_io()) != st { fail file_changed() }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd,16777216) ?? fail file_io()
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+priv fn file_visit(s: Settings, p: FileProject, source: str, edge: FileRef, edit: str, text: str, mut walk: FileWalk) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } fails { Problem } {
+    let name = edge.name.clone()
+    let bad = ref_error(source,edge.kind)
+    let absolute = ref_absolute(p.dir,name) ?? fail bad
+    let path = std.sys.Fs.resolve(absolute) ?? fail bad
+    let outside = name.starts_with("/") || !absolute.starts_with("${p.dir}/") || !path.starts_with("${p.dir}/")
+    if outside && walk.strict && !(edge.kind == "--env-file" && name.starts_with("/")) { fail bad }
+    if edge.compose && walk.stack.contains(path) { fail Problem { code:422, message:"Cycle through ${edge.kind} in $source." } }
+    if walk.stack.len() >= 16 { fail Problem { code:422, message:"Reference depth exceeds 16 in $source." } }
+    walk.visits += 1
+    if walk.visits > 1024 { fail Problem { code:422,message:"Too many references in $source." } }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists && (std.sys.Fs.stat(path) ?? fail bad).kind != .File { fail bad }
+    let local = !outside
+    if local && !exists && (edge.kind == "configs" || edge.kind == "secrets") { local = false }
+    if local && exists && !edge.compose && name != edit && (edge.kind == "configs" || edge.kind == "secrets" || edge.kind == "env_file" || edge.kind == ".env") {
+        if !(try file_read(p.dir,name,false)).is_ok() { local = false }
+    }
+    if local {
+        if !walk.files.contains(name) { walk.files.push(name.clone()) }
+    } else if !walk.outside.contains(name) {
+        walk.outside.push(name.clone())
+        if exists || !edge.optional {
+            let tag = if outside { "outside this folder, not editable here" } else { "not editable here" }
+            walk.notes.push("$path — $tag")
+            if !(try external_digest(path)).is_ok() || !exists { walk.notes.push("$path — changes cannot be detected.") }
+        }
+    }
+    if walk.files.len()+walk.outside.len() > 64 || walk.seen.len() >= 64 { fail Problem { code:422, message:"Too many files (limit 64) in $source." } }
+    if !local && !edge.compose { return }
+    if !walk.contents.contains_str(name) {
+        if name != edit && edge.optional && !exists { return }
+        let value = if !local { file_text(std.sys.Fs.read_regular_bounded(path,FILE_LIMIT) ?? fail bad) ?? fail bad }
+            else if name == edit { text.clone() } else { file_read(p.dir,name,false) ?? fail bad }
+        walk.bytes += value.len()
+        walk.contents.insert(name.clone(),value)
+    }
+    if walk.bytes > 16777216 { fail file_large() }
+    if !edge.compose { return }
+    let key = "$name,${edge.base}"
+    if walk.seen.contains(key) { return }
+    walk.seen.push(key)
+    walk.stack.push(path)
+    let refs = file_refs(name,edge.base,walk.contents.lookup_str(name) ?? fail bad) catch {
+        Problem { code, message } => fail Problem { code, message:"${edge.kind} in $source: $message" }
+    }
+    let resolved = file_interpolate(s,p,refs,edge.scope,edit,text) ?? Map.new()
+    for child in refs {
+        // Visit the include's own env inputs after resolving its project base,
+        // but before probing expressions in the included document.
+        if child.kind == "include.env_file" { continue }
+        let next = child.clone()
+        let issue = ref_error(name,child.kind)
+        if child.expr.contains("$") {
+            let value = resolved.lookup_str(child.expr) ?? ""
+            if value.is_empty() || value.contains("$") {
+                if walk.strict { fail issue }
+                walk.notes.push("${child.kind} in $name could not be resolved for listing. Compose will validate it.")
+                continue
+            }
+            next.name = ref_path(child.parent,value) ?? fail issue
+            if child.compose { next.base = std.path.parent(next.name) ?? "" }
+        }
+        if child.kind == "include" {
+            if child.project.contains("$") {
+                let project = resolved.lookup_str(child.project) ?? fail issue
+                next.base = ref_path(child.parent,project) ?? fail issue
+            } else if !child.project.is_empty() { next.base = child.project.clone() }
+            else {
+                let anchor = resolved.lookup_str(child.anchor) ?? child.anchor
+                next.base = std.path.parent(ref_path(child.parent,anchor) ?? fail issue) ?? ""
+            }
+            if next.base.contains("$") { fail issue }
+            next.scope = []
+            for expr in child.scope {
+                let value = resolved.lookup_str(expr) ?? expr
+                if value.contains("$") || value.is_empty() {
+                    if walk.strict { fail issue }
+                    walk.notes.push("include.env_file in $name could not be resolved for listing. Compose will validate it.")
+                    continue
+                }
+                let input = ref_path(next.base,value) ?? fail issue
+                next.scope.push(input.clone())
+                let env = FileRef { kind:"include.env_file",name:input,optional:child.defaults }
+                file_visit(s,p,name,env,edit,text,mut walk)?
+            }
+        }
+        if next.compose { for f in edge.scope { next.scope.push(f.clone()) } }
+        file_visit(s,p,name,next,edit,text,mut walk)?
+    }
+    let _ = walk.stack.try_remove(walk.stack.len()-1)
+}
+
+priv fn file_discover(s: Settings, mut p: FileProject, edit: str, text: str, strict: bool = false) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { Problem } {
+    let snapshot = file_snapshot(s,p,edit,text,strict)?
+    p.files = snapshot.files.clone()
+    p.outside = .Some(snapshot.outside.clone())
+    p.notes = .Some(snapshot.notes.clone())
+}
+
+priv fn file_snapshot(s: Settings, p: FileProject, edit: str, text: str, strict: bool = false) -> FileWalk needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } fails { Problem } {
+    let walk = FileWalk { strict }
+    for f in p.environment ?? [] {
+        file_visit(s,p,"project",FileRef { kind:"--env-file",name:f.clone() },edit,text,mut walk)?
+    }
+    file_visit(s,p,"project",FileRef { kind:".env",name:".env",optional:true },edit,text,mut walk)?
+    let extra = walk.files.clone()
+    walk.files = []
+    for f in p.configs { file_visit(s,p,"project",FileRef { kind:"Compose file",name:f.clone(),compose:true },edit,text,mut walk)? }
+    for f in extra { if !walk.files.contains(f) { walk.files.push(f.clone()) } }
+    if walk.files.len()+walk.outside.len() > 64 { fail Problem { code:422,message:"Too many files (limit 64)." } }
+    walk
+}
+
+priv fn file_stamp(p: FileProject, edit: str = "", text: str = "") -> str needs { std.sys.Fs } fails { Problem } {
+    let data = std.json.encode(p.configs)
+    let env: Vec<str> = p.environment ?? []
+    data.push(std.json.encode(env))
+    for f in p.files {
+        let path = file_path(p.dir,f)?
+        data.push(std.json.encode(f)); data.push(std.json.encode(path))
+        if f == edit { data.push(file_digest(text)) }
+        else if std.sys.Fs.exists(path) ?? fail file_io() { data.push(file_digest(file_read(p.dir,f,false)?)) }
+        else { data.push("-") }
+    }
+    for f in p.outside ?? [] {
+        let path = std.sys.Fs.resolve(ref_absolute(p.dir,f)?) ?? fail file_changed()
+        data.push(std.json.encode(f)); data.push(std.json.encode(path))
+        data.push(external_digest(path) ?? "unreadable")
+    }
+    file_digest(data)
+}

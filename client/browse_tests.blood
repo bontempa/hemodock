@@ -1,0 +1,51 @@
+namespace hemodock_client
+
+test "file browser keeps opaque name bytes and rejects stale listing replies" {
+    let state = (std.json.decode<BrowserState>("{\"target\":\"volume:demo\",\"server\":\"other\"}")?)
+    let child = BrowserCrumb { id: "/4M=", name: "Étage" }
+    let view = browser_nav(BrowserNav { state: state.clone(), event: "enter", server: "other", crumb: .Some(child) })
+    let query = view.query ?? BrowserQuery { target: "", server: "", id: "" }
+    assert(query.id == "L/+D")
+    assert(view.up && view.label == "/Étage")
+    let stale = browser_nav(BrowserNav { state: view.state.clone(), event: "listed", server: "other", epoch: 0, writable: true })
+    assert(!stale.ready && !stale.state.writable)
+    let listed = browser_nav(BrowserNav { state: view.state.clone(), event: "listed", server: "other", epoch: 1, total: 101, writable: true })
+    assert(listed.ready && listed.edit && listed.next && !listed.previous)
+    let next = browser_nav(BrowserNav { state: listed.state.clone(), event: "next", server: "other" })
+    assert(next.state.page == 1)
+    let wrong_server = browser_nav(BrowserNav { state: next.state.clone(), event: "listed", server: "local", epoch: 2 })
+    assert(!wrong_server.ready)
+    let parent = browser_nav(BrowserNav { state: next.state.clone(), event: "up", server: "other" })
+    assert(parent.state.page == 0 && parent.label == "/")
+}
+
+test "file browser distinguishes stale writes, uncertain writes and verified job completion" {
+    let state = (std.json.decode<BrowserState>("{\"target\":\"volume:demo\",\"server\":\"\",\"epoch\":1,\"writable\":true}")?)
+    let draft = BrowserWrite { state: state.clone(), server: "", epoch: 1, action: "edit", id: "ZmlsZQ==", version: "reviewed", text: "é\nlast\n", crlf: true }
+    let write = browser_write(draft.clone())
+    assert(write.mode == "binary" && write.text == "é\r\nlast\r\n" && write.state.busy)
+    let lost = browser_result(BrowserResult { state: write.state.clone(), event: "binary", server: "", status: 504 })
+    assert(!lost.refresh && !lost.poll && lost.state.blocked && lost.error.contains("not confirmed"))
+    let repeat = draft.clone()
+    repeat.state = lost.state.clone()
+    assert(browser_write(repeat).path.is_empty())
+    let refresh = browser_nav(BrowserNav { state: lost.state.clone(), event: "refresh", server: "" })
+    let listed = browser_nav(BrowserNav { state: refresh.state.clone(), event: "listed", server: "", epoch: 2, writable: true, reconcile: true })
+    draft.state = listed.state.clone()
+    assert(browser_write(draft.clone()).path.is_empty())
+    draft.epoch = 2
+    draft.text = ""
+    let empty = browser_write(draft)
+    assert(empty.mode == "job" && empty.path == "/api/browse/put")
+    let other = BrowserJob { id: 9, state: "ok" }
+    let awaiting = browser_result(BrowserResult { state: empty.state.clone(), event: "poll", server: "", job: 8, jobs: [other] })
+    assert(awaiting.poll && !awaiting.refresh)
+    let expired = browser_result(BrowserResult { state: awaiting.state.clone(), event: "poll", server: "", job: 8, attempt: 120 })
+    assert(expired.state.blocked && !expired.poll && !expired.refresh)
+    let failed = BrowserJob { id: 8, state: "failed", output: "File changed or already exists. Refresh before saving." }
+    let partial = browser_result(BrowserResult { state: awaiting.state.clone(), event: "poll", server: "", job: 8, jobs: [failed] })
+    assert(partial.state.blocked && !partial.poll && partial.error.contains("not confirmed"))
+    let exact = BrowserJob { id: 8, state: "ok" }
+    let done = browser_result(BrowserResult { state: awaiting.state.clone(), event: "poll", server: "", job: 8, jobs: [exact] })
+    assert(done.refresh && !done.state.writable && !done.state.busy)
+}

@@ -1,0 +1,158 @@
+namespace hemodock
+
+@derive(Copy)
+pub struct BrowsePipe { pub pid:i32 = -1, pub fd:i32 = -1 }
+
+priv fn browse_pack(values: Vec<str>) -> std.bytes.Bytes fails { Problem } {
+    let bytes=std.bytes.Bytes.new()
+    for v in values {
+        for i in 0..v.len() { if v.byte(i)==0 { fail browse_bad() } }
+        bytes.push_str(v);bytes.push_bytes([0])
+    }
+    bytes
+}
+
+/// Preserve non-UTF-8 arguments to Docker cp and use the shared Docker environment.
+priv fn browse_pipe(s:Settings,args:Vec<str>,input:i32,source:str,path:[u8]) -> BrowsePipe needs { std.sys.Env,std.sys.Fs,TransferIO } fails { Problem } {
+    let cmd=docker_command(s.state,s.socket,args,0)?
+    let env=browse_pack(cmd.env ?? fail transfer_error())?
+    let bytes=browse_pack([cmd.program.clone()])?
+    bytes.push_bytes(browse_pack(cmd.args)?.view_of())
+    if !source.is_empty() {
+        bytes.push_str("$source:");bytes.push_bytes(path);bytes.push_bytes([0,45,0])
+    }
+    let packed=TransferIO.pipe(input,bytes.view_of(),env.view_of())
+    if packed<0 { fail transfer_error() }
+    BrowsePipe { pid:(packed/4294967296).to_i32(),fd:(packed%4294967296).to_i32() }
+}
+
+priv fn browse_cancel(pid:i32) needs { TransferIO } {
+    if pid>0 && TransferIO.wait(pid,0)== -2 {
+        let _=TransferIO.kill(pid)
+        let _=TransferIO.wait(pid,1)
+    }
+}
+
+priv fn browse_stop(pipe:BrowsePipe) needs { TransferIO } {
+    transfer_close(pipe.fd)
+    browse_cancel(pipe.pid)
+}
+
+priv fn browse_reap(pid:i32) -> i32 needs { std.sys.Clock,TransferIO } {
+    for _ in 0..300 {
+        let status=TransferIO.wait(pid,0)
+        if status!= -2 { return status }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    browse_cancel(pid)
+    -1
+}
+
+priv fn browse_reason(code:str) -> Problem {
+    let why=match code {
+        "changed" => "File changed or already exists. Refresh before saving."
+        "space" => "Not enough space on the destination volume."
+        "special" => "Links and special files cannot be opened."
+        "confirm" => "This folder is not empty. Count its entries and type delete."
+        "privileged" => "Cannot replace a setuid, setgid or capability-bearing file. Use the application’s trusted installer."
+        "access" => "Cannot safely preserve access controls. Check the file ACL, folder default ACL and security attributes."
+        "metadata" => "Cannot preserve the original permissions or extended attributes."
+        "exists" => "Destination exists or cannot be created."
+        "text" => "Only UTF-8 text up to 1 MiB can be edited."
+        "path" => "Invalid path or symbolic link in path."
+        "missing" => "File or folder not found."
+        _ => "File operation failed. Check permissions, space and Docker."
+    }
+    browse_conflict(why)
+}
+
+priv fn browse_run(s:Settings,op:str,q:Browse,file:i32,length:u64,client:i32,mut started:bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO } fails { Problem } {
+    browse_validate(op,q)?
+    let resolved=q.clone()
+    let id=""
+    if q.target.starts_with("container:") {
+        let name=q.target[10..].clone()
+        let missing=browse_conflict("Cannot inspect this container on the selected server.")
+        id=(update_run(s,["container","inspect","--format","{{.Id}}",name],5) ?? fail missing).trim().clone()
+        if !is_container_id(id) { fail missing }
+        let format=r#"{"mounts":{{json .Mounts}},"specs":{{json .HostConfig.Mounts}}}"#
+        let json=update_run(s,["container","inspect","--format",format,id.clone()],5) ?? fail missing
+        if browse_mounted(q,json)? is .Some(mount) { resolved=mount.clone() }
+    }
+    browse_stream(s,op,resolved,id,file,length,client,mut started)?
+}
+
+priv fn browse_stream(s:Settings,op:str,q:Browse,id:str,file:i32,length:u64,client:i32,mut started:bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO } fails { Problem } {
+    browse_validate(op,q)?
+    let raw=browse_bytes(q.path)?
+    let name=q.target.split(":")[1].clone()
+    let container=q.target.starts_with("container:")
+    let change=browse_write(op)
+    if container && (change || op=="count") { fail browse_conflict("Docker archives cannot atomically change container files. Open the mounted volume instead.") }
+    if op=="close" { fail browse_bad() }
+    let reuse=!q.lease.is_empty() && !container && !change
+    let image=if reuse { "" } else { browse_image(s)? }
+    let slot=if q.lease.is_empty() || change || container { browse_slot(s)? } else { -1 }
+    defer TransferIO.close(slot)
+    let archive=BrowsePipe {}
+    defer browse_stop(archive)
+    let args:Vec<str> = []
+    if file>=0 && TransferIO.rewind(file)!=0 { fail transfer_error() }
+    if container { archive=browse_pipe(s,["cp","--"],-1,id,raw)? }
+    if reuse {
+        args=["exec","-i",BROWSE_WORKDIR,browse_existing(s,q.lease)?,BROWSE_ENTRY]
+    } else {
+        args=browse_args(s,if container { "" } else { name.clone() },random_hex()?,name,change,true)?
+        args.push(BROWSE_WORKDIR.clone())
+        args.push("--entrypoint=$BROWSE_ENTRY")
+        args.push(image)
+    }
+    let budget:u64=900 * 1000 * 1000 * 1000
+    let until=std.sys.Clock.now()+budget
+    let command=docker_command(s.state,s.socket,args,budget)?
+    let opts=std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:false }
+    let child=std.sys.spawn_io(command,opts) ?? fail transfer_error()
+    let bridge=BrowseBridge { child:move child,pending:std.bytes.Bytes.new(),archive:archive.fd,client:client,until:until }
+    defer std.sys.IoChild.abort(move bridge.child)
+    let incompatible=browse_conflict("Cannot start the native Files helper. Check that a trusted $BROWSE_IMAGE for the selected Docker server is installed and compatible.")
+    let wants_batch=container && op=="ls"
+    let version_query=if wants_batch { "\"version\",\"tar-list\"" } else { "\"version\"" }
+    let revision=browse_rpc(mut bridge,version_query) ?? fail incompatible
+    if revision!="1" && !(wants_batch && revision=="2") { fail incompatible }
+    let leaf=std.text.from_utf8_lossy(raw).split("/")
+    let download=leaf[leaf.len()-1].clone()
+    let result=if container { browse_archive(mut bridge,op,q.page,download,revision=="2",mut started)? }
+               else { browse_volume(mut bridge,op,q,raw,file,length,download,mut started)? }
+    bridge.child.close_stdin()
+    let done=bridge.child.wait_within(3 * 1000 * 1000 * 1000) ?? fail transfer_error()
+    if done!=.Some(.Code(0)) { fail transfer_error() }
+    if archive.pid>0 {
+        // tar readers can stop at the end marker before Docker has written its
+        // padding. Drain the pipe and require Docker's actual successful exit.
+        let tail:[u8;65536]=[0;65536]
+        while true {
+            if std.sys.Clock.now()>until || TransferIO.poll(archive.fd,30000)<=0 { fail transfer_error() }
+            let n=TransferIO.read(archive.fd,mut tail)
+            if n<0 { fail transfer_error() }
+            if n==0 { break }
+        }
+        let copied=browse_reap(archive.pid)
+        archive.pid= -1
+        if copied!=0 { fail browse_conflict("Docker could not read the container archive.") }
+    }
+    if started && client>=0 { transfer_finish(client)? }
+    if op=="ls" && !container {
+        // Filter in Docker, not over the inventory. Do not count our own read helper.
+        let users=update_run(s,["ps","--filter","volume=$name","--format","{{.Names}}"],5) ?? fail browse_conflict("Could not check whether the volume is in use.")
+        let busy=false
+        for user in users.split("\n") {
+            if user.is_empty() { continue }
+            if !q.lease.is_empty() && (user=="hemodock-files-${q.lease[0..20]}" || user=="hemodock-e2e-browse-${q.lease[0..20]}") { continue }
+            busy=true
+        }
+        let text=result.trim()
+        if !text.starts_with("{") { fail transfer_error() }
+        return "{\"writable\":true,\"in_use\":$busy,${text[1..]}"
+    }
+    result.trim().clone()
+}

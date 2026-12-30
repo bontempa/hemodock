@@ -1,0 +1,10 @@
+Package {
+    name: "hd-browse"
+    version: "1.0.0"
+    toolchain: "0.0.28"
+    entry: "hd_browse.main"
+    ffi: Ffi {
+        symbols: ["hb_root", "hb_dir", "hb_pin", "hb_reopen", "hb_stat", "hb_mkdir", "hb_rmdir", "hb_unlink", "hb_rename", "hb_link", "hb_cleanup", "hb_publish", "hb_space", "hb_temp", "hb_attrs", "hb_xcopy", "hb_chown", "hb_chmod", "hb_sync", "hb_readlink", "hb_names_open", "hb_names_next", "hb_names_close", "hb_read", "hb_write_all", "hb_close", "hb_alarm", "hb_a_limit", "hb_a_input", "hb_a_next", "hb_a_text", "hb_a_read", "hb_a_output", "hb_a_header", "hb_a_write", "hb_a_finish", "hb_a_end"]
+        linux: Link { c_sources: ["os.c", "archive.c"], libs: ["archive"] }
+    }
+}

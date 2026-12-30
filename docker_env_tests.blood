@@ -1,0 +1,23 @@
+namespace hemodock
+
+test "preserve Docker credentials and plugin directories when seeding a registry" {
+    let text = r##"{"auths":{"registry":{}},"credHelpers":{"registry":"helper"},"credsStore":"helper","proxies":{},"cliPluginsExtraDirs":["/extra"],"other":true}"##
+    let fields = resource_fields(std.json.Cursor.new(std.bytes.of_str(text)))?
+    docker_plugins(mut fields,"/user/.docker/cli-plugins")?
+    docker_plugins(mut fields,"/user/.docker/cli-plugins")?
+    assert fields.lookup_str("cliPluginsExtraDirs") == .Some(r##"["/extra","/user/.docker/cli-plugins"]"##)
+    for key in ["auths","credHelpers","credsStore","proxies","other"] { assert fields.contains_str(key) }
+    fields.insert("cliPluginsExtraDirs","false")
+    assert !(try docker_plugins(mut fields,"/other")).is_ok()
+}
+
+test "only a missing Docker source is an empty object" {
+    provide { std.sys.MemFs } {
+        let path = "/config.json"
+        assert docker_fields(path,false)?.len() == 0
+        std.sys.Fs.write(path,std.bytes.of_str("bad"))?
+        assert !(try docker_fields(path,false)).is_ok()
+        std.sys.Fs.write(path,std.bytes.of_str(r##"{"auths":{},"proxies":{}}"##))?
+        assert docker_fields(path,false)?.contains_str("auths")
+    }
+}

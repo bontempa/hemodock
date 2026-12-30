@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Explicit provisioning step: builds and tags the image on the selected daemon.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 0 ]] || { echo 'Usage: scripts/build-helper-image' >&2; exit 2; }
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64) platform=linux/amd64 ;;
+  Linux/aarch64) platform=linux/arm64 ;;
+  *) echo 'Build helpers on Linux x86_64 or arm64' >&2; exit 2 ;;
+esac
+context=$(mktemp -d)
+trap 'rm -rf -- "$context"' EXIT
+for name in browse terminal; do
+  test -x "out/hd-$name" || { echo "Run scripts/build-helpers first (missing out/hd-$name)" >&2; exit 1; }
+  install -m 0755 "out/hd-$name" "$context/hd-$name"
+done
+install -m 0644 LICENSE "$context/LICENSE"
+revision=${GITHUB_SHA:-$(git rev-parse HEAD)}
+docker build --platform "$platform" --file helper/Dockerfile --tag hemodock-helper:1 \
+  --label "org.opencontainers.image.revision=$revision" "$context"
+[[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' hemodock-helper:1) == "$platform" ]]

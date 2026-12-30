@@ -1,0 +1,255 @@
+namespace hemodock
+
+@derive(std.Json)
+priv struct BrowseFacts {
+    name: str = ""
+    path: str = ""
+    kind: str = ""
+    link: str = ""
+    tag: str = ""
+    size: u64
+    changed: i64
+    uid: u64
+    gid: u64
+    mode: u64
+}
+
+@derive(std.Json)
+priv struct BrowseEntry {
+    id: str
+    name: str
+    kind: str
+    size: u64
+    changed: i64
+    owner: str
+    mode: str
+    link: str
+    version: str
+}
+
+priv fn browse_kind(mode:u64) -> str {
+    match (mode & 61440) { 16384 => "folder", 32768 => "file", 40960 => "link", _ => "special" }
+}
+
+priv fn browse_mode(mode:u64) -> str {
+    "${(mode/512)%8}${(mode/64)%8}${(mode/8)%8}${mode%8}"
+}
+
+priv fn browse_entry(hex:str,s:BrowseFacts,kind:str,link:str) -> BrowseEntry fails { Problem } {
+    let raw=std.enc.hex_decode_vec(hex) ?? fail transfer_error()
+    BrowseEntry { id:std.enc.base64_str(raw,.Standard),name:s.name.clone(),kind:kind.clone(),size:s.size,changed:s.changed,
+                  owner:"${s.uid}:${s.gid}",mode:browse_mode(s.mode),link:link.clone(),version:s.tag.clone() }
+}
+
+priv fn browse_listing(rows:Vec<BrowseEntry>,total:u64) -> str {
+    "{\"entries\":${std.json.encode(rows)},\"total\":$total}"
+}
+
+priv fn browse_components(raw:[u8]) -> Vec<str> {
+    let out:Vec<str>=[]
+    let start:u64=1
+    for i in 1..raw.len()+1 {
+        if i==raw.len() || raw[i]=='/' {
+            if start<i { out.push(std.enc.hex_str(raw[start..i])) }
+            start=i+1
+        }
+    }
+    out
+}
+
+priv fn browse_directory(mut b:BrowseBridge,path:[str]) -> i32 needs { std.sys.Clock,TransferIO } fails { Problem } {
+    let d=browse_fact<i32>(mut b,"\"root\"")?
+    for n in path {
+        let next=browse_fact<i32>(mut b,"\"dir\",$d,\"$n\"")?
+        browse_call(mut b,"\"close\",$d")?
+        d=next
+    }
+    d
+}
+
+priv fn browse_stat(mut b:BrowseBridge,d:i32,n:str) -> Option<BrowseFacts> needs { std.sys.Clock,TransferIO } fails { Problem } {
+    browse_fact<Option<BrowseFacts>>(mut b,"\"stat\",$d,\"$n\"")?
+}
+
+priv fn browse_pin(mut b:BrowseBridge,d:i32,n:str,tag:str) -> i32 needs { std.sys.Clock,TransferIO } fails { Problem } {
+    if !is_container_id(tag) { fail transfer_error() }
+    browse_fact<i32>(mut b,"\"file\",$d,\"$n\",\"$tag\"")?
+}
+
+priv fn browse_pin_dir(mut b:BrowseBridge,d:i32,n:str,tag:str) -> i32 needs { std.sys.Clock,TransferIO } fails { Problem } {
+    if !is_container_id(tag) { fail transfer_error() }
+    browse_fact<i32>(mut b,"\"dir-pin\",$d,\"$n\",\"$tag\"")?
+}
+
+priv fn browse_readlink(mut b:BrowseBridge,d:i32,n:str) -> Vec<str> needs { std.sys.Clock,TransferIO } fails { Problem } {
+    let link=browse_fact<Vec<str>>(mut b,"\"readlink\",$d,\"$n\"")?
+    if link.len()!=2 { fail transfer_error() }
+    link
+}
+
+priv fn browse_ls_volume(mut b:BrowseBridge,d:i32,page:u64) -> str needs { std.sys.Clock,TransferIO } fails { Problem } {
+    let names=browse_fact<Vec<str>>(mut b,"\"names\",$d")?
+    std.sort.sort_by_key(mut names,|n:str| { n.clone() })
+    let rows:Vec<BrowseEntry>=[]
+    let first=std.num.min(page*100,names.len())
+    let page_names:Vec<str>=[]
+    for i in first..std.num.min(names.len(),first+100) { page_names.push(names[i].clone()) }
+    let stats=browse_fact<Vec<Option<BrowseFacts>>>(mut b,"\"stats\",$d,${std.json.encode(page_names)}")?
+    if stats.len()!=page_names.len() { fail transfer_error() }
+    for i in 0..stats.len() {
+        let n=page_names[i].clone()
+        let s=stats[i].clone() ?? continue
+        let k=browse_kind(s.mode)
+        let link=if k=="link" { browse_readlink(mut b,d,n)?[1].clone() } else { "" }
+        rows.push(browse_entry(n,s,k,link)?)
+    }
+    browse_listing(rows,names.len())
+}
+
+priv fn browse_walk(mut b:BrowseBridge,d:i32,prefix:str,remove:bool,archive:bool,depth:u64) -> u64 needs { std.sys.Clock,TransferIO } fails { Problem } {
+    if depth>512 { fail browse_reason("path") }
+    let names=browse_fact<Vec<str>>(mut b,"\"names\",$d")?
+    let count:u64=0
+    for n in names {
+        let s=browse_stat(mut b,d,n)? ?? fail browse_reason("changed")
+        let k=browse_kind(s.mode)
+        count+=1
+        if archive && k!="special" {
+            let f=if k=="file" { browse_pin(mut b,d,n,s.tag)? } else { -1 }
+            let link=if k=="link" { browse_readlink(mut b,d,n)?[0].clone() } else { "" }
+            browse_call(mut b,"\"tar-add\",\"$prefix$n\",\"$k\",${s.size},${s.uid},${s.gid},${s.mode & 4095},${s.changed},\"$link\",$f")?
+            if f>=0 { browse_call(mut b,"\"close\",$f")? }
+        }
+        if k=="folder" {
+            let child=browse_pin_dir(mut b,d,n,s.tag)?
+            count+=browse_walk(mut b,child,"$prefix${n}2f",remove,archive,depth+1)?
+            if remove { browse_call(mut b,"\"rmdir\",$d,\"$n\",$child")? }
+            browse_call(mut b,"\"close\",$child")?
+        } else if remove {
+            if !is_container_id(s.tag) { fail transfer_error() }
+            browse_call(mut b,"\"unlink\",$d,\"$n\",\"${s.tag}\"")?
+        }
+    }
+    count
+}
+
+priv fn browse_xattr(key:str) -> str { std.enc.hex_str_in(std.bytes.of_str(key),.Lower) }
+
+priv fn browse_acl(mut b:BrowseBridge,d:i32) needs { std.sys.Clock,TransferIO } fails { Problem } {
+    let attrs=browse_fact<Vec<str>>(mut b,"\"attrs\",$d")?
+    if attrs.contains(browse_xattr("system.posix_acl_default")) { fail browse_reason("access") }
+}
+
+priv fn browse_ordinary(mut b:BrowseBridge,f:i32) -> Vec<str> needs { std.sys.Clock,TransferIO } fails { Problem } {
+    let keys=browse_fact<Vec<str>>(mut b,"\"attrs\",$f")?
+    let s=browse_fact<BrowseFacts>(mut b,"\"stat-fd\",$f")?
+    if (s.mode & 3072)!=0 || keys.contains(browse_xattr("security.capability")) { fail browse_reason("privileged") }
+    let prefix=browse_xattr("user.")
+    for key in keys { if !key.starts_with(prefix) { fail browse_reason("access") } }
+    keys
+}
+
+priv fn browse_put(mut b:BrowseBridge,d:i32,n:str,s:Option<BrowseFacts>,version:str,file:i32,length:u64) needs { std.sys.Clock,std.sys.Random,TransferIO } fails { Problem } {
+    if s is .Some(old) {
+        if browse_kind(old.mode)!="file" || version!=old.tag { fail browse_reason("changed") }
+    } else if !version.is_empty() { fail browse_reason("changed") }
+    browse_acl(mut b,d)?
+    if s is .Some(old) {
+        let f=browse_pin(mut b,d,n,old.tag)?
+        let _=browse_ordinary(mut b,f)?
+        browse_call(mut b,"\"close\",$f")?
+    }
+    let owner=s ?? browse_fact<BrowseFacts>(mut b,"\"stat-fd\",$d")?
+    let space=browse_fact<Vec<u64>>(mut b,"\"space\",$d")?
+    if space.len()!=2 || !room(space[0],space[1],0,length) { fail browse_reason("space") }
+    let temp=browse_fact<i32>(mut b,"\"temp\",$d,384")?
+    let _=browse_ordinary(mut b,temp)?
+    browse_ask(mut b,"\"write\",$temp,$length")?
+    let left=length
+    let block:[u8;65536]=[0;65536]
+    while left>0 {
+        let nread=TransferIO.read(file,mut block[0..std.num.min(left,65536)])
+        if nread<=0 { fail browse_reason("short") }
+        browse_send(mut b,block[0..nread.to_u64()])?
+        left-=nread.to_u64()
+    }
+    let unused=std.bytes.Bytes.new()
+    let _=browse_answer(mut b,mut unused)?
+    browse_call(mut b,"\"chown\",$temp,${owner.uid},${owner.gid}")?
+    if s is .Some(old) {
+        let f=browse_pin(mut b,d,n,old.tag)?
+        let keys=browse_ordinary(mut b,f)?
+        for key in keys { browse_call(mut b,"\"xcopy\",$f,$temp,\"$key\"")? }
+        browse_call(mut b,"\"close\",$f")?
+    }
+    let mode=if s.is_some() { owner.mode & 1023 } else { 416 }
+    browse_call(mut b,"\"chmod\",$temp,$mode")?
+    let actual=browse_fact<BrowseFacts>(mut b,"\"stat-fd\",$temp")?
+    if (actual.mode & 4095)!=mode { fail browse_reason("metadata") }
+    let _=browse_ordinary(mut b,temp)?
+    browse_call(mut b,"\"sync\",$temp")?
+    browse_acl(mut b,d)?
+    let tmp=browse_xattr(".hemodock-${random_hex()?}")
+    if s.is_some() { browse_call(mut b,"\"publish-replace\",$temp,$d,\"$tmp\",\"$n\",\"$version\"")? }
+    else { browse_call(mut b,"\"publish-new\",$temp,$d,\"$tmp\",\"$n\"")? }
+    browse_call(mut b,"\"sync\",$d")?
+}
+
+priv fn browse_volume(mut b:BrowseBridge,op:str,q:Browse,raw:[u8],file:i32,length:u64,download:str,mut started:bool) -> str needs { std.sys.Clock,std.sys.Random,TransferIO } fails { Problem } {
+    let path=browse_components(raw)
+    if op=="ls" { return browse_ls_volume(mut b,browse_directory(mut b,path)?,q.page)? }
+    if path.is_empty() {
+        if op!="get" { fail browse_reason("path") }
+        let d=browse_directory(mut b,[])?
+        let root=browse_fact<BrowseFacts>(mut b,"\"stat-fd\",$d")?
+        if !q.version.is_empty() && q.version!=root.tag { fail browse_reason("changed") }
+        browse_download(mut b,"folder.tar.gz",mut started)?
+        browse_call(mut b,"\"tar-out\"")?
+        let _=browse_walk(mut b,d,"",false,true,0)?
+        browse_call(mut b,"\"tar-end\"")?
+        return ""
+    }
+    let parent=path[0..path.len()-1]
+    let n=path[path.len()-1].clone()
+    let d=browse_directory(mut b,parent)?
+    let s=browse_stat(mut b,d,n)?
+    if op=="put" { browse_put(mut b,d,n,s,q.version,file,length)?; return "" }
+    if op=="mkdir" { browse_call(mut b,"\"mkdir\",$d,\"$n\",488")?; return "" }
+    let current=s ?? fail browse_reason("missing")
+    let k=browse_kind(current.mode)
+    let tag=current.tag.clone()
+    if !is_container_id(tag) { fail transfer_error() }
+    if !q.version.is_empty() && q.version!=tag { fail browse_reason("changed") }
+    if op=="mv" {
+        let dest=browse_components(browse_bytes(q.dest)?)
+        if dest.len()!=path.len() { fail browse_reason("path") }
+        for i in 0..parent.len() { if dest[i]!=parent[i] { fail browse_reason("path") } }
+        browse_call(mut b,"\"rename-new\",$d,\"$n\",\"${dest[dest.len()-1]}\",\"$tag\"")?
+        return ""
+    }
+    if op=="count" || op=="rm" {
+        let child=if k=="folder" { browse_pin_dir(mut b,d,n,tag)? } else { -1 }
+        let total=if child>=0 { browse_walk(mut b,child,"",false,false,0)? } else { 0 }
+        if op=="count" { return "{\"count\":$total,\"version\":\"$tag\"}" }
+        if total>0 && q.confirm!="delete" { fail browse_reason("confirm") }
+        if child>=0 {
+            if total>0 { let _=browse_walk(mut b,child,"",true,false,0)? }
+            browse_call(mut b,"\"rmdir\",$d,\"$n\",$child")?
+        } else { browse_call(mut b,"\"unlink\",$d,\"$n\",\"$tag\"")? }
+        return ""
+    }
+    if op=="get" && k=="folder" {
+        let child=browse_pin_dir(mut b,d,n,tag)?
+        browse_download(mut b,"folder.tar.gz",mut started)?
+        browse_call(mut b,"\"tar-out\"")?
+        let _=browse_walk(mut b,child,"",false,true,0)?
+        browse_call(mut b,"\"tar-end\"")?
+        return ""
+    }
+    if k!="file" { fail browse_reason("special") }
+    let f=browse_pin(mut b,d,n,tag)?
+    let data=browse_file_data(mut b,f,op,tag,download,mut started)?
+    let after=browse_fact<BrowseFacts>(mut b,"\"stat-fd\",$f")?
+    if after.tag!=tag { fail browse_reason("changed") }
+    data
+}

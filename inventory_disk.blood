@@ -125,6 +125,6 @@ priv fn clean_one(s: Settings, key: str) needs { std.sys.Unix, std.sys.Net, std.
         _ => fail bad
     }
     args.push("--"); args.push(id.clone())
-    docker_quiet(s.socket,args)?
+    docker_quiet(s.state,s.socket,args)?
     emit("Removed $kind: $id\n")
 }

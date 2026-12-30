@@ -1,0 +1,209 @@
+namespace hemodock
+
+// The rendered model never crosses the worker boundary: it contains expanded secrets.
+pub struct FilePlan {
+    pub notes: Vec<str> = []
+    pub names: Vec<str> = []
+    pub ports: Vec<str> = []
+    pub networks: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub keys: Vec<str> = []
+    pub binds: Map<str,str> = Map.new()
+    pub unsafe: bool = false
+}
+
+priv fn file_plan(model: str, project: str) -> FilePlan fails { Problem } {
+    let plan = FilePlan {}
+    let row = std.json.Cursor.new(std.bytes.of_str(model))
+    let bad = file_io()
+    for kind in ["volumes","networks"] {
+        let .Some(groups) = (row.opt_field(kind) ?? fail bad) else { continue }
+        for k in resource_fields(groups)?.keys() {
+            let entry = groups.field(k) ?? fail bad
+            let name = entry.str_or("name","") ?? fail bad
+            if !valid_name(k,false) || !valid_name(name,false) { fail bad }
+            let fixed = name != "${project}_$k" || (entry.bool_or("external",false) ?? fail bad)
+            if kind == "volumes" {
+                plan.keys.push(k.clone()); plan.volumes.push(name.clone())
+                plan.notes.push("Volume $k: data not copied.")
+                if fixed { plan.notes.push("Fixed or external volume: $k.") }
+            } else {
+                plan.networks.push(name.clone())
+                if fixed { plan.notes.push("External or fixed network: $k.") }
+            }
+        }
+    }
+    let services = row.field("services") ?? fail bad
+    for key in resource_fields(services)?.keys() {
+        let service = services.field(key) ?? fail bad
+        let name = service.str_or("container_name","") ?? fail bad
+        if !name.is_empty() { plan.names.push(name); plan.notes.push("Fixed container_name on $key.") }
+        if (service.opt_field("ports") ?? fail bad) is .Some(values) {
+            let ports = values
+            while (ports.next_elem() ?? fail bad) is .Some(port) {
+                let published = port.str_or("published","") ?? fail bad
+                if published.is_empty() || published == "0" { continue }
+                if number(published) > 65535 { fail Problem { message:"Choose individual published ports before copying." } }
+                let proto = port.str_or("protocol","tcp") ?? fail bad
+                plan.ports.push("$published/$proto")
+                plan.notes.push("Published port on $key: $published.")
+            }
+        }
+        if (service.opt_field("volumes") ?? fail bad) is .Some(values) {
+            let mounts = values
+            while (mounts.next_elem() ?? fail bad) is .Some(mount) {
+                let kind = mount.str_or("type","") ?? fail bad
+                let src = mount.str_or("source","") ?? fail bad
+                let target = mount.str_or("target","") ?? fail bad
+                if kind == "bind" {
+                    if !src.starts_with("/") {
+                        let entry = resource_fields(mount)?
+                        if resource_json(entry).contains("$") || !valid_name(key,false) { plan.unsafe = true }
+                        let prior = plan.binds.lookup_str(key) ?? ""
+                        plan.binds.insert(key.clone(),"$prior${resource_json(entry)}\n")
+                    }
+                    plan.notes.push("Bind on $key at $target: folder not copied.")
+                } else if kind == "volume" && src.is_empty() {
+                    plan.unsafe = true
+                    plan.notes.push("Anonymous volume on $key at $target: data not copied.")
+                }
+            }
+        }
+    }
+    plan
+}
+
+priv fn file_collisions(s: Settings, p: FileProject, plan: FilePlan) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let rows = records(s.socket)?
+    for c in rows {
+        if belongs(c,p.name) { continue }
+        if plan.names.contains(c.summary.name) { fail Problem { message:"Fixed container_name is already in use. Change it before deployment." } }
+        for binding in c.summary.ports {
+            let pair = binding.split("->")
+            if pair.len() != 2 { continue }
+            let host = pair[0].split(":")
+            let target = pair[1].split("/")
+            if target.len() == 2 && plan.ports.contains("${host[host.len()-1]}/${target[1]}") { fail Problem { message:"Published port is already in use. Change it before deployment." } }
+        }
+    }
+    if !plan.volumes.is_empty() {
+        let text = resources("volumes",engine(s.socket,"/volumes",false)?,rows) ?? fail file_io()
+        for v in std.json.decode<Vec<Volume>>(text) ?? fail file_io() {
+            if plan.volumes.contains(v.name) && (v.stack ?? "") != p.name { fail Problem { message:"Volume name already exists. Choose a new volume for this duplicate." } }
+        }
+    }
+    if !plan.networks.is_empty() {
+        let text = resources("networks",engine(s.socket,"/networks",false)?,rows) ?? fail file_io()
+        for n in std.json.decode<Vec<Network>>(text) ?? fail file_io() {
+            if plan.networks.contains(n.name) && (n.stack ?? "") != p.name { fail Problem { message:"Network name already exists. Choose a new network for this duplicate." } }
+        }
+    }
+}
+
+// Match the running service and target, not just the configured source. A
+// changed mount must never turn into a new empty data directory on rename.
+priv fn file_binds(socket: str, dir: str, project: str, plan: FilePlan, deleting: bool) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let rows = std.json.Cursor.new(engine(socket,"/containers/json?all=1",false)?)
+    let actual: Map<str,str> = Map.new()
+    let bad = Problem { message:"Cannot verify the original bind location. Check the running mounts before renaming." }
+    while rows.next_elem()? is .Some(c) {
+        let .Some(mounts) = c.opt_field("Mounts")? else { continue }
+        let ms = mounts
+        while ms.next_elem()? is .Some(item) {
+            if item.str_or("Type","")? != "bind" { continue }
+            let src = item.field("Source")?.as_str()?
+            if deleting {
+                let path = std.sys.Fs.resolve(src) ?? fail bad
+                if path == dir || path.starts_with("$dir/") { fail Problem { message:"Another container uses data in this folder. Keep the original folder." } }
+            } else if (label(c,"project")? ?? "") == project {
+                let service = label(c,"service")? ?? fail bad
+                let key = "$service:${item.field("Destination")?.as_str()?}"
+                if (actual.lookup_str(key) ?? src) != src { fail bad }
+                actual.insert(key,src.clone())
+            }
+        }
+    }
+    let override = ""
+    if !plan.binds.is_empty() { override.push("services:\n") }
+    for key in plan.binds.keys() {
+        override.push("  ${std.json.encode(key)}:\n    volumes:\n")
+        for line in (plan.binds.lookup_str(key) ?? fail bad).split("\n") {
+            if line.is_empty() { continue }
+            let mount = std.json.Cursor.new(std.bytes.of_str(line))
+            let target = mount.field("target")?.as_str()?
+            let path = ref_absolute(dir,mount.field("source")?.as_str()?) ?? fail bad
+            if path.contains("$") || (actual.lookup_str("$key:$target") ?? "") != path || !(std.sys.Fs.exists(path) ?? false) { fail bad }
+            let fields = resource_fields(mount)?
+            fields.insert("source",std.json.encode(path))
+            override.push("      - ${resource_json(fields)}\n")
+        }
+    }
+    override
+}
+
+priv fn file_copy(s: Settings, p: FileProject, target: str, moving: Option<FileMove>) -> FileProject needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let rename = moving is .Some(_)
+    let dest = file_project(s,target,true)?
+    file_copy_refs(p,dest.dir)?
+    dest.configs = p.configs.clone()
+    dest.environment = p.environment.clone()
+    dest.duplicate = .Some(!rename)
+    if !rename {
+        let remote = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+        let names: Vec<str> = []
+        for v in variable_only(variable_read(s.state)?,variable_target(remote,p.name),variable_target(remote,target),true) { names.push(v.name.clone()) }
+        if !names.is_empty() { fail Problem { code:409,message:"Give $target its own variables first: ${std.text.join(names,", ")}. Nothing was copied." } }
+    }
+    let stamp = file_stamp(p)?
+    let plan = file_plan(file_model(s,p,"","",true)?,p.name)?
+    for note in plan.notes { emit("${clean(note,false)}\n") }
+    let binds = ""
+    if rename {
+        if !p.active || plan.unsafe { fail Problem { message:"Rename needs a running project without anonymous volumes or ambiguous binds." } }
+        if !plan.binds.is_empty() {
+            binds = try { file_binds(s.socket,p.dir,p.name,plan,false)? } catch { std.json.Bad { .. } => fail file_io(), _ => ? }
+            emit("Bind data stays in the original folder. Keep that folder.\n")
+        }
+        let volumes = file_volumes(s.socket,p.name)?
+        for c in records(s.socket)? {
+            if !belongs(c,p.name) { continue }
+            if c.summary.state != "running" { fail Problem { message:"Start all services before renaming." } }
+            for v in c.mounts { if !plan.volumes.contains(v) { fail Problem { message:"Cannot preserve an anonymous or unrecognized volume. Name it before renaming." } } }
+        }
+        for v in plan.volumes { if !volumes.contains(v) { fail Problem { message:"Cannot prove ownership of a volume. Rename refused; original unchanged." } } }
+    }
+    private_dir(file_root(s)?)?
+    std.sys.Fs.create_dir_mode(dest.dir,448) ?? fail file_io()
+    let snapshot = file_snapshot(s,p,"","")?
+    for f in snapshot.files {
+        let contents = snapshot.contents.lookup_str(f) ?? continue
+        let path = file_path(dest.dir,f)?
+        private_dir(std.path.parent(path) ?? fail file_io())?
+        write_private(path,contents)?
+    }
+    if rename && (!plan.volumes.is_empty() || !binds.is_empty()) {
+        let extra = "hemodock-volumes.yaml"
+        if p.files.contains(extra) { fail Problem { message:"Choose another name for hemodock-volumes.yaml before renaming." } }
+        let override = binds.clone()
+        if !plan.volumes.is_empty() { override.push("volumes:\n") }
+        for i in 0..plan.keys.len() {
+            override.push("  ${std.json.encode(plan.keys[i])}: !override {external: true, name: ${std.json.encode(plan.volumes[i])}}\n")
+        }
+        write_private("${dest.dir}/$extra",override)?
+        dest.configs.push(extra)
+    }
+    // Reserve the folder first. Recheck Docker after the potentially slow copy.
+    if moving is .Some(job) {
+        for c in records(s.socket)? { if (c.summary.stack ?? "") == target { fail file_changed() } }
+        if !conf_read(s.state,file_index(target))?.is_empty() { fail file_changed() }
+        variable_rename(s.state,job,"grant")?
+    }
+    file_discover(s,mut dest,"","")?
+    if dest.outside != p.outside { fail Problem { message:"The external references changed in the new project. Original unchanged." } }
+    let next = file_plan(file_model(s,dest,"","",true)?,dest.name)?
+    if rename && (plan.volumes != next.volumes || next.unsafe || !next.binds.is_empty()) { fail Problem { message:"Could not guarantee the same data mounts. Original unchanged." } }
+    if file_stamp(p)? != stamp { fail file_changed() }
+    file_remember(s,dest)?
+    emit("Copied project files only. Data folders and volumes were not copied.\n")
+    dest
+}

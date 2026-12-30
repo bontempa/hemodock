@@ -1,0 +1,103 @@
+namespace hemodock
+
+priv fn pk_host(origin: str) -> str { origin[if origin.starts_with("https:") { 8u64 } else { 7u64 }..].clone() }
+priv fn pk_rp(origin: str) -> str { pk_host(origin).split(":")[0].clone() }
+
+priv fn pk_origin(origin: str) -> bool {
+    if pk_default_port(origin) { return false }
+    if !origin.starts_with("https://") && !origin.starts_with("http://") { return false }
+    let parts = pk_host(origin).split(":")
+    if parts.len() > 2 { return false }
+    if parts.len() == 2 {
+        let port = number(parts[1])
+        if port == 0 || port > 65535 || parts[1] != "$port" { return false }
+    }
+    let name = parts[0].clone()
+    if name.is_empty() || name.len() > 253 || (origin.starts_with("http:") && name != "localhost") { return false }
+    let labels = name.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() { if !alnum(label.byte(i),true) && label.byte(i) != '-' { return false } }
+    }
+    // A numeric final label also covers abbreviated and octal IPv4 forms.
+    let last = labels[labels.len()-1].clone()
+    if last.starts_with("0x") { return false }
+    for i in 0..last.len() { if last.byte(i) >= 'a' && last.byte(i) <= 'z' { return true } }
+    false
+}
+
+priv fn pk_default_port(origin: str) -> bool {
+    (origin.starts_with("https://") && origin.ends_with(":443")) || (origin.starts_with("http://") && origin.ends_with(":80"))
+}
+
+priv fn pk_headers(req: Request, origin: str, machine: bool) -> bool {
+    if (req.headers.lookup_str("host") ?? "") != pk_host(origin) { return false }
+    machine || !req.post || ((req.headers.lookup_str("origin") ?? "") == origin && (req.headers.lookup_str("x-hemodock") ?? "") == "1")
+}
+
+priv fn pk_bytes(text: str) -> Vec<u8> {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(text),.UrlNoPad) ?? return []
+    if std.enc.base64_str(raw,.UrlNoPad) != text { return [] }
+    raw
+}
+
+// Match the complete algorithm identifier and DER lengths, not a claimed algorithm alone.
+priv fn pk_spki(raw: [u8], alg: i64) -> bool {
+    if alg == -7 { return raw.len() == 91 && std.enc.hex_str(raw[0..27]) == "3059301306072a8648ce3d020106082a8648ce3d03010703420004" }
+    if alg != -257 || raw.len() < 294 || raw.len() > 550 { return false }
+    let n = raw.len()
+    let prefix = std.enc.hex_str(raw[0..33])
+    if n == 294 && prefix != "30820122300d06092a864886f70d01010105000382010f003082010a0282010100" { return false }
+    if n == 422 && prefix != "308201a2300d06092a864886f70d01010105000382018f003082018a0282018100" { return false }
+    if n == 550 && prefix != "30820222300d06092a864886f70d01010105000382020f003082020a0282020100" { return false }
+    (n == 294 || n == 422 || n == 550) && raw[33] >= 128 && std.enc.hex_str(raw[n-5..]) == "0203010001"
+}
+
+@derive(std.Json)
+pub struct PkClient {
+    pub type: str
+    pub challenge: str
+    pub origin: str
+    pub crossOrigin: bool = false
+}
+
+priv fn pk_client(bytes: [u8], origin: str, challenge: str, create: bool) -> bool {
+    if bytes.len() > 2048 || !std.bytes.is_valid_utf8(bytes) { return false }
+    // Allow extensions, but never let a repeated or escaped key select a different value.
+    let cursor = std.json.Cursor.new(bytes)
+    let seen: Vec<str> = []
+    while (cursor.next_field() ?? return false) is .Some(field) {
+        let name = field.key_str() ?? return false
+        if seen.contains(name) { return false }
+        seen.push(name)
+    }
+    let data = std.json.decode<PkClient>(std.text.from_utf8_lossy(bytes)) ?? return false
+    let kind = if create { "webauthn.create" } else { "webauthn.get" }
+    data.type == kind && data.origin == origin && same(challenge,data.challenge) && !data.crossOrigin
+}
+
+priv fn pk_auth(raw: [u8], rp: str, id: str, create: bool) -> Option<u64> {
+    if raw.len() < 37 || raw.len() > 4096 || (raw[32] & 5) != 5 || ((raw[32] & 64) != 0) != create { return .None }
+    if !std.crypto.ct_eq(raw[0..32],std.crypto.sha256(std.bytes.of_str(rp))) { return .None }
+    if create {
+        if raw.len() < 55 { return .None }
+        let size = 256*raw[53].to_u64()+raw[54].to_u64()
+        if size == 0 || size > 1023 || raw.len() < 55+size || std.enc.base64_str(raw[55..55+size],.UrlNoPad) != id { return .None }
+    }
+    let counter: u64 = 0
+    for i in 33..37 { counter = 256*counter+raw[i].to_u64() }
+    .Some(counter)
+}
+
+priv fn pk_rises(before: u64, after: u64) -> bool { (before == 0 && after == 0) || after > before }
+
+priv fn pk_verify() needs { std.sys.Stdio, Lan } fails { Problem } {
+    let bad = Problem { message: "passkey verification failed" }
+    let fields = std.json.decode<Vec<str>>(user_stdin()?) ?? fail bad
+    if fields.len() != 4 { fail bad }
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(pk_bytes(fields[2]))
+    message.push_bytes(std.crypto.sha256(pk_bytes(fields[3])))
+    let _ = Lan.verify(pk_bytes(fields[0]),pk_bytes(fields[1]),message.view_of())
+    fail bad
+}

@@ -1,0 +1,13 @@
+namespace hd_terminal
+
+extern service Control {
+    fn run(marker: [u8]) -> i32 = "hd_terminal_control";
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 { return 1 }
+    provide { Control } {
+        if Control.run(std.bytes.of_str(args[0])) == 0 { 0 } else { 1 }
+    }
+}

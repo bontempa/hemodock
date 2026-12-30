@@ -1,10 +1,10 @@
 Package {
     name: "hemodock_update"
-    version: "0.1.0"
-    toolchain: "0.0.25"
+    version: "0.4.0"
+    toolchain: "0.0.28"
     entry: "hemodock_update.main"
     ffi: Ffi {
-        symbols: ["hdu_lock", "hdu_record", "hdu_path", "hdu_mount"]
+        symbols: ["hdu_lock", "hdu_record", "hdu_path", "hdu_mount", "hdu_status_open", "hdu_status_next", "hdu_status_line"]
         linux: Link { c_sources: ["journal.c"] }
     }
 }

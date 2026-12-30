@@ -3,9 +3,9 @@
 /// the user's project or interpolate its environment for a registry check.
 namespace hemodock
 
-priv fn update_run(s: Settings, args: Vec<str>, seconds: u64) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn update_run(s: Settings, args: Vec<str>, seconds: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let bad = Problem { message: "Docker command failed" }
-    let cmd = command("docker",args,s.socket,seconds*1000000000,"")
+    let cmd = docker_command(s.state,s.socket,args,seconds*1000000000)?
     cmd.stderr = .Capture
     let r = std.sys.Process.run_status(cmd) ?? fail bad
     if r.timed_out { fail Problem { message: "Docker command timed out" } }
@@ -137,9 +137,20 @@ priv fn update_observe(mut b: UpdateBook, s: Settings, mut r: UpdateRow, prev: V
 priv fn update_scan(s: Settings, mut b: UpdateBook, names: Vec<str>, cached: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
     let prev = std.mem.replace(mut b.rows,[])
     let rows = records(s.socket)?
+    let checked: Map<str,str> = Map.new()
     for c in rows {
         if c.summary.state != "running" || (!names.is_empty() && !names.contains(c.summary.name)) { continue }
         let r = update_local(s.socket,c) ?? UpdateRow { name: clean(c.summary.name,false), target: clean(c.summary.name,false), reason: "Cannot read local image details." }
+        if r.stack {
+            if checked.lookup_str(r.target) is .None {
+                let probe = try variable_check(s.state,s.socket,update_compose(s,r,rows)?,true)
+                let reason = ""
+                if probe is .Err(e) { reason = e.message.clone() }
+                checked.insert(r.target.clone(),reason.clone())
+            }
+            let issue = checked.lookup_str(r.target) ?? ""
+            if !issue.is_empty() { r.blocked = true; r.reason = issue.clone(); b.rows.push(r); continue }
+        }
         update_observe(mut b,s,mut r,prev,cached)
         if r.state == "available" {
             let plan = try {

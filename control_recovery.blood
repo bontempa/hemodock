@@ -72,16 +72,16 @@ priv fn restore_swap(state: str, mut x: Swap) needs { std.sys.Unix, std.sys.Net,
     if !candidate.is_empty() {
         x.fresh = candidate.clone()
         remember_step(state,mut x,"discard-failed")?
-        docker_quiet(x.socket,["rm","--force","--",candidate])?
+        docker_quiet(state,x.socket,["rm","--force","--",candidate])?
     }
     if original == x.saved {
         remember_step(state,mut x,"restore-name")?
-        docker_quiet(x.socket,["rename","--",x.old.clone(),x.name.clone()])?
+        docker_quiet(state,x.socket,["rename","--",x.old.clone(),x.name.clone()])?
     }
     if x.running != live {
         let action = if x.running { "start" } else { "stop" }
         remember_step(state,mut x,"restore-state")?
-        docker_quiet(x.socket,[action,"--",x.old.clone()])?
+        docker_quiet(state,x.socket,[action,"--",x.old.clone()])?
     }
     let data = engine(x.socket,"/containers/${x.old}/json",false) ?? fail swap_error()
     let row = std.json.Cursor.new(data)
@@ -92,10 +92,10 @@ priv fn restore_swap(state: str, mut x: Swap) needs { std.sys.Unix, std.sys.Net,
 priv fn run_swap(state: str, mut x: Swap, body: str, start: bool, update: Option<UpdateRow>) -> Option<UpdateRow> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem } {
     if x.running {
         remember_step(state,mut x,"stop")?
-        docker_quiet(x.socket,["stop","--",x.old.clone()])?
+        docker_quiet(state,x.socket,["stop","--",x.old.clone()])?
     }
     remember_step(state,mut x,"rename")?
-    docker_quiet(x.socket,["rename","--",x.old.clone(),x.saved.clone()])?
+    docker_quiet(state,x.socket,["rename","--",x.old.clone(),x.saved.clone()])?
     // A random staging name also identifies the new container if the create reply was lost.
     remember_step(state,mut x,"create")?
     x.fresh = new_container(x.socket,x.stage,body)?
@@ -106,10 +106,10 @@ priv fn run_swap(state: str, mut x: Swap, body: str, start: bool, update: Option
         }
     }
     remember_step(state,mut x,"install")?
-    docker_quiet(x.socket,["rename","--",x.fresh.clone(),x.name.clone()])?
+    docker_quiet(state,x.socket,["rename","--",x.fresh.clone(),x.name.clone()])?
     if start {
         remember_step(state,mut x,"start")?
-        docker_quiet(x.socket,["start","--",x.fresh.clone()])?
+        docker_quiet(state,x.socket,["start","--",x.fresh.clone()])?
         remember_step(state,mut x,"verify")?
         emit("Waiting for the replacement to stay running or pass its health check.\n")
         prove_replacement(x.socket,x.fresh)?
@@ -124,7 +124,7 @@ priv fn run_swap(state: str, mut x: Swap, body: str, start: bool, update: Option
         verified = .Some(now.clone())
     }
     remember_step(state,mut x,"commit")?
-    docker_quiet(x.socket,["rm","--",x.old.clone()])?
+    docker_quiet(state,x.socket,["rm","--",x.old.clone()])?
     verified
 }
 

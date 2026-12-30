@@ -1,0 +1,260 @@
+namespace hemodock
+
+pub struct RegistriesState {}
+
+const HUB_AUTH: str = "https://index.docker.io/v1/"
+
+@derive(std.Json)
+pub struct RegistryView {
+    pub address: str
+    pub user: str
+    pub password_set: bool
+    pub result: str
+    pub tested: u64
+}
+
+priv fn registry_address(text: str) -> str {
+    let host = std.text.lower(text.trim())
+    if host.starts_with("https://") { host = host[8..].clone() }
+    if host.ends_with("/") { host = host[0..host.len()-1].clone() }
+    if host == "index.docker.io/v1" || host == "index.docker.io" || host == "registry-1.docker.io" { return "docker.io" }
+    if !valid_target(host) { return "" }
+    let parts = host.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { return "" }
+    for label in parts[0].split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return "" }
+        for i in 0..label.len() { if !alnum(label.byte(i),true) && label.byte(i) != '-' { return "" } }
+    }
+    if parts.len() == 2 {
+        let port = number(parts[1])
+        if port == 0 || port > 65535 || "$port" != parts[1] { return "" }
+    }
+    host
+}
+
+priv fn registry_user(user: str) -> bool { valid_target(user) && !user.contains(":") && user.trim() == user }
+priv fn registry_key(address: str) -> str { if address == "docker.io" { HUB_AUTH } else { address.clone() } }
+
+priv fn registry_object(fields: Map<str,str>, key: str) -> Map<str,str> fails { Problem } {
+    let value = fields.lookup_str(key) ?? "{}"
+    resource_fields(std.json.Cursor.new(std.bytes.of_str(value))) ?? fail docker_config_error()
+}
+
+priv fn registry_pair(auths: Map<str,str>, key: str) -> Vec<str> fails { Problem } {
+    let auth = registry_object(auths,key)?
+    let encoded = std.json.decode<str>(auth.lookup_str("auth") ?? "\"\"") ?? fail docker_config_error()
+    if encoded.is_empty() { return ["",""] }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(encoded),.Standard) ?? fail docker_config_error()
+    if !std.bytes.is_valid_utf8(raw) { fail docker_config_error() }
+    let pair = std.text.from_utf8_lossy(raw)
+    let split = pair.find(":") ?? fail docker_config_error()
+    let user = pair[0..split].clone()
+    [user,pair[split+1..].clone()]
+}
+
+priv fn registry_fields(state: str, seed: bool) -> Map<str,str> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let dir = "$state/docker"
+    let bad = docker_config_error()
+    if std.sys.Fs.exists(dir) ?? fail bad {
+        if (std.sys.Fs.lstat(dir) ?? fail bad).kind != .Dir { fail bad }
+    }
+    let path = "$dir/config.json"
+    let fields = docker_fields(path,true)?
+    if seed && !(std.sys.Fs.exists(path) ?? fail bad) { return docker_config()? }
+    fields
+}
+
+priv fn registry_list(state: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let fields = registry_fields(state,false)?
+    let auths = registry_object(fields,"auths")?
+    let meta = registry_object(fields,"hemodockTests")?
+    let rows: Vec<RegistryView> = []
+    for key in auths.keys() {
+        let address = registry_address(key)
+        if address.is_empty() || key != registry_key(address) { continue }
+        let pair = registry_pair(auths,key)?
+        if !registry_user(pair[0]) { continue }
+        let data = meta.lookup_str(key) ?? "{}"
+        let row = std.json.Cursor.new(std.bytes.of_str(data))
+        let status = row.str_or("result","") ?? ""
+        let result = if status == "accepted" || status == "rejected" || status == "unreachable" { status.clone() } else { "untested" }
+        rows.push(RegistryView { address,user:pair[0].clone(),password_set:!pair[1].is_empty(),result,tested:row.u64_or("tested",0) ?? 0 })
+    }
+    std.json.encode(rows)
+}
+
+/// The Engine login endpoint used by docker login. Do not let a CLI update an
+/// external keychain, even temporarily, or return the daemon's raw diagnostic.
+priv fn registry_probe(socket: str, address: str, user: str, password: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let offline = "unreachable"
+    let fields: Map<str,str> = Map.new()
+    fields.insert("username",std.json.encode(user))
+    fields.insert("password",std.json.encode(password))
+    fields.insert("serveraddress",std.json.encode(registry_key(address)))
+    let body = resource_json(fields)
+    let until = std.sys.Clock.now()+30000000000
+    let fd = std.sys.Unix.connect(socket) ?? return offline
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true) ?? return offline
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("POST /auth HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    ask.push_str(body)
+    if !(send_by(fd,ask,until) ?? false) { return offline }
+    let got = std.bytes.Bytes.new()
+    while true {
+        if !(ready_by(fd,.Readable,until) ?? false) { return offline }
+        if (std.sys.Net.recv_upto(fd,mut got,65536) ?? return offline) == 0 { break }
+        if got.len() > 131072 { return "rejected" }
+    }
+    if (try split_reply(got.view_of(),false)) is .Ok(reply) {
+        let status = std.json.Cursor.new(reply).str_or("Status","") ?? ""
+        if status == "Login Succeeded" { return "accepted" }
+    }
+    let error = std.text.lower(std.text.from_utf8_lossy(got.view_of()))
+    for hint in ["unauthorized","denied","401","403","incorrect"] { if error.contains(hint) { return "rejected" } }
+    for hint in ["connection refused","no such host","timeout","deadline exceeded","network is unreachable","no route to host"] {
+        if error.contains(hint) { return offline }
+    }
+    "rejected"
+}
+
+priv fn registry_lock(state: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let bad = Problem { message:"Registry settings busy or unavailable." }
+    for i in 0..200 {
+        let lock = std.sys.Fs.try_lock_path("$state/registry.lock") ?? fail bad
+        if move lock is .Some(value) { return move value }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail bad
+}
+
+priv fn registry_change(s: Settings, action: str, address: str, user: str, password: str, anyway: bool) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let key = registry_key(address)
+    let result = ""
+    let rejected = Problem { message:"Sign-in failed. Check the account, password or token, and registry security settings." }
+    let offline = Problem { message:"Registry unreachable. Use Save anyway only if you trust this address." }
+    let missing = Problem { message:"No saved login for that address." }
+    let prior: Vec<str> = []
+    if action == "test" {
+        let entries = registry_object(registry_fields(s.state,false)?,"auths")?
+        prior = registry_pair(entries,key)?
+        if !registry_user(prior[0]) || prior[1].is_empty() { fail missing }
+        result = registry_probe(s.socket,address,prior[0],prior[1])
+    } else if action == "add" {
+        result = registry_probe(s.socket,address,user,password)
+        if result == "rejected" { fail rejected }
+        if result == "unreachable" && !anyway { fail offline }
+    }
+    // Merge after the slow operation; a concurrent test cannot resurrect a removed password.
+    let lock = registry_lock(s.state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let fields = registry_fields(s.state,action == "add")?
+    let auths = registry_object(fields,"auths")?
+    let meta = registry_object(fields,"hemodockTests")?
+    if action == "test" {
+        if registry_pair(auths,key)? != prior { fail Problem { message:"Login changed during test. Test it again." } }
+    } else {
+        if action == "remove" && !auths.contains_str(key) { fail missing }
+        let entry = registry_object(auths,key)?
+        for k in ["auth","username","password","identitytoken","registrytoken","serveraddress"] { let _ = entry.remove(k) }
+        if action == "add" {
+            let auth = std.enc.base64_str(std.bytes.of_str("$user:$password"),.Standard)
+            entry.insert("auth",std.json.encode(auth))
+        }
+        if entry.len() == 0 { let _ = auths.remove(key) } else { auths.insert(key.clone(),resource_json(entry)) }
+        fields.insert("auths",resource_json(auths))
+        // An explicit empty per-host helper selects Docker's file store even
+        // with a global credsStore. Keep it on removal to avoid silent fallback.
+        let helpers = registry_object(fields,"credHelpers")?
+        helpers.insert(key.clone(),"\"\"")
+        fields.insert("credHelpers",resource_json(helpers))
+    }
+    if action == "remove" { let _ = meta.remove(key) } else {
+        let record: Map<str,str> = Map.new()
+        record.insert("result",std.json.encode(result))
+        record.insert("tested","${wall_seconds()}")
+        meta.insert(key.clone(),resource_json(record))
+    }
+    fields.insert("hemodockTests",resource_json(meta))
+    let text = resource_json(fields)
+    if text.len() > 8388608 { fail docker_config_error() }
+    private_dir("${s.state}/docker")?
+    write_private("${s.state}/docker/config.json",text)?
+    if result == "rejected" { fail rejected }
+    if result == "unreachable" && action == "test" { fail offline }
+    if result == "unreachable" { emit("$address: login saved without verification. Test it when the registry is reachable.\n") }
+    else if action == "remove" { emit("$address: login removed.\n") }
+    else { emit("$address: sign-in succeeded.\n") }
+}
+
+priv fn registry_password(value: str) -> bool {
+    !value.is_empty() && value.len() <= 8192 && !value.contains("\n") && !value.contains("\r") && !value.contains("\x00")
+}
+
+priv fn route_registries(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    if gate(s,req,if req.post { ADMIN } else { MANAGE }) is .Some(no) { return no.clone() }
+    if !req.server.is_empty() { return refuse(409,"Manage these shared logins on the local server.") }
+    if !req.post && parts.len() == 3 { return park_read(mut s,req,"registries","","","",.None)? }
+    if !req.post || parts.len() != 4 { return refuse(404,"not found") }
+    let action = parts[3].clone()
+    let row = std.json.Cursor.new(std.bytes.of_str(body))
+    let address = registry_address(row.str_or("address","")?)
+    if address.is_empty() { return refuse(400,"Enter a registry host and optional port, without a path.") }
+    let args: Vec<str> = ["registry",action.clone(),address.clone()]
+    let input = ""
+    if action == "add" {
+        let user = row.str_or("user","")?
+        input = row.str_or("password","")?
+        if !registry_user(user) || !registry_password(input) { return refuse(400,"Enter a username and password or token.") }
+        args.push(user)
+        if row.bool_or("anyway",false)? { args.push("--save-anyway") }
+    } else if action != "remove" && action != "test" { return refuse(404,"not found") }
+    start_job(mut s,JobSpec { kind:"registry",target:address,action,args,input,by:req.who.name.clone(),peer:req.peer.clone() })?
+}
+
+priv fn tick_registries(mut _s: Server, _now: u64) {}
+priv fn done_registries(mut _s: Server, _spec: TaskSpec, _ok: bool, _output: str) {}
+
+priv fn command_registries(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let a = s.rest.clone()
+    let bad = Usage { message:"registry list | add ADDRESS USER [--save-anyway] (password on stdin) | test ADDRESS | remove ADDRESS" }
+    if a.len() == 1 && a[0] == "list" { emit("${registry_list(s.state)?}\n"); return }
+    if a.len() < 2 { fail bad }
+    let address = registry_address(a[1])
+    if address.is_empty() { fail bad }
+    let user = ""
+    let password = ""
+    let anyway = a.len() == 4 && a[3] == "--save-anyway"
+    if a[0] == "add" {
+        if (a.len() != 3 && !anyway) || !registry_user(a[2]) { fail bad }
+        user = a[2].clone()
+        password = resource_input()?
+        if password.ends_with("\n") { password = password[0..password.len()-1].clone() }
+        if password.ends_with("\r") { password = password[0..password.len()-1].clone() }
+        if !registry_password(password) { fail bad }
+    } else if a.len() != 2 || (a[0] != "test" && a[0] != "remove") { fail bad }
+    let turn = begin_turn(s.state,"registry",address,a[0])?
+    let result = try registry_change(s,a[0],address,user,password,anyway)
+    end_turn(s.state,turn,result.is_ok())?
+    if result is .Err(e) { fail e.clone() }
+}
+
+/// Even a daemon diagnostic may include a registry's response. Fail closed
+/// on a matching password, Basic credential or echoed environment token.
+priv fn registry_output(state: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let hidden = "Compose output withheld because it may contain a credential.\n"
+    if text.is_empty() { return "" }
+    for (_,value) in std.sys.Env.vars() {
+        if value.len() >= 16 && text.trim() == value { return hidden }
+    }
+    let fields = registry_fields(state,false) ?? return hidden
+    let auths = registry_object(fields,"auths") ?? return hidden
+    if auths.len() > 256 { return hidden }
+    for key in auths.keys() {
+        let pair = registry_pair(auths,key) ?? return hidden
+        if pair[1].is_empty() { continue }
+        let auth = std.enc.base64_str(std.bytes.of_str("${pair[0]}:${pair[1]}"),.Standard)
+        if text.contains(pair[1]) || text.contains(auth) { return hidden }
+    }
+    text.clone()
+}

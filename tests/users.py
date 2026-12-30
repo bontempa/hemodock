@@ -96,6 +96,10 @@ def test():
                     for u in ['jo','owner']:account('remove',None,dict(name=u))
                 with check('stack-limited overview, search, inspect, logs, action and areas'):
                     o=c.api('overview',auth=False,extra=a);assert len(o['containers'])==1 and 'forbidden' not in str(o)
+                    assert 'dashboard' not in o
+                    view=c.api('overview',auth=False,extra=a+['X-Hemodock-View: 1']);assert len(view['containers'])==1
+                    assert view['dashboard']['children']==[[0]] and view['dashboard']['loose']==[]
+                    assert 'forbidden' not in str(view) and all(i==0 for i in view['dashboard']['attention'])
                     for path in ['containers/hidden','containers/missing','containers/hidden/logs','inventory','templates','metrics','users/list','overview?server=remote','images']:
                         ask('/api/'+path,404,a)
                     ask('/api/containers/hidden/start',404,a,{})
@@ -115,7 +119,11 @@ def test():
                     assert account('me',a)['keys'][0]['last']>0
                     account('revoke',a,dict(name='ci'));ask('/api/job',401,bearer)
                 with check('TOTP and single-use recovery'):
-                    seed=account('setup',a,{})
+                    assert isinstance(account('setup',a,{}),str)
+                    setup=json.loads(ask('/api/users/setup',200,a+['X-Hemodock-View: 1'],{})[1])
+                    seed=setup['secret']
+                    assert setup['uri']==f'otpauth://totp/Hemodock:alice?secret={seed}&issuer=Hemodock'
+                    assert setup['qr_path'].startswith('M0 0h1v1h-1z') and seed not in db.read_text()
                     assert changed('confirm',a,dict(id=seed,code=otp(seed)),401)=={'error':'sign in'}
                     changed('confirm',a,dict(id=seed,code='bad',current=password),400)
                     assert not account('me',a)['info']['two_step']

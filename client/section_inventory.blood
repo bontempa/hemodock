@@ -1,0 +1,142 @@
+/// Inventory payloads, cleanup previews, and destructive-action guards.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionInventoryDraft {
+    pub kind: str
+    pub name: str
+    pub driver: str
+    pub labels: str
+    pub gateway: str = ""
+    pub subnet: str = ""
+    pub internal: bool = false
+    pub attachable: bool = false
+}
+
+priv fn section_error(message: str) -> str { "{\"error\":${std.json.encode(message)}}" }
+
+priv fn section_request(path: str, request: str) -> str {
+    "{\"path\":${std.json.encode(path)},\"request\":$request}"
+}
+
+priv fn section_inventory_create(d: SectionInventoryDraft) -> str {
+    if d.kind != "network" && d.kind != "volume" { return section_error("Unknown inventory kind.") }
+    let labels: Map<str,str> = Map.new()
+    for line in d.labels.split("\n") {
+        if line.is_empty() { continue }
+        let at = line.find("=") ?? 0
+        if at == 0 { return section_error("Use key=value for each label.") }
+        labels.insert(line[0..at].clone(), line[at+1..].clone())
+    }
+    let encoded: Vec<str> = []
+    for key in labels.keys() {
+        let value = labels.lookup_str(key) ?? continue
+        encoded.push("${std.json.encode(key)}:${std.json.encode(value)}")
+    }
+    let entries = std.text.join(encoded, ",")
+    let config = "\"Labels\":{$entries}"
+    if !d.driver.is_empty() { config.push(",\"Driver\":${std.json.encode(d.driver)}") }
+    if d.kind == "network" {
+        if !d.gateway.is_empty() && d.subnet.is_empty() { return section_error("Add the subnet for this gateway.") }
+        config.push(",\"Internal\":${std.json.encode(d.internal)},\"Attachable\":${std.json.encode(d.attachable)}")
+        if !d.subnet.is_empty() {
+            config.push(",\"IPAM\":{\"Config\":[{\"Subnet\":${std.json.encode(d.subnet)},\"Gateway\":${std.json.encode(d.gateway)}}]}")
+        }
+    }
+    section_request("/api/inventory/${d.kind}/create", "{\"name\":${std.json.encode(d.name)},\"config\":{$config}}")
+}
+
+@derive(std.Json)
+struct SectionNetworkUsers { pub containers: Vec<str>, pub users: Vec<str> }
+
+@derive(std.Json)
+struct SectionNetworkChoices { pub connect: Vec<str>, pub disconnect: Vec<str> }
+
+priv fn section_network_options(d: SectionNetworkUsers) -> SectionNetworkChoices {
+    let users: Map<str,bool> = Map.new()
+    for name in d.users { users.insert(name.clone(), true) }
+    let connect: Vec<str> = []
+    let disconnect: Vec<str> = []
+    for name in d.containers {
+        if users.lookup_str(name).is_some() { disconnect.push(name.clone()) } else { connect.push(name.clone()) }
+    }
+    SectionNetworkChoices { connect: move connect, disconnect: move disconnect }
+}
+
+priv fn section_push_destination(ref: str) -> str {
+    let at = ref.find("/") ?? return "docker.io/library/$ref"
+    let first = ref[0..at]
+    if first == "localhost" || first.contains(".") || first.contains(":") { ref.clone() } else { "docker.io/$ref" }
+}
+
+@derive(std.Json)
+struct SectionDiskRow {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub bytes: i64
+    pub available: bool
+    pub stack: str = ""
+}
+
+@derive(std.Json)
+struct SectionDiskGroup { pub kind: str, pub title: str, pub measured: i64 = 0, pub removable: i64 = 0, pub choices: Vec<u64> = [] }
+
+priv fn section_disk_groups(rows: Vec<SectionDiskRow>) -> Vec<SectionDiskGroup> {
+    let groups: Vec<SectionDiskGroup> = [
+        SectionDiskGroup { kind: "container", title: "Stopped containers" },
+        SectionDiskGroup { kind: "image", title: "Unused images" },
+        SectionDiskGroup { kind: "network", title: "Unused networks" },
+        SectionDiskGroup { kind: "cache", title: "Unused build cache" },
+        SectionDiskGroup { kind: "volume", title: "Unused volumes" },
+        SectionDiskGroup { kind: "stack", title: "Belongs to a stack that is down" }]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let index = match r.kind {
+            "container" => 0u64, "image" => 1u64, "network" => 2u64, "cache" => 3u64,
+            "volume" => if r.stack.is_empty() { 4u64 } else { 5u64 },
+            _ => continue,
+        }
+        let bytes = std.num.max(0i64, r.bytes)
+        groups[index].measured += bytes
+        if r.available || r.kind == "cache" {
+            groups[index].choices.push(i)
+            groups[index].removable += bytes
+        }
+    }
+    groups
+}
+
+@derive(std.Json)
+struct SectionDiskSelection { pub ids: Vec<str>, pub count: u64, pub bytes: i64, pub volumes: bool, pub title: str, pub note: str }
+
+priv fn section_disk_selection(rows: Vec<SectionDiskRow>) -> SectionDiskSelection {
+    let ids: Vec<str> = []
+    let notes: Vec<str> = []
+    let bytes = 0i64
+    let volumes = false
+    for r in rows {
+        let stack = r.stack
+        let suffix = if stack.is_empty() { "" } else { " (stack: $stack)" }
+        notes.push("${r.kind}: ${r.name}$suffix")
+        ids.push(r.id.clone())
+        bytes += std.num.max(0i64, r.bytes)
+        volumes = volumes || r.kind == "volume"
+    }
+    let count = ids.len()
+    let listed = std.text.join(notes, " · ")
+    SectionDiskSelection { ids: move ids, count, bytes, volumes, title: "Remove $count selected items?",
+        note: "$listed. Container files and all data in selected volumes will be lost." }
+}
+
+@derive(std.Json)
+struct SectionDelete { pub ids: Vec<str> = [], pub require_text: bool, pub confirm: str = "", pub current: bool = true }
+
+priv fn section_delete(d: SectionDelete) -> str {
+    if d.require_text && d.confirm != "delete" { return section_error("Type delete to confirm.") }
+    if !d.current { return section_error("This selection has changed. Review it again.") }
+    if d.ids.is_empty() { return "{}" }
+    let ids = std.json.encode(d.ids)
+    let confirmation = if d.require_text { ",\"confirm\":${std.json.encode(d.confirm)}" } else { "" }
+    section_request("/api/inventory/system/clean", "{\"ids\":$ids$confirmation}")
+}

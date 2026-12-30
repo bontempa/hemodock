@@ -69,6 +69,17 @@ priv fn git_path(path: str) -> bool {
     true
 }
 
+priv fn git_configs(text: str) -> bool {
+    let names = text.split(",")
+    if text.is_empty() || text.len() > 4096 || names.len() > 32 { return false }
+    for name in names { if !git_path(name) { return false } }
+    true
+}
+
+priv fn git_environment(path: str) -> bool {
+    path.is_empty() || git_path(path) || (path.starts_with("/") && git_path(path[1..]))
+}
+
 priv fn git_url(url: str, local: bool) -> bool {
     if local && url.starts_with("file:///") { return git_path(url[8..]) }
     let scp = url.starts_with("git@")
@@ -103,8 +114,8 @@ priv fn git_local() -> bool needs { std.sys.Env } { (std.sys.Env.var("HEMODOCK_T
 priv fn git_validate(x: GitSource) needs { std.sys.Env } fails { Problem } {
     if !valid_name(x.name,true) || !git_url(x.url,git_local()) || !git_path(x.branch) || x.branch.contains("..") || x.branch.ends_with(".") { fail git_bad() }
     for p in x.branch.split("/") { if p.starts_with(".") || p.ends_with(".lock") { fail git_bad() } }
-    if x.minutes > 525600 || (x.folder != "." && !git_path(x.folder)) || !git_path(x.file) { fail git_bad() }
-    if !x.env.is_empty() && (!x.env.starts_with("/") || !git_path(x.env[1..])) { fail git_bad() }
+    if x.minutes > 525600 || (x.folder != "." && !git_path(x.folder)) || !git_configs(x.file) { fail git_bad() }
+    if !git_environment(x.env) { fail git_bad() }
 }
 
 priv fn git_catalog(state: str) -> Vec<GitRecord> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
@@ -119,8 +130,8 @@ priv fn git_catalog(state: str) -> Vec<GitRecord> needs { std.sys.Fs, std.sys.En
         if !git_sha(r.id) || !git_sha(r.secret) { fail git_damage() }
         for id in r.source.history { if !git_sha(id) { fail git_damage() } }
         for saved in r.releases {
-            if !git_sha(saved.id) || !git_path(saved.file) || (saved.folder != "." && !git_path(saved.folder)) { fail git_damage() }
-            if !saved.env.is_empty() && (!saved.env.starts_with("/") || !git_path(saved.env[1..])) { fail git_damage() }
+            if !git_sha(saved.id) || !git_configs(saved.file) || (saved.folder != "." && !git_path(saved.folder)) { fail git_damage() }
+            if !git_environment(saved.env) { fail git_damage() }
         }
         if !r.source.deployed.is_empty() && !r.source.history.contains(r.source.deployed) { fail git_damage() }
     }

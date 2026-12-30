@@ -1,0 +1,48 @@
+namespace hemodock
+
+test "gzip budget and exact member boundaries use positioned reads" {
+    provide { std.sys.Host, TransferIO } {
+        let path = "${std.sys.temp_dir()}/hemodock-inflate-${random_hex()?}"
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+        defer std.sys.Fs.close_quiet(move file)
+        let input = std.sys.Fs.open(path,.Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        std.sys.Fs.remove(path)?
+        let out = file.borrow().raw_fd()
+        let fd = input.borrow().raw_fd()
+        // gzip(65539 copies of x), large enough to require multiple output steps.
+        let gzip = std.enc.base64_decode_vec(std.bytes.of_str("H4sIAAAAAAAC/+3BAQ0AAADCoNqP72YOoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAGyXdxUgMAAQA="),.Standard)?
+        transfer_write(out,[1,2,3])?
+        transfer_write(out,gzip)?
+        transfer_write(out,gzip)?
+        assert transfer_inflated(fd,3,gzip.len(),65539) == 65539
+        assert transfer_inflated(fd,3,gzip.len(),65538) == -2
+        assert transfer_inflated(fd,3,gzip.len()-1,65539) == -1
+        assert transfer_inflated(fd,3,gzip.len()*2,65539) == -1
+        assert transfer_inflated(fd,3,gzip.len()+1,65539) == -1
+        assert transfer_inflated(fd,2,gzip.len()+1,65539) == -1
+        let end: [u8;1] = [0;1]
+        assert TransferIO.read(fd,mut end) == 1 && end[0] == 1
+    }
+}
+
+priv fn fixture_pipe(seconds:str) -> BrowsePipe needs { TransferIO } fails { Problem } {
+    let args = browse_pack(["/bin/sleep",seconds.clone()])?
+    let env = browse_pack(["PATH=/bin:/usr/bin"])?
+    let pair = TransferIO.pipe(-1,args.view_of(),env.view_of())
+    if pair < 0 { fail transfer_error() }
+    BrowsePipe { pid:(pair/4294967296).to_i32(),fd:(pair%4294967296).to_i32() }
+}
+
+test "cancelling one native pipe child does not reap or kill its sibling" {
+    provide { std.sys.Host, TransferIO } {
+        let cancelled = fixture_pipe("10")?
+        defer browse_stop(cancelled)
+        let sibling = fixture_pipe("1")?
+        defer browse_stop(sibling)
+        browse_cancel(cancelled.pid)
+        assert TransferIO.wait(cancelled.pid,0) == -1
+        assert TransferIO.wait(sibling.pid,0) == -2
+        assert browse_reap(sibling.pid) == 0
+    }
+}

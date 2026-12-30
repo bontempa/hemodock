@@ -1,0 +1,525 @@
+/// Pure projections for the local Compose drawer. No draft is retained in WASM.
+namespace hemodock_client.editor
+
+priv fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 45
+}
+
+priv fn scalar_width(c: u8) -> u64 {
+    if c < 128 { 1u64 } else if c < 224 { 2u64 } else if c < 240 { 3u64 } else { 4u64 }
+}
+
+// ECMAScript whitespace (including BOM, excluding NEL U+0085).
+priv fn space(s: str) -> bool {
+    match s {
+        " " | "\t" | "\n" | "\r" | "\u{000b}" | "\u{000c}" | " " | " " | " " | " " | " " | " " | " " | " " | " " | " " | " " | " " | " " | "\u{2028}" | "\u{2029}" | " " | " " | "　" | "\u{feff}" => true,
+        _ => false,
+    }
+}
+
+priv fn left_space(s: str) -> u64 {
+    let i = 0u64
+    while i < s.len() {
+        let end = i + scalar_width(s.byte(i))
+        if !space(s[i..end]) { break }
+        i = end
+    }
+    i
+}
+
+pub fn trim_space(s: str) -> str {
+    let start = left_space(s)
+    let end = start
+    let i = start
+    while i < s.len() {
+        let next = i + scalar_width(s.byte(i))
+        if !space(s[i..next]) { end = next }
+        i = next
+    }
+    s[start..end].clone()
+}
+
+struct ConversionError { message: str }
+
+priv fn words(line: str) -> Vec<str> fails { ConversionError } {
+    let args: Vec<str> = []
+    let quote = 0u8
+    let part = std.bytes.Bytes.new()
+    let active = false
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        let end = i + scalar_width(c)
+        if c == 92 && quote != 39 {
+            i = end
+            if i == line.len() { fail ConversionError { message: "Complete the command first." } }
+            let next = i + scalar_width(line.byte(i))
+            if line.byte(i) != 10 { part.push_str(line[i..next]); active = true }
+            i = next
+            continue
+        }
+        if quote != 0 {
+            if c == quote { quote = 0 } else { part.push_str(line[i..end]) }
+        } else if c == 34 || c == 39 { quote = c; active = true }
+        else if space(line[i..end]) {
+            if active { args.push(part.to_str() ?? ""); part = std.bytes.Bytes.new(); active = false }
+        } else { part.push_str(line[i..end]); active = true }
+        i = end
+    }
+    if quote != 0 { fail ConversionError { message: "Close the quotation marks first." } }
+    if active { args.push(part.to_str() ?? "") }
+    args
+}
+
+priv fn option_key(flag: str) -> str {
+    match flag {
+        "name" => "container_name", "p" | "publish" => "ports", "volume" | "v" => "volumes",
+        "e" | "env" => "environment", "restart" => "restart", "network" | "net" => "networks",
+        "l" | "label" => "labels", "user" | "u" => "user", "device" => "devices", "cap-add" => "cap_add",
+        "memory" | "m" => "mem_limit", "cpus" => "cpus", "entrypoint" => "entrypoint",
+        "i" | "interactive" => "stdin_open", "t" | "tty" => "tty", "privileged" => "privileged", _ => "",
+    }
+}
+
+struct ComposeField { key: str, value: str, list: Vec<str> = [], array: bool = false }
+
+priv fn field(mut fields: Vec<ComposeField>, key: str, value: str, append: bool, array: bool) {
+    for i in 0..fields.len() {
+        if fields[i].key != key { continue }
+        if append { fields[i].list.push(value.clone()) }
+        else { fields[i].value = value.clone(); fields[i].list = if array { [value.clone()] } else { [] } }
+        return
+    }
+    fields.push(ComposeField { key: key.clone(), value: value.clone(), list: if array { [value.clone()] } else { [] }, array })
+}
+
+priv fn named_volume(value: str) -> str {
+    let i = 0u64
+    while i < value.len() && word(value.byte(i)) { i += 1 }
+    if i > 0 && i < value.len() && value.byte(i) == 58 { value[..i].clone() } else { "" }
+}
+
+priv fn external(mut names: Vec<str>, name: str) {
+    for old in names { if old == name { return } }
+    names.push(name.clone())
+}
+
+priv fn single_line(text: str) -> bool {
+    !text.contains("\n") && !text.contains("\r") && !text.contains("\u{2028}") && !text.contains("\u{2029}")
+}
+
+@derive(std.Json)
+pub struct Converted { pub text: str = "", pub unknown: Vec<str> = [], pub error: str = "" }
+
+priv fn convert(line: str) -> Converted fails { ConversionError } {
+    let args = words(line)?
+    if args.len() < 2 || args[0] != "docker" || args[1] != "run" { fail ConversionError { message: "Start with docker run." } }
+    let fields: Vec<ComposeField> = [ComposeField { key: "image", value: "" }]
+    let networks: Vec<str> = []
+    let volumes: Vec<str> = []
+    let unknown: Vec<str> = []
+    let i = 2u64
+    while i < args.len() && args[i].starts_with("-") {
+        let opt = args[i].clone()
+        i += 1
+        if opt == "--" { break }
+        let short = opt.len() > 1
+        for j in 1..opt.len() {
+            let c = opt.byte(j)
+            if c != 100 && c != 105 && c != 116 { short = false; break }
+        }
+        if short {
+            if opt.contains("i") { field(mut fields, "stdin_open", "true", false, false) }
+            if opt.contains("t") { field(mut fields, "tty", "true", false, false) }
+            continue
+        }
+        if opt == "--detach" { continue }
+        let equal = opt.find("=") ?? opt.len()
+        let flag = ""
+        let attached: Option<str> = .None
+        if opt.starts_with("--") && equal > 2 {
+            if equal == opt.len() || single_line(opt[equal+1..]) {
+                flag = opt[2..equal].clone()
+                if equal < opt.len() { attached = .Some(opt[equal+1..].clone()) }
+            }
+        } else if opt.len() > 1 && opt.byte(1) >= 97 && opt.byte(1) <= 122 && single_line(opt[2..]) {
+            flag = opt[1..2].clone()
+            if opt.len() > 2 { attached = .Some((if opt.len() > 3 && opt.byte(2) == 61 { opt[3..] } else { opt[2..] }).clone()) }
+        }
+        let key = option_key(flag)
+        if key.is_empty() { unknown.push(opt[..equal].clone()); continue }
+        if key == "privileged" || key == "stdin_open" || key == "tty" {
+            field(mut fields,key,if attached == .Some("false") { "false" } else { "true" },false,false)
+            continue
+        }
+        let value = match attached {
+            .Some(v) => v,
+            .None => {
+                if i == args.len() { fail ConversionError { message: "Missing a value for $opt" } }
+                i += 1
+                args[i-1].clone()
+            },
+        }
+        if key == "networks" && (value.starts_with("none") || value.starts_with("host") || value.starts_with("container:")) {
+            field(mut fields,"network_mode",value,false,false)
+        } else {
+            let list = match key { "ports" | "volumes" | "environment" | "labels" | "devices" | "cap_add" | "networks" => true, _ => false }
+            field(mut fields,key,value,list,list || key == "entrypoint")
+            if key == "networks" { external(mut networks,value) }
+            if key == "volumes" {
+                let name = named_volume(value)
+                if !name.is_empty() { external(mut volumes,name) }
+            }
+        }
+    }
+    if i == args.len() { fail ConversionError { message: "Include an image name." } }
+    fields[0].value = args[i].clone()
+    i += 1
+    if i < args.len() {
+        let command: Vec<str> = []
+        for j in i..args.len() { command.push(args[j].clone()) }
+        fields.push(ComposeField { key: "command", value: "", list: move command, array: true })
+    }
+    let yaml = "services:\n  app:\n"
+    for f in fields {
+        let value = if f.array { std.json.encode(f.list.clone()) }
+            else if f.key == "privileged" || f.key == "stdin_open" || f.key == "tty" { f.value.clone() }
+            else { std.json.encode(f.value.clone()) }
+        yaml.push("    ${f.key}: ")
+        // Avoid Compose interpolation; JSON quoting keeps values scalar and inert.
+        yaml.push(literal_dollars(value))
+        yaml.push("\n")
+    }
+    external_yaml(mut yaml,"networks",networks)
+    external_yaml(mut yaml,"volumes",volumes)
+    Converted { text: move yaml, unknown: move unknown }
+}
+
+priv fn literal_dollars(value: str) -> str {
+    if !value.contains("$") { return value.clone() }
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    for i in 0..value.len() {
+        if value.byte(i) != 36 { continue }
+        out.push_str(value[at..i]); out.push_byte(36); out.push_byte(36)
+        at = i+1
+    }
+    out.push_str(value[at..])
+    out.to_str() ?? ""
+}
+
+priv fn external_yaml(mut yaml: str, label: str, names: Vec<str>) {
+    if names.is_empty() { return }
+    yaml.push("$label:\n")
+    for name in names { yaml.push("  ${std.json.encode(name)}: {external: true}\n") }
+}
+
+@derive(std.Json)
+struct Revision { current: str, selected: str }
+
+@derive(std.Json)
+struct Ink { text: str, tone: str = "" }
+
+struct DiffRow { a: u64, b: u64, sign: str, line: str }
+struct Hunk { start: u64, end: u64 }
+
+priv fn count_lines(text: str) -> u64 {
+    let n = 1u64
+    for i in 0..text.len() { if text.byte(i) == 10 { n += 1 } }
+    n
+}
+
+priv fn line_end(text: str, i: u64) -> u64 {
+    let j = i
+    while j < text.len() && text.byte(j) != 10 { j += 1 }
+    j
+}
+
+priv fn line_start(text: str, i: u64) -> u64 {
+    let j = i
+    while j > 0 && text.byte(j-1) != 10 { j -= 1 }
+    j
+}
+
+priv fn split_lines(text: str, n: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity(n)
+    let i = 0u64
+    for _ in 0..n {
+        let j = line_end(text,i)
+        lines.push(text[i..j].clone())
+        i = j+1
+    }
+    lines
+}
+
+priv fn hunk(a: u64, an: u64, b: u64, bn: u64) -> Ink {
+    Ink { text: "@@ -$a,$an +$b,$bn @@\n" }
+}
+
+// The large-file replacement computes common edges without allocating per line.
+priv fn replace_middle(mut out: Vec<Ink>, a: str, b: str, na: u64, nb: u64) {
+    let p = 0u64
+    let ai = 0u64
+    let bi = 0u64
+    while p < na && p < nb {
+        let x = line_end(a,ai)
+        let y = line_end(b,bi)
+        if a[ai..x] != b[bi..y] { break }
+        p += 1
+        if p < na { ai = x+1 }
+        if p < nb { bi = y+1 }
+    }
+    let q = 0u64
+    let ae = a.len()
+    let be = b.len()
+    while q < na-p && q < nb-p {
+        let x = line_start(a,ae)
+        let y = line_start(b,be)
+        if a[x..ae] != b[y..be] { break }
+        q += 1
+        if x > 0 { ae = x-1 }
+        if y > 0 { be = y-1 }
+    }
+    out.push(hunk(p+1,na-p-q,p+1,nb-p-q))
+    replacement(mut out,a,ai,na-p-q,"-","removed")
+    replacement(mut out,b,bi,nb-p-q,"+","added")
+}
+
+priv fn replacement(mut out: Vec<Ink>, text: str, start: u64, n: u64, sign: str, tone: str) {
+    if n == 0 { return }
+    let part = std.bytes.Bytes.new()
+    let i = start
+    for _ in 0..n {
+        let j = line_end(text,i)
+        part.push_str(sign); part.push_str(text[i..j]); part.push_str("\n")
+        i = j+1
+    }
+    out.push(Ink { text: part.to_str() ?? "", tone: tone.clone() })
+}
+
+priv fn diff(input: Revision) -> Vec<Ink> {
+    if input.current == input.selected { return [Ink { text: "No differences." }] }
+    let out: Vec<Ink> = [Ink { text: "--- Current\n+++ Selected version\n" }]
+    let na = count_lines(input.current)
+    let nb = count_lines(input.selected)
+    let width = nb+1
+    let cells = (na+1)*width
+    if cells > 2000000 || na+nb > 10000 {
+        replace_middle(mut out,input.current,input.selected,na,nb)
+        return out
+    }
+    let a = split_lines(input.current,na)
+    let b = split_lines(input.selected,nb)
+    let lcs: Vec<u16> = Vec.with_capacity(cells)
+    for _ in 0..cells { lcs.push(0u16) }
+    for ai in 0..na {
+        let i = na-1-ai
+        for bi in 0..nb {
+            let j = nb-1-bi
+            let k = i*width+j
+            lcs[k] = if a[i] == b[j] { 1u16+lcs[k+width+1] } else { std.num.max(lcs[k+width],lcs[k+1]) }
+        }
+    }
+    let rows: Vec<DiffRow> = []
+    let hunks: Vec<Hunk> = []
+    let i = 0u64
+    let j = 0u64
+    while i < na || j < nb {
+        let k = i*width+j
+        if i < na && j < nb && a[i] == b[j] {
+            rows.push(DiffRow { a: i, b: j, sign: " ", line: a[i].clone() }); i += 1; j += 1
+            continue
+        }
+        let start = if rows.len() < 3 { 0u64 } else { rows.len()-3 }
+        let end = rows.len()+4
+        let n = hunks.len()
+        if n > 0 && hunks[n-1].end >= start { hunks[n-1].end = end } else { hunks.push(Hunk { start, end }) }
+        if j == nb || (i < na && lcs[k+width] >= lcs[k+1]) {
+            rows.push(DiffRow { a: i, b: j, sign: "-", line: a[i].clone() }); i += 1
+        } else { rows.push(DiffRow { a: i, b: j, sign: "+", line: b[j].clone() }); j += 1 }
+    }
+    rows.push(DiffRow { a: i, b: j, sign: "", line: "" })
+    for h in hunks {
+        let end = std.num.min(h.end,rows.len()-1)
+        let f = rows[h.start]
+        let t = rows[end]
+        let an = t.a-f.a
+        let bn = t.b-f.b
+        out.push(hunk(f.a+(if an > 0 { 1u64 } else { 0u64 }),an,f.b+(if bn > 0 { 1u64 } else { 0u64 }),bn))
+        for k in h.start..end {
+            let r = rows[k]
+            out.push(Ink { text: "${r.sign}${r.line}\n", tone: if r.sign == "+" { "added" } else if r.sign == "-" { "removed" } else { "" } })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+struct Draft { text: str, baseline: str }
+
+@derive(std.Json)
+struct Painted { dirty: bool, status: str, numbers: str, ink: Vec<Ink> }
+
+priv fn highlight(line: str) -> Ink {
+    let start = left_space(line)
+    if start < line.len() && line.byte(start) == 35 {
+        let i = start+1
+        while i < line.len() {
+            let end = i+scalar_width(line.byte(i))
+            let c = line[i..end]
+            if c == "\r" || c == "\u{2028}" || c == "\u{2029}" { break }
+            i = end
+        }
+        return Ink { text: line[..i].clone(), tone: "comment" }
+    }
+    let i = start
+    while i < line.len() && word(line.byte(i)) { i += 1 }
+    if i > start {
+        i += left_space(line[i..])
+        if i < line.len() && (line.byte(i) == 58 || line.byte(i) == 61) {
+            return Ink { text: line[..i+1].clone(), tone: "key" }
+        }
+    }
+    Ink { text: "" }
+}
+
+priv fn paint(d: Draft) -> Painted {
+    let dirty = d.text != d.baseline
+    let numbers = std.bytes.Bytes.new()
+    let n = count_lines(d.text)
+    for i in 1..n+1 { numbers.push_str("$i\n") }
+    numbers.push_str("\n")
+    let ink: Vec<Ink> = []
+    if n > 5000 { ink.push(Ink { text: "${d.text}\n\n\n" }) }
+    else {
+        for line in split_lines(d.text,n) {
+            let marked = highlight(line)
+            let width = marked.text.len()
+            if width > 0 { ink.push(move marked) }
+            ink.push(Ink { text: "${line[width..]}\n" })
+        }
+        ink.push(Ink { text: "\n" })
+    }
+    Painted { dirty, status: if dirty { "Unsaved changes" } else { "No changes" }, numbers: numbers.to_str() ?? "", ink: move ink }
+}
+
+@derive(std.Json)
+struct Guard { kind: str, dirty: bool, writing: bool = false }
+
+priv fn guard(input: Guard) -> str {
+    if input.kind == "leave" || input.kind == "select" {
+        if input.writing { return "A file action is still in progress. Leave without waiting for its result?" }
+        if input.dirty { return "Discard unsaved changes?" }
+    } else if input.dirty {
+        if input.kind == "versions" { return "Save or discard your changes before restoring a version." }
+        return "Save your changes first."
+    }
+    ""
+}
+
+@derive(std.Json)
+struct Action {
+    op: str, fresh: bool, stack: str, name: str, id: str, version: str,
+}
+
+@derive(std.Json)
+struct Step {
+    next: str, path: str = "", target: str = "", op: str = "", message: str = "", warning: str = "",
+}
+
+pub fn stack_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (i > 0 && (c == 95 || c == 45))) { return false }
+    }
+    true
+}
+
+priv fn begin(a: Action) -> Step {
+    let op = if a.fresh {
+        match a.op { "save" => "create", "check" => "check-new", "deploy" => "create-deploy", _ => "" }
+    } else {
+        match a.op { "save" | "check" | "deploy" | "restore" | "duplicate" | "rename" | "recover" | "down" | "delete" => a.op.clone(), _ => "" }
+    }
+    if op.is_empty() { return Step { next: "error", message: "Invalid file action." } }
+    let target = if a.fresh { trim_space(a.name) } else { a.stack.clone() }
+    if !stack_name(target) {
+        return Step { next: "error", message: "Use lowercase letters, numbers, underscores or dashes. Start with a letter or number." }
+    }
+    let path = "/api/files/$target/$op"
+    if !a.fresh {
+        path.push("?id=${a.id}")
+        if !a.version.is_empty() { path.push("&version=${a.version}") }
+    }
+    Step { next: if a.op == "check" { "check" } else { "job" }, path: move path, target: move target, op: move op, message: "Checking…" }
+}
+
+@derive(std.Json)
+struct Progress {
+    event: str, op: str, target: str, copy: str = "", live: bool,
+    key: str = "", id: u64 = 0, state: str = "", output: str = "", ok: bool = false,
+}
+
+priv fn progress(p: Progress) -> Step {
+    if !p.live { return Step { next: "stop" } }
+    match p.event {
+        "check-sent" | "check-result" => {
+            if p.ok { Step { next: "done", message: "Compose check passed." } }
+            else if p.key.is_empty() { Step { next: "error", message: "Could not confirm the Compose check." } }
+            else { Step { next: "poll-check", path: "/api/files/${p.target}/result?key=${p.key}" } }
+        },
+        "job-sent" | "job-result" | "job-lost" => {
+            if p.id == 0 || p.event == "job-lost" || (p.event == "job-result" && p.state.is_empty()) {
+                return Step { next: "error", message: "The action result is unknown. Check the action history before trying again." }
+            }
+            if p.event == "job-sent" || p.state == "running" {
+                return Step { next: "poll-job", path: "/api/jobs", message: if p.event == "job-sent" { "Waiting for the action to finish…" } else { "" } }
+            }
+            let warning = ""
+            if p.state != "ok" {
+                if !p.output.starts_with("Saved.") {
+                    return Step { next: "error", message: if p.output.is_empty() { "Action failed." } else { p.output.clone() } }
+                }
+                let cause = trim_space(p.output[6..])
+                if cause.starts_with("hemodock:") { cause = trim_space(cause[9..]) }
+                warning = "Saved, but the deployment failed. $cause"
+            }
+            if p.op == "duplicate" || p.op == "rename" { Step { next: "open", target: p.copy.clone(), warning: move warning } }
+            else if p.op == "create" || p.op == "create-deploy" { Step { next: "open", target: p.target.clone(), warning: move warning } }
+            else if p.op == "delete" { Step { next: "list", warning: move warning } }
+            else { Step { next: "refresh", warning: move warning } }
+        },
+        _ => Step { next: "error", message: "Invalid file action reply." },
+    }
+}
+
+@derive(std.Json)
+struct Shortcut { key: str, shift: bool, command: bool, busy: bool }
+
+priv fn shortcut(s: Shortcut) -> str {
+    if s.busy { return "" }
+    if s.key == "Tab" && !s.shift { return "  " }
+    if s.command && (s.key == "s" || s.key == "S") { return "save" }
+    ""
+}
+
+pub fn conversion(line: str) -> Converted {
+    convert(line) catch { ConversionError { message } => Converted { error: move message } }
+}
+
+pub fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        20u32 => {
+            let line = std.json.decode<str>(text)?
+            std.json.encode(conversion(line))
+        },
+        21u32 => std.json.encode(diff(std.json.decode<Revision>(text)?)),
+        22u32 => std.json.encode(paint(std.json.decode<Draft>(text)?)),
+        23u32 => std.json.encode(guard(std.json.decode<Guard>(text)?)),
+        24u32 => std.json.encode(begin(std.json.decode<Action>(text)?)),
+        25u32 => std.json.encode(progress(std.json.decode<Progress>(text)?)),
+        26u32 => std.json.encode(shortcut(std.json.decode<Shortcut>(text)?)),
+        _ => "",
+    }
+}

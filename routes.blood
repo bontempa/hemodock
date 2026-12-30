@@ -33,7 +33,7 @@ pub struct Login {
 }
 
 /// `rows` holds everything, for the shared telemetry. The reader only gets what the account may see.
-priv fn overview(mut s: Server, req: Request, rows: Vec<Record>, docker: str, groups: Vec<Stack>) -> str needs { std.sys.Clock } {
+priv fn overview(mut s: Server, req: Request, rows: Vec<Record>, docker: str, groups: Vec<Stack>, dashboard: bool) -> str needs { std.sys.Clock } {
     let app_health = current_feed(s.feed.result,wall_seconds())
     observe_apps(mut s.telemetry,app_health)
     observe_rows(mut s.telemetry,rows,s.samples,wall_seconds(),std.sys.Clock.now())
@@ -42,9 +42,12 @@ priv fn overview(mut s: Server, req: Request, rows: Vec<Record>, docker: str, gr
     for g in groups { if sees(s,req.who,g.name) { shown.push(g.clone()) } }
     let limited = !req.who.stacks.is_empty()
     if limited { app_health = Feed { state: "disabled" } }
-    std.json.encode(Overview { limited, app_health, observations: if limited { [] } else { s.telemetry.events.clone() }, host: s.host.clone(), docker: docker.clone(), version: VERSION, passwordless_lan: !s.settings.lan.is_empty(), actions_allowed: may(s, req, ACT), manage_allowed: may(s, req, MANAGE), shell_allowed: may(s, req, CONSOLE), server: req.server.clone(), user: req.who.name.clone(), level: req.who.level, now: wall_seconds(),
+    let view = Overview { limited, app_health, observations: if limited { [] } else { s.telemetry.events.clone() }, host: s.host.clone(), docker: docker.clone(), version: VERSION, passwordless_lan: lan_visitor(s,req), actions_allowed: may(s, req, ACT), manage_allowed: may(s, req, MANAGE), shell_allowed: may(s, req, CONSOLE), server: req.server.clone(), user: req.who.name.clone(), level: req.who.level, now: wall_seconds(),
         cores: s.cores, memory: s.memory, step: SAMPLE_SECONDS, usage: usage_rows(visible, s.samples),
-        containers: summaries(visible), stacks: shown, job: latest_job(s,req.who) })
+        containers: summaries(visible), stacks: shown, job: latest_job(s,req.who) }
+    let json = std.json.encode(view)
+    if !dashboard { return json }
+    page_json_field(json, "dashboard", std.json.encode(page_overview(view.containers, view.stacks, view.app_health)))
 }
 
 priv fn set_cookie(id: str, secure: bool) -> Reply {
@@ -54,26 +57,34 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
     Reply { status: "204 No Content", body: "", cookie }
 }
 
-priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
     let req = asked.clone()
     let path = req.path.clone()
-    let lan = !s.settings.lan.is_empty()
+    let lan = lan_visitor(s,req)
     if lan && (path == "/login" || path == "/logout") { return refuse(404,"not found") }
     let now = wall_seconds()
     if !req.post {
-        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
+        if path == "/" { return Reply { kind: "text/html; charset=utf-8", wasm_page: true, connect: if lan && !s.settings.origin.is_empty() { " ${s.settings.origin}" } else { "" }, body: page(s.settings.origin,req.passkey) } }
+        if path == "/client-v1.wasm" {
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(CLIENT_WASM), .Standard) ?? return refuse(503, "Client unavailable.")
+            return Reply { kind: "application/wasm", body: "", binary: .Some(move data) }
+        }
         if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
         if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
     } else if path == "/login" {
+        if req.passkey && (!s.settings.lan.is_empty() || !pk_read(s.settings.state)?.keys.is_empty()) { return refuse(403,"Use a passkey.") }
+        if req.passkey && !(try std.json.decode<Login>(body)).is_ok() { return refuse(403,"Token required.") }
         let login = std.json.decode<Login>(body) ?? return user_login(mut s,req,body,now)?
         let valid = same(login.token, s.token)
         user_audit(s.settings.state,"admin",req.peer,"sign-in","token",if valid { "ok" } else { "failed" })
         if !valid { return refuse(401,"sign in") }
         let id = random_hex()?
         remember(mut s.sessions, id, now)
-        return set_cookie(id, s.settings.secure)
+        return set_cookie(id, s.settings.secure || s.settings.origin.starts_with("https:"))
     }
-    if path.starts_with("/hooks/") { return hook(mut s, req, path.split("/"), body)? }
+    if lan && !s.settings.origin.is_empty() && (path == "/passkey/ticket" || path == "/passkey/status") { return route_passkey(mut s,req,body,now)? }
+    if req.passkey && (path.starts_with("/passkey/") || path == "/logout") { return route_passkey(mut s,req,body,now)? }
+    if !req.passkey && path.starts_with("/hooks/") { return hook(mut s, req, path.split("/"), body)? }
     req.who = identify(s, req, now)
     if req.who.level == 0 { return refuse(401,"sign in") }
     if req.who.key { user_touch(s,req,now)? }
@@ -87,12 +98,14 @@ priv fn route(mut s: Server, asked: Request, body: str) -> Reply needs { std.sys
     if path == "/" || path == "/health" || path == "/version" || path == "/login" || path == "/logout" { return wrong }
     if parts.len() < 3 || parts[1] != "api" { return missing }
     let kind = parts[2].clone()
+    if kind == "users" && (lan || req.passkey) && !s.settings.origin.is_empty() { return if lan { refuse(403,"Sign in at ${s.settings.origin}.") } else { missing } }
     if !req.who.stacks.is_empty() {
         if !req.server.is_empty() { return missing }
         if kind == "history" && !req.post { return user_history(s,req.who,"")? }
         if kind == "search" && req.post { return user_search(mut s,req,body)? }
         if kind != "overview" && kind != "containers" && kind != "stacks" && kind != "job" && kind != "jobs" && kind != "stream" && kind != "users" { return missing }
     }
+    if transfer_path(req.path) { return route_transfer(mut s,req)? }
     if kind == "stream" {
         if req.post { return wrong }
         let topic = req.query.lookup_str("topic") ?? ""

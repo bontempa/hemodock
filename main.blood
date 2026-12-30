@@ -1,7 +1,7 @@
 /// Command-line grammar, service wiring and process exit codes.
 namespace hemodock
 
-const VERSION: str = "0.3.2"
+const VERSION: str = "0.4.0"
 const HELP: str = """
     hemodock [--socket PATH] [--state DIR] command
 
@@ -12,13 +12,17 @@ const HELP: str = """
       history [--search TEXT] [--json]
       history-export | history-pending | history-resolve TICKET ok|failed
       logs CONTAINER [--tail 1..5000]
+      browse ls|cat|get|put|mkdir|mv|rm volume:NAME|container:NAME PATH ...
       follow NAME... [--tail 0..5000]
       exec NAME [--user USER] [COMMAND...]
       start | stop | restart CONTAINER
       stack start|stop|restart|deploy STACK
+      file duplicate|rename STACK NEW_NAME | file recover STACK
       file list|check|create|delete STACK | file down STACK [--volumes]
       file show|save|versions STACK FILE | file restore STACK FILE VERSION
       container create|recreate|recover|start|stop|restart|pause|unpause|kill|rename|rm NAME ...
+      registry list | add ADDRESS USER [--save-anyway] (password on stdin) | test ADDRESS | remove ADDRESS
+      image export REF... FILE | image import FILE [--replace] | image push REF
       image pull|build|history|tag|rm REF | network create|rm|connect|disconnect NAME ...
       volume create|rm|backup|restore NAME ... | volume backups
       system df | system clean ID... [--confirm=delete]
@@ -28,15 +32,18 @@ const HELP: str = """
       alert list | test CHANNEL | mute MINUTES | unmute
       schedule list | add|edit [JSON] | run|remove|next NAME
       user list | add|role NAME ROLE [STACK...] | password|reset-two-step|disable|enable|remove NAME
+      passkey list | remove ID | reset
       new-token PATH
       serve --token-file PATH [--bind IP] [--port PORT] [--allow-host HOST]...
             [--allow-actions] [--allow-manage] [--allow-shell]
             [--secure-cookie] [--icons DIR] [--stacks DIR]
       serve --passwordless-lan IFACE/PREFIX --bind IPv4 [--port PORT]
             [--allow-actions] [--allow-manage] [--allow-shell] [--icons DIR] [--stacks DIR]
+      Token/LAN options: [--passkey-origin ORIGIN] [--passkey-port PORT (LAN only)]
       --version | --help
 
     Every command and option is described in docs/commands.md.
+    --upload-limit SIZE   Maximum upload in bytes, KiB, MiB or GiB (default 2 GiB).
     Defaults: /var/run/docker.sock, 127.0.0.1:9121, 200 log lines.
 
     """
@@ -45,11 +52,14 @@ pub struct Settings {
     pub state: str = ""
     pub bind: str = "127.0.0.1"
     pub port: u64 = 9121
+    pub upload_limit: u64 = 2147483648
     pub hosts: Vec<str> = []
     pub actions: bool = false
     pub secure: bool = false
     pub icons: str = ""
     pub stacks: str = ""
+    pub origin: str = ""
+    pub proxy: u64 = 0
     pub lan: str = ""
     pub token_file: str = ""
     pub cmd: str = ""
@@ -91,6 +101,7 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         if a == "--help" || a == "--version" { s.cmd = a; return s }
         if !a.starts_with("-") {
             if words.is_empty() && is_area(a) {
+                if a == "passkey" && s.state.is_empty() { fail Usage { message: "passkey needs --state DIR" } }
                 s.cmd = a
                 s.rest = args[i..].to_vec()
                 return s
@@ -118,6 +129,9 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
         }
         server = true
         if a == "--passwordless-lan" && s.lan.is_empty() { s.lan = value }
+        else if a == "--passkey-origin" && s.origin.is_empty() { s.origin = value }
+        else if a == "--passkey-port" && s.proxy == 0 { s.proxy = hemocore.config.bounded(value,1,65535) ?? fail bad }
+        else if a == "--upload-limit" { s.upload_limit = upload_size(value) ?? fail Usage { message: "invalid upload limit" } }
         else if a == "--bind" { s.bind = value }
         else if a == "--icons" { s.icons = value }
         else if a == "--token-file" { s.token_file = value }
@@ -131,6 +145,12 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     if !s.query.is_empty() && s.cmd != "history" { fail bad }
     if (s.json && !is_list(s.cmd)) || (tail && s.cmd != "logs") || (server && s.cmd != "serve") { fail bad }
     if s.cmd == "serve" {
+        if s.proxy != 0 && (s.origin.is_empty() || s.lan.is_empty()) { fail bad }
+        if !s.origin.is_empty() {
+            if pk_default_port(s.origin) { fail Usage { message: "--passkey-origin: leave the default port out of the address" } }
+            if s.state.is_empty() || !pk_origin(s.origin) { fail Usage { message: "passkeys require --state and --passkey-origin https://name[:port] or http://localhost[:port]" } }
+            if s.proxy == 0 { s.proxy = 9122 }
+        }
         if s.lan.is_empty() {
             if s.token_file.is_empty() { fail Usage { message: "serve requires --token-file or --passwordless-lan" } }
         } else if !s.token_file.is_empty() || s.secure || !s.hosts.is_empty() || s.bind == "127.0.0.1" || s.bind == "0.0.0.0" {
@@ -157,9 +177,10 @@ priv fn parse_args(args: Vec<str>) -> Settings fails { Usage } {
     s
 }
 
-priv fn execute(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Tty, Journal, Lan } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
+priv fn execute(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Tty, Journal, Lan } fails { Problem, Usage, std.json.Bad, std.sys.IoError } {
     if !s.server.is_empty() { remote_cli(s)?; return }
     if s.cmd == "--help" { emit(HELP) }
+    else if s.cmd == "passkey" { command_passkey(s)? }
     else if is_area(s.cmd) { area_command(s)? }
     else if s.cmd == "--version" { emit("hemodock $VERSION\n") }
     else if s.cmd == "new-token" { new_token(s.name)? }
@@ -192,7 +213,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clo
             let dir = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
             s.state = "$dir/hemodock"
         }
-        provide { Journal, Lan } { execute(s)? }
+        provide { Journal, Lan, TransferIO } { execute(s)? }
         0
     } catch {
         Usage { message } => error(message, 2)

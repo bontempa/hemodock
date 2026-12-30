@@ -9,146 +9,201 @@ const UI_INVENTORY: str = r##"<style>
 </style><script>
 (() => {
   const {el,button,api,job,dialog,can,toast,size,head} = HD;
-  const base='/api/inventory/', change=(k,a,v)=>job(base+k+'/'+a,v), field=(name,label,placeholder='',required=false)=>({name,label,placeholder,required});
-  const check=(name,label)=>({name,label,type:'checkbox'});
+  const base='/api/inventory/', run=(op,data)=>DockClient.run(op,data);
+  const form=(action,data={})=>run(136,{action,...data});
   const problem=e=>toast(e.message,true);
-  function make(kind) {
-    const network=kind==='network',fields=[field('name','Name','',true),field('driver','Driver',network?'bridge':'local'),
-      {name:'labels',label:'Labels',type:'textarea',help:'One key=value per line.'}];
-    if(network)fields.push(field('subnet','Subnet','172.30.0.0/24'),field('gateway','Gateway','172.30.0.1'),check('internal','Internal only'),check('attachable','Allow standalone containers to join'));
-    dialog({title:'New '+kind,accept:'Create '+kind,fields,run(v){
-      const config={Labels:Object.create(null)};if(v.driver)config.Driver=v.driver;
-      for(const line of v.labels.split('\n').filter(Boolean)){
-        const at=line.indexOf('=');if(at<=0)throw Error('Use key=value for each label.');config.Labels[line.slice(0,at)]=line.slice(at+1);
+  function checked(out){if(out.error)throw Error(out.error);return out}
+  function send(out){const {path,request}=checked(out);return job(path,request)}
+  const change=(kind,action,server,data)=>send(run(137,{...data,kind,action,current:server===HD.server}));
+  function make(kind){
+    const server=HD.server;
+    dialog({...form(kind),run:v=>send(run(146,{current:server===HD.server,draft:{kind,...v}}))});
+  }
+  function image(action){
+    const server=HD.server;
+    dialog({...form(action),run:v=>change('image',action,server,v)});
+  }
+  function pick(accept,onFile){
+    const input=el('input');input.type='file';input.accept=accept;
+    input.onchange=()=>{const file=input.files[0];if(file)onFile(file).catch(problem)};
+    input.click();
+  }
+  const url=({path,query})=>path+'?'+new URLSearchParams(query);
+  function download(out){
+    checked(out);
+    const a=el('a');a.href=url(out);a.download=out.download;a.click();
+  }
+  async function upload(out,file){
+    checked(out);toast(out.message);
+    return fetch(url(out),{method:'POST',headers:{'X-Hemodock':'1','Content-Type':'application/octet-stream'},body:file});
+  }
+  function uploadImage(){
+    const server=HD.server;
+    pick('.tar',file=>{
+      async function post(confirmation=''){
+        // The server-issued approval goes back only with the same File and pinned server.
+        const request=run(140,{action:'image-upload',name:file.name,server,confirmation});
+        checked(request);
+        let reply;
+        try {
+          const response=await upload(request,file);
+          reply={...await response.json(),status:response.status};
+        } catch { reply={status:0}; }
+        const out=run(138,reply);
+        checked({error:out.phase==='failure'?out.error:''});
+        const body=el('div','','hd-block');body.style.overflowWrap='anywhere';
+        for(const {tag,text} of out.lines)body.append(el(tag,text));
+        if(out.phase==='review')dialog({...out.form,body,run:()=>post(out.confirmation)});
+        else {HD.refresh();dialog({...out.form,body,run(){}})}
       }
-      if(network){
-        config.Internal=v.internal;config.Attachable=v.attachable;
-        if(v.gateway&&!v.subnet)throw Error('Add the subnet for this gateway.');
-        if(v.subnet)config.IPAM={Config:[{Subnet:v.subnet,Gateway:v.gateway}]};
-      }
-      return change(kind,'create',{name:v.name,config});
+      return post();
+    });
+  }
+  function sendImage(action,options,server){
+    dialog({...form(action,{options}),run:({ref})=>{
+      if(action==='download-image')return download(run(140,{action:'image-download',name:ref,server,current:server===HD.server}));
+      setTimeout(()=>dialog({...form('review-push',{name:ref}),run:()=>change('image','push',server,{name:ref})}),0);
     }});
   }
-  function image(build){
-    const fields=[field('name',build?'New image tag':'Image','example/app:latest',true)];
-    if(build)fields.push({name:'dockerfile',label:'Dockerfile',type:'textarea',rows:10,required:true,placeholder:'FROM alpine\nCMD ["true"]'});
-    const title=build?'Build image':'Pull image';
-    dialog({title,fields,accept:title,note:(build?'No local files are sent. Do not paste secrets. ':'Uses Docker’s saved registry sign-in. ')+'A matching local tag will be replaced.',run:v=>change('image',build?'build':'pull',v)});
-  }
-  async function backups(){
+  async function backup(action){
+    const server=HD.server;
     try {
-      const {directory,files}=await api(base+'volume/backups');
-      if(!files.length)return toast('No volume backups yet.');
-      dialog({title:'Restore a volume',note:'Backups on this machine: '+directory,accept:'Restore',fields:[{name:'value',label:'Backup',type:'select',options:files},field('name','New or empty volume','',true)],run:v=>change('volume','restore',v)});
+      const reply=await api(base+'volume/backups');
+      const out=run(139,{...reply,action,current:server===HD.server});
+      if(out.message)return toast(out.message);
+      dialog({...out.form,run:v=>action==='download'
+        ?download(run(140,{action:'backup-download',name:v.file,server,current:server===HD.server}))
+        :change('volume','restore',server,v)});
     }catch(e){problem(e)}
   }
-  const cards=[['Container','Start an app from a local image.',HD.newContainer],['Pull image','Download an image from a registry.',()=>image(false)],['Build image','Paste a Dockerfile to build an image.',()=>image(true)],['Volume','Keep data between replacements.',()=>make('volume')],['Network','Connect apps on a private network.',()=>make('network')],['Restore a volume','Choose a saved backup on this server.',backups]];
+  function uploadBackup(){
+    const server=HD.server;
+    pick('.tar.gz',async file=>{
+      const response=await upload(run(140,{action:'backup-upload',name:file.name,server,current:server===HD.server}),file);
+      const report=response.ok?{}:await response.json();
+      toast(checked(run(140,{...report,action:'backup-result',ok:response.ok,name:file.name})).message);
+    });
+  }
+  const createActions={
+    'image-upload':uploadImage,container:HD.newContainer,pull:()=>image('pull'),build:()=>image('build'),
+    volume:()=>make('volume'),network:()=>make('network'),restore:()=>backup('restore'),
+    'backup-download':()=>backup('download'),'backup-upload':uploadBackup,
+  };
   let createRoot,access;
   function create(){
-    const root=createRoot,key=[can('manage'),can('act'),HD.server].join(':');if(!root||key===access)return;access=key;root.replaceChildren();
-    head(root,'Create','Choose what to add.',...(can('act')?[button('Manage several containers',HD.bulkContainers)]:[]));
-    if(!can('manage'))return root.append(el('p','Creating resources requires management access.','dim'));
+    const root=createRoot;if(!root)return;
+    const view=run(141,{manage:can('manage'),act:can('act'),server:HD.server});
+    if(view.key===access)return;access=view.key;root.replaceChildren();
+    head(root,'Create','Choose what to add.',...(view.bulk?[button('Manage several containers',HD.bulkContainers)]:[]));
+    if(view.note)return root.append(el('p',view.note,'dim'));
     const pending=el('div','','hd-tools');root.append(pending);HD.recoveryButtons(pending);
     const grid=el('div','','hd-grid');root.append(grid);
-    for(const [label,note,run] of cards){
-      if(HD.server&&run===backups)continue;
-      const card=el('div','','card');card.append(HD.icon(label==='Volume'?'volumes':label==='Network'?'networks':label==='Container'?'containers':run===backups?'history':'images'),el('small',note),button(label,run));grid.append(card);
+    for(const {id,label,icon,note,extra} of view.cards){
+      const card=el('div','','card');card.append(HD.icon(icon),el('small',note),button(label,createActions[id]));
+      for(const more of extra)card.append(button(more.label,createActions[more.id]));
+      grid.append(card);
     }
   }
-  HD.addView({id:'create',title:'Create',path:'M12 3v18M3 12h18',render(root){createRoot=root;access=null;create()},update:create,leave(){createRoot=null}});
-  async function manage(kind,x){
-    const name=x.id||x.name,label=x.tags?.join(', ')||name,path=base+kind+'/';
+  HD.addView({id:'create',render(root){createRoot=root;access=null;create()},update:create,leave(){createRoot=null}});
+  async function manage(kind,x,name){
+    const server=HD.server,path=base+kind+'/',query='?name='+encodeURIComponent(name);
     try{
-      const users=await api(path+'users?name='+encodeURIComponent(name)), body=el('div','','hd-block');
-      const actions=el('div','','hd-tools');body.append(el('p',users.length?'Used by: '+users.join(', '):'No containers use this '+kind+'.'),actions);
-      function add(title,fn,danger){const b=button(title,()=>{d.close();fn()},danger?'danger':'');b.type='button';actions.append(b)}
-      if(kind==='image'){
-        const layers=await api(path+'history?name='+encodeURIComponent(name));body.append(el('h3','Layer history'));
-        for(const l of layers)body.append(el('small',HD.date(l.created)+' · '+size(l.size)+' · '+l.id.slice(0,19)));
-        if(can('manage'))add('Tag',()=>dialog({title:'Tag '+label,fields:[field('value','New image tag','',true)],note:'An existing tag with that name will be replaced.',accept:'Tag',run:v=>change(kind,'tag',{name,...v})}));
+      const users=await api(path+'users'+query);
+      if(server!==HD.server)return;
+      const view=run(142,{...x,kind,users,containers:(HD.data.containers||[]).map(c=>c.name),manage:can('manage'),server});
+      const body=el('div','','hd-block'), actions=el('div','','hd-tools');body.append(el('p',view.note),actions);
+      if(view.layers){
+        const layers=await api(path+'history'+query);
+        if(server!==HD.server)return;
+        body.append(el('h3','Layer history'));
+        for(const l of run(145,layers))body.append(el('small',HD.date(l.created)+' · '+size(l.size)+' · '+l.id));
       }
-      if(can('manage')){
-        if(kind==='volume'&&!HD.server)add('Back up',()=>change(kind,'backup',{name}).catch(problem));
-        if(kind==='network')for(const a of ['connect','disconnect']){
-          const options=HD.data.containers.map(c=>c.name).filter(n=>users.includes(n)===(a==='disconnect'));
-          if(options.length)add(HD.cap(a),()=>dialog({title:HD.cap(a)+' · '+name,fields:[{name:'value',label:'Container',type:'select',options}],accept:HD.cap(a),run:v=>change(kind,a,{name,...v})}));
-        }
-        if(!users.length){
-          const targets=x.tags?.length>1?x.tags:[name];
-          for(const target of targets)add(targets.length>1?'Remove '+target:'Remove',()=>kind==='volume'?dialog({title:'Remove '+label+'?',danger:true,note:'All data in this volume will be permanently lost.',fields:[{name:'confirm',label:'Type delete to confirm permanent data loss',required:true}],accept:'Remove',run:v=>{if(v.confirm!=='delete')throw Error('Type delete to confirm.');return change(kind,'rm',{name:target,confirm:v.confirm})}}):HD.confirm('Remove '+(targets.length>1?target:label)+'?','This removes the selected '+kind+' or tag from Docker.','Remove',()=>change(kind,'rm',{name:target})),true);
-        }
+      const d=dialog({title:view.label,body,accept:'Done',run(){}});
+      for(const {id,label,target,options,danger,form} of view.actions){
+        const b=button(label,()=>{
+          d.close();
+          switch(id){
+            case 'download-image':case 'push':return sendImage(id,options,server);
+            case 'image-upload':return uploadImage();
+            case 'files':return HD.volumeFiles(target);
+            case 'backup':return Promise.resolve().then(()=>change(kind,id,server,{name:target})).catch(problem);
+            default:return dialog({...form,run:v=>change(kind,id,server,{...v,name:target})});
+          }
+        },danger?'danger':'');
+        b.type='button';actions.append(b);
       }
-      const d=dialog({title:label,body,accept:'Done',run(){}});
     }catch(e){problem(e)}
   }
   HD.hooks.resourceAction=(cell,view,x)=>{
-    const kind=view.slice(0,-1), label=x.tags?.[0]||x.id||x.name;
+    const kind=view.slice(0,-1), item=run(142,{...x,kind});
     let b=cell.querySelector('.hd-resource');
-    if(!b){b=HD.tool(button('',null,'hd-resource'),'more','Manage '+kind+' '+label);cell.append(b)}
-    b.onclick=()=>manage(kind,x);
+    if(!b){b=HD.tool(button('',null,'hd-resource'),'more',item.aria);cell.append(b)}
+    b.onclick=()=>manage(kind,x,item.name);
   };
   let epoch=0;
-  HD.hooks.event.push((type,j)=>{
-    if(type==='job' && j.state!=='running' && ['recover','recreate'].includes(j.action)&&createRoot){access=null;create()}
+  HD.hooks.event.push((event,job)=>{
+    if(createRoot&&event==='job'&&run(143,{phase:'event',event,job}).next==='refresh'){access=null;create()}
   });
+  const wait=ms=>new Promise(ok=>setTimeout(ok,ms));
   async function disk(root,result=''){
-    const token=++epoch;root.replaceChildren();
+    const token=++epoch,server=HD.server,current=()=>token===epoch&&server===HD.server;root.replaceChildren();
     head(root,'Clean up','Only checked items are removed.',button('Refresh',()=>disk(root)));
     if(result){const summary=el('p',result,'card hd-block');summary.setAttribute('role','status');root.append(summary)}
     const status=el('p','Measuring disk use…','dim');status.setAttribute('role','status');root.append(status);
     try{
       let rows;
-      for(let i=0;i<130&&token===epoch;i++){
-        rows=await api(base+'system/df'+(result&&!i?'?refresh=1':''));if(rows)break;
-        await new Promise(ok=>setTimeout(ok,400));
+      for(let attempt=0;;attempt++){
+        const effect=run(143,{phase:'measure',attempt,current:current(),ready:!!rows,refreshed:!!result});
+        if(effect.next==='stop')return;
+        if(effect.next==='render')break;
+        if(effect.next==='error')throw Error(effect.message);
+        if(effect.delay)await wait(effect.delay);
+        if(!current())return;
+        rows=await api(effect.path);
       }
-      if(token!==epoch)return;if(!rows)throw Error('Measurement timed out. Try again.');
-      const sum=items=>items.reduce((n,x)=>n+Math.max(0,x.bytes),0),picked=new Map(), bar=el('div','','hd-tools'), count=el('strong','','hd-space');
+      const picked=new Map(), bar=el('div','','hd-tools'), count=el('strong','','hd-space');
+      const selection=()=>run(41,[...picked.values()]);
       status.textContent='Sizes are estimates. Shared image layers are excluded. Docker rechecks each item before removing it.';
       const go=button('Remove selected',()=>{
-        const items=[...picked.values()],volumes=items.some(x=>x.kind==='volume');
-        dialog({title:'Remove '+items.length+' selected items?',accept:'Remove selected',danger:true,
-          note:items.map(x=>x.kind+': '+x.name+(x.stack?' (stack: '+x.stack+')':'')).join(' · ')+'. Container files and all data in selected volumes will be lost.',
-          fields:volumes?[{name:'confirm',label:'Type delete to confirm permanent data loss',required:true}]:[],
+        const review=selection();
+        dialog({title:review.title,accept:'Remove selected',danger:true,note:review.note,
+          fields:review.volumes?form('rm-volume').fields:[],
           async run({confirm}){
-            if(volumes&&confirm!=='delete')throw Error('Type delete to confirm.');
-            if(token!==epoch)throw Error('This selection has changed. Review it again.');
-            const j=await change('system','clean',{ids:items.map(x=>x.id),confirm});
-            go.disabled=true;grid.querySelectorAll('input').forEach(n=>n.disabled=true);status.textContent='Removing selected items…';
+            const j=await send(run(42,{ids:review.ids,require_text:review.volumes,confirm,current:current()}));
+            if(!current())return;
+            let effect=run(143,{phase:'submitted'});
+            go.disabled=true;grid.querySelectorAll('input').forEach(n=>n.disabled=true);status.textContent=effect.message;
             async function follow(){
-              while(token===epoch){
-                const current=(await api('/api/jobs')).find(x=>x.id===j.id);
-                if(token!==epoch)return;
-                if(!current||current.state!=='running'){
-                  const message=!current?'Job no longer listed.':(current.state==='ok'?'Clean up complete. ':'Clean up failed. ')+current.output;
-                  return disk(root,message);
-                }
-                await new Promise(ok=>setTimeout(ok,600));
+              while(current()&&effect.next==='read'){
+                if(effect.delay)await wait(effect.delay);
+                if(!current())return;
+                const jobs=await api(effect.path);
+                effect=run(143,{phase:'follow',current:current(),id:j.id,jobs});
               }
+              if(current()&&effect.next==='refresh')return disk(root,effect.message);
             }
-            follow().catch(e=>status.textContent=e.message);
+            follow().catch(e=>{if(current())status.textContent=e.message});
           }});
       },'danger');
-      function total(){count.textContent=picked.size+' selected · about '+size(sum([...picked.values()]));go.disabled=!picked.size}
+      function total(){const s=selection();count.textContent=s.count+' selected · about '+size(s.bytes);go.disabled=!s.count}
       total();bar.append(count);if(can('manage'))bar.append(go);root.append(bar);
       const grid=el('div','','hd-grid');root.append(grid);
-      for(const [kind,title] of [['container','Stopped containers'],['image','Unused images'],['network','Unused networks'],['cache','Unused build cache'],['volume','Unused volumes'],['stack','Belongs to a stack that is down']]){
-        const group=rows.filter(x=>kind==='stack'?x.kind==='volume'&&x.stack:x.kind===kind&&!(kind==='volume'&&x.stack)), choices=group.filter(x=>x.available||kind==='cache'),card=el('section','','card hd-block');grid.append(card);
-        card.append(el('h3',title),el('small',size(sum(choices))+' of '+size(sum(group))+' measured'));
-        if(kind==='stack')card.append(el('p','These volumes can still hold stack data. Removing them permanently deletes that data, even if the stack is started again.','hot'));
-        if(kind==='volume')card.append(el('p','Removing a volume permanently deletes its data. Back it up first.','hot'));
-        if(kind==='cache')card.append(el('small','Read only: Docker may clear more than the selected entries.'));
-        if(kind==='image')card.append(el('small','Remove images with several tags one tag at a time under Images.'));
-        if(!choices.length)card.append(el('small','Nothing to remove.'));
-        for(const x of choices){
-          const row=el('label','','hd-item'),tick=el('input');tick.type='checkbox';tick.disabled=!x.available||!can('manage');
+      for(const {kind,title,measured,removable,choices} of run(40,rows)){
+        const card=el('section','','card hd-block');grid.append(card);
+        const section=run(144,{kind,choices:choices.length});
+        card.append(el('h3',title),el('small',size(removable)+' of '+size(measured)+' measured'));
+        if(section.note)card.append(el(section.warning?'p':'small',section.note,section.warning?'hot':''));
+        if(section.empty)card.append(el('small','Nothing to remove.'));
+        for(const index of choices){
+          const x=rows[index], view=run(144,{...x,kind:'',manage:can('manage')});
+          const row=el('label','','hd-item'),tick=el('input');tick.type='checkbox';tick.disabled=view.disabled;
           tick.onchange=()=>{if(tick.checked)picked.set(x.id,x);else picked.delete(x.id);total()};
-          const label=el('span',x.name.replace(/^sha256:([a-f0-9]{12})[a-f0-9]{52}$/, 'Untagged · $1'));label.title=x.name;if(x.stack)label.append(el('small',' · Stack: '+x.stack));
-          row.append(tick,label,el('strong',x.bytes>=0?size(x.bytes):'Unknown'));card.append(row);
+          const label=el('span',view.label);label.title=x.name;if(view.suffix)label.append(el('small',view.suffix));
+          row.append(tick,label,el('strong',view.unknown?'Unknown':size(x.bytes)));card.append(row);
         }
       }
-    }catch(e){if(token===epoch)status.textContent=e.message}
+    }catch(e){if(current())status.textContent=e.message}
   }
-  HD.addView({id:'cleanup',title:'Clean up',path:'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',render:root=>disk(root),leave(){epoch++}});
+  HD.addView({id:'cleanup',render:root=>disk(root),leave(){epoch++}});
 })();
 </script>"##

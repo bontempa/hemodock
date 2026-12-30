@@ -1,0 +1,334 @@
+/// Inventory forms, transfer/approval transitions and cleanup effects.
+namespace hemodock_client
+
+@derive(std.Json)
+struct DockInventoryForm { pub action: str, pub name: str = "", pub label: str = "", pub options: Vec<str> = [] }
+
+priv fn dock_inventory_form(d: DockInventoryForm) -> DockDialog {
+    let name = d.name
+    let label = d.label
+    match d.action {
+        "network" | "volume" => {
+            let network = d.action == "network"
+            let fields: Vec<DockControlField> = [DockControlField { name:"name",label:"Name",required:true }, DockControlField { name:"driver",label:"Driver",placeholder:if network { "bridge" } else { "local" } },
+                DockControlField { name:"labels",label:"Labels",type:"textarea",help:"One key=value per line." }]
+            if network {
+                fields.push(DockControlField { name:"subnet",label:"Subnet",placeholder:"172.30.0.0/24" })
+                fields.push(DockControlField { name:"gateway",label:"Gateway",placeholder:"172.30.0.1" })
+                fields.push(DockControlField { name:"internal",label:"Internal only",type:"checkbox" })
+                fields.push(DockControlField { name:"attachable",label:"Allow standalone containers to join",type:"checkbox" })
+            }
+            DockDialog { title:"New ${d.action}",accept:"Create ${d.action}",fields }
+        },
+        "build" | "pull" => {
+            let build = d.action == "build"
+            let title = if build { "Build image" } else { "Pull image" }
+            let fields: Vec<DockControlField> = [DockControlField { name:"name",label:if build { "New image tag" } else { "Image" },placeholder:"example/app:latest",required:true }]
+            if build { fields.push(DockControlField { name:"dockerfile",label:"Dockerfile",type:"textarea",rows:10,required:true,placeholder:"FROM alpine\nCMD [\"true\"]" }) }
+            let usage = if build { "No local files are sent. Do not paste secrets." } else { "Uses Docker’s saved registry sign-in." }
+            DockDialog { title:title.clone(),accept:title,note:"$usage A matching local tag will be replaced.",fields }
+        },
+        "push" | "download-image" => {
+            let push = d.action == "push"
+            DockDialog { title:if push { "Push image" } else { "Download image" },accept:if push { "Continue" } else { "Download" },
+                fields:[DockControlField { name:"ref",label:"Local tag",type:"select",options:dock_options(d.options) }] }
+        },
+        "review-push" => DockDialog { title:"Push image?",accept:"Push",danger:true,
+            note:"Send $name to ${section_push_destination(name)}? This can publish the image and replace the remote tag." },
+        "connect" | "disconnect" => {
+            let title = if d.action == "connect" { "Connect" } else { "Disconnect" }
+            DockDialog { title:"$title · $name",accept:title,fields:[DockControlField { name:"value",label:"Container",type:"select",options:dock_options(d.options) }] }
+        },
+        "tag" => DockDialog { title:"Tag $label",accept:"Tag",note:"An existing tag with that name will be replaced.",fields:[DockControlField { name:"value",label:"New image tag",required:true }] },
+        "rm-volume" => DockDialog { title:"Remove $label?",accept:"Remove",danger:true,note:"All data in this volume will be permanently lost.",fields:[DockControlField { name:"confirm",label:"Type delete to confirm permanent data loss",required:true }] },
+        "rm" => DockDialog { title:"Remove $label?",accept:"Remove",danger:true,note:"This removes the selected $name or tag from Docker." },
+        _ => DockDialog {},
+    }
+}
+
+@derive(std.Json)
+struct DockInventoryAction { pub kind: str, pub action: str, pub name: str, pub value: str = "",pub dockerfile: str = "", pub confirm: str = "", pub current: bool = true }
+
+priv fn dock_inventory_request(d: DockInventoryAction) -> str {
+    if !d.current { return section_error("This Docker target has changed. Review the action again.") }
+    let pair = "${d.kind}/${d.action}"
+    let more = match pair {
+        "image/pull" | "image/push" | "image/rm" | "network/rm" | "volume/backup" => "",
+        "image/build" => ",\"dockerfile\":${std.json.encode(d.dockerfile)}",
+        "image/tag" | "volume/restore" | "network/connect" | "network/disconnect" => ",\"value\":${std.json.encode(d.value)}",
+        "volume/rm" => {
+            if d.confirm != "delete" { return section_error("Type delete to confirm.") }
+            ",\"confirm\":\"delete\""
+        },
+        _ => return section_error("Unknown inventory action."),
+    }
+    section_request("/api/inventory/$pair", "{\"name\":${std.json.encode(d.name)}$more}")
+}
+
+@derive(std.Json)
+struct DockImageMove { pub tag: str, pub old: str, pub incoming: str }
+@derive(std.Json)
+struct DockImageReport {
+    pub status: u64, pub error: str = "", pub confirmation: str = "", pub tags: Vec<str> = [], pub moves: Vec<DockImageMove> = [],
+    pub created: Vec<str> = [], pub moved: Vec<str> = [], pub unchanged: Vec<str> = []
+    pub already_loaded: bool = false, pub outcome: str = ""
+}
+@derive(std.Json)
+struct DockImageLine { pub text: str, pub tag: str = "p" }
+@derive(std.Json)
+struct DockImageResult { pub phase: str, pub error: str = "", pub lines: Vec<DockImageLine> = [],pub confirmation: str = "", pub form: DockDialog = DockDialog {} }
+
+priv fn dock_image_result(d: DockImageReport) -> DockImageResult {
+    let lines: Vec<DockImageLine> = []
+    if d.outcome == "uncertain" || d.status == 0 {
+        return DockImageResult { phase:"uncertain",form:DockDialog { title:"Image import outcome uncertain",accept:"Done",
+            note:"Check Images and the action history before retrying. If an import is pending, ask an operator to reconcile it." } }
+    }
+    if d.status == 409 && d.already_loaded {
+        lines.push(DockImageLine {text:"Archive tags: ${std.text.join(d.tags, ", ")}"})
+        return DockImageResult { phase:"already-loaded",lines,form:DockDialog {title:"Images already loaded",note:"Nothing was imported.",accept:"Done"} }
+    }
+    if d.status == 409 && !d.confirmation.is_empty() {
+        lines.push(DockImageLine {text:"Archive tags: ${std.text.join(d.tags, ", ")}"})
+        let danger = !d.moves.is_empty()
+        for row in d.moves {
+            lines.push(DockImageLine {text:row.tag.clone(),tag:"strong"})
+            lines.push(DockImageLine {text:"Current: ${row.old}",tag:"small"})
+            lines.push(DockImageLine {text:"Incoming: ${row.incoming}",tag:"small"})
+        }
+        return DockImageResult { phase:"review",lines,confirmation:d.confirmation.clone(),
+            form:DockDialog { title:"Review image import",note:d.error.clone(),accept:if danger { "Replace tags" } else { "Import" },danger } }
+    }
+    if d.status < 200 || d.status >= 300 { return DockImageResult {phase:"failure",error:if d.error.is_empty() { "Image upload failed." } else { d.error.clone() } } }
+    if !d.created.is_empty() { lines.push(DockImageLine {text:"Created: ${std.text.join(d.created, ", ")}"}) }
+    if !d.moved.is_empty() { lines.push(DockImageLine {text:"Moved: ${std.text.join(d.moved, ", ")}"}) }
+    if !d.unchanged.is_empty() { lines.push(DockImageLine {text:"Unchanged: ${std.text.join(d.unchanged, ", ")}"}) }
+    DockImageResult { phase:"complete",lines,form:DockDialog { title:"Image uploaded",accept:"Done" } }
+}
+
+@derive(std.Json)
+struct DockBackup { pub action: str, pub directory: str = "",pub files: Vec<str> = [],pub current: bool = true }
+@derive(std.Json)
+struct DockBackupView { pub message: str = "", pub form: DockDialog = DockDialog {} }
+
+priv fn dock_backup_form(d: DockBackup) -> DockBackupView {
+    if !d.current { return DockBackupView { message:"This Docker target has changed. Open the backups again." } }
+    if d.files.is_empty() { return DockBackupView { message:"No volume backups yet." } }
+    let options = dock_options(d.files)
+    if d.action == "download" {
+        return DockBackupView { form:DockDialog { title:"Download a volume backup",accept:"Download",fields:[DockControlField { name:"file",label:"Backup",type:"select",options }] } }
+    }
+    DockBackupView { form:DockDialog { title:"Restore a volume",note:"Backups on this machine: ${d.directory}",accept:"Restore",
+        fields:[DockControlField { name:"value",label:"Backup",type:"select",options },DockControlField { name:"name",label:"New or empty volume",required:true }] } }
+}
+
+@derive(std.Json)
+struct DockTransfer { pub action: str,pub name: str = "",pub server: str = "",pub confirmation: str = "",pub current: bool = true,pub ok: bool = false,pub error: str = "" }
+@derive(std.Json)
+struct DockTransferEffect { pub path: str = "",pub query: Map<str,str> = Map.new(),pub download: str = "",pub message: str = "",pub error: str = "" }
+
+priv fn dock_transfer(d: DockTransfer) -> DockTransferEffect {
+    let query: Map<str,str> = Map.new()
+    let name = d.name
+    match d.action {
+        "image-upload" | "image-download" => {
+            if !d.server.is_empty() { query.insert("server",d.server.clone()) }
+            if d.action == "image-download" {
+                if !d.current { return DockTransferEffect { error:"This Docker target has changed. Choose the image again." } }
+                query.insert("ref",name.clone())
+                return DockTransferEffect { path:"/api/transfer/image",query,download:"image.tar" }
+            }
+            if !d.confirmation.is_empty() { query.insert("replace",d.confirmation.clone()) }
+            DockTransferEffect { path:"/api/transfer/image",query,message:"Checking $name…" }
+        },
+        "backup-upload" | "backup-download" => {
+            if !d.current || !d.server.is_empty() { return DockTransferEffect { error:"Volume backup files are available on the local server only." } }
+            query.insert("file",name.clone())
+            if d.action == "backup-download" { DockTransferEffect { path:"/api/transfer/volume-backup",query,download:name.clone() } }
+            else { DockTransferEffect { path:"/api/transfer/volume-backup",query,message:"Uploading $name…" } }
+        },
+        "backup-result" => {
+            if d.ok { DockTransferEffect {message:"Saved $name."} }
+            else { DockTransferEffect {error:if d.error.is_empty() { "Backup upload failed." } else { d.error.clone() }} }
+        },
+        _ => DockTransferEffect { error:"Unknown transfer." },
+    }
+}
+
+@derive(std.Json)
+struct DockCreateAccess { pub manage: bool, pub act: bool,pub server: str = "" }
+@derive(std.Json)
+struct DockCard { pub id: str,pub label: str,pub icon: str,pub note: str,pub extra: Vec<DockAction> = [] }
+@derive(std.Json)
+struct DockCreateView { pub key: str,pub bulk: bool,pub note: str = "",pub cards: Vec<DockCard> = [] }
+
+priv fn dock_create_view(d: DockCreateAccess) -> DockCreateView {
+    let key = std.json.encode(d)
+    if !d.manage { return DockCreateView { key,bulk:d.act,note:"Creating resources requires management access." } }
+    let cards: Vec<DockCard> = [DockCard { id:"image-upload",label:"Upload image",icon:"images",note:"Load a tagged Docker save archive (.tar)." },
+        DockCard { id:"container",label:"Container",icon:"containers",note:"Start an app from a local image." },
+        DockCard { id:"pull",label:"Pull image",icon:"images",note:"Download an image from a registry." },
+        DockCard { id:"build",label:"Build image",icon:"images",note:"Paste a Dockerfile to build an image." },
+        DockCard { id:"volume",label:"Volume",icon:"volumes",note:"Keep data between replacements." },
+        DockCard { id:"network",label:"Network",icon:"networks",note:"Connect apps on a private network." }]
+    if d.server.is_empty() { cards.push(DockCard { id:"restore",label:"Restore a volume",icon:"history",note:"Choose a saved backup on this server.",
+        extra:[DockAction { id:"backup-download",label:"Download backup" },DockAction { id:"backup-upload",label:"Upload backup" }] }) }
+    DockCreateView { key,bulk:d.act,cards }
+}
+
+@derive(std.Json)
+struct DockResource {
+    pub kind: str,pub id: str = "",pub name: str = "",pub tags: Vec<str> = [],pub users: Vec<str> = [],pub containers: Vec<str> = [],pub manage: bool = false,pub server: str = ""
+}
+@derive(std.Json)
+struct DockResourceView { pub name: str,pub label: str,pub note: str,pub aria: str,pub layers: bool,pub actions: Vec<DockAction> }
+
+priv fn dock_resource_view(d: DockResource) -> DockResourceView {
+    let name = if d.id.is_empty() { d.name.clone() } else { d.id.clone() }
+    let label = if d.tags.is_empty() { name.clone() } else { std.text.join(d.tags, ", ") }
+    let first = if d.tags.is_empty() { name.clone() } else { d.tags[0].clone() }
+    let kind = d.kind
+    let layers = kind == "image"
+    let note = if d.users.is_empty() { "No containers use this $kind." } else { "Used by: ${std.text.join(d.users, ", ")}" }
+    let actions: Vec<DockAction> = []
+    if d.manage {
+        if layers {
+            if !d.tags.is_empty() {
+                actions.push(DockAction { id:"download-image",label:"Download image",options:d.tags.clone() })
+                actions.push(DockAction { id:"push",label:"Push",options:d.tags.clone() })
+            }
+            actions.push(DockAction { id:"image-upload",label:"Upload image" })
+            actions.push(DockAction { id:"tag",label:"Tag",target:name.clone(),form:dock_inventory_form(DockInventoryForm {action:"tag",label:label.clone()}) })
+        }
+        if kind == "volume" {
+            actions.push(DockAction { id:"files",label:"Files",target:name.clone() })
+            if d.server.is_empty() { actions.push(DockAction { id:"backup",label:"Back up",target:name.clone() }) }
+        }
+        if kind == "network" {
+            let choices = section_network_options(SectionNetworkUsers {containers:d.containers.clone(),users:d.users.clone()})
+            for k in ["connect","disconnect"] {
+                let options = if k=="connect" { choices.connect.clone() } else { choices.disconnect.clone() }
+                if options.is_empty() { continue }
+                actions.push(DockAction { id:k.clone(),label:if k=="connect" { "Connect" } else { "Disconnect" },target:name.clone(),
+                    form:dock_inventory_form(DockInventoryForm {action:k.clone(),name:name.clone(),options}) })
+            }
+        }
+        if d.users.is_empty() {
+            let many = d.tags.len() > 1
+            let targets: Vec<str> = if many { d.tags.clone() } else { [name.clone()] }
+            for target in targets {
+                let item = if many { target.clone() } else { label.clone() }
+                let remove = if kind=="volume" { "rm-volume" } else { "rm" }
+                actions.push(DockAction { id:"rm",label:if many { "Remove $target" } else { "Remove" },target:target.clone(),danger:true,
+                    form:dock_inventory_form(DockInventoryForm {action:remove,name:kind.clone(),label:item}) })
+            }
+        }
+    }
+    DockResourceView { name,label,note,aria:"Manage $kind $first",layers,actions }
+}
+
+@derive(std.Json)
+struct DockJobs { pub phase: str,pub current: bool = true,pub attempt: u64 = 0,pub ready: bool = false,pub refreshed: bool = false,pub id: u64 = 0,pub jobs: Vec<DockJob> = [],pub event: str = "",pub job: DockJob = DockJob {} }
+@derive(std.Json)
+struct DockJob { pub id: u64 = 0,pub state: str = "",pub action: str = "",pub output: str = "" }
+@derive(std.Json)
+struct DockJobEffect { pub next: str,pub message: str = "",pub path: str = "",pub delay: u64 = 0 }
+
+priv fn dock_cleanup_job(d: DockJobs) -> DockJobEffect {
+    if !d.current { return DockJobEffect {next:"stop"} }
+    match d.phase {
+        "measure" => {
+            if d.ready { return DockJobEffect {next:"render"} }
+            if d.attempt >= 130 { return DockJobEffect {next:"error",message:"Measurement timed out. Try again."} }
+            DockJobEffect {next:"read",path:if d.refreshed && d.attempt == 0 { "/api/inventory/system/df?refresh=1" } else { "/api/inventory/system/df" },delay:if d.attempt==0 { 0 } else { 400 }}
+        },
+        "submitted" => DockJobEffect {next:"read",path:"/api/jobs",message:"Removing selected items…"},
+        "follow" => {
+            for job in d.jobs {
+                if job.id != d.id { continue }
+                if job.state == "running" { return DockJobEffect {next:"read",path:"/api/jobs",delay:600} }
+                let prefix = if job.state == "ok" { "Clean up complete." } else { "Clean up failed." }
+                return DockJobEffect {next:"refresh",message:"$prefix ${job.output}"}
+            }
+            DockJobEffect {next:"refresh",message:"Job no longer listed."}
+        },
+        "event" => DockJobEffect {next:if d.event=="job" && d.job.state!="running" && (d.job.action=="recover" || d.job.action=="recreate") { "refresh" } else { "stop" }},
+        _ => DockJobEffect {next:"stop"},
+    }
+}
+
+@derive(std.Json)
+struct DockDiskPresentation { pub kind: str = "",pub name: str = "",pub stack: str = "",pub manage: bool = false,pub available: bool = false,pub choices: u64 = 0,pub bytes: i64 = 0 }
+@derive(std.Json)
+struct DockDiskView { pub note: str = "",pub warning: bool = false,pub empty: bool = false,pub label: str = "",pub suffix: str = "",pub unknown: bool = false,pub disabled: bool = false }
+
+priv fn dock_disk_presentation(d: DockDiskPresentation) -> DockDiskView {
+    let name = d.name
+    let valid = name.len()==71 && name.starts_with("sha256:")
+    if valid {
+        for i in 7..71 { let c = name.byte(i); if !((c>=48u8 && c<=57u8) || (c>=97u8 && c<=102u8)) { valid = false; break } }
+    }
+    let label = if valid { "Untagged · ${name[7..19]}" } else { name.clone() }
+    let note = match d.kind {
+        "stack" => "These volumes can still hold stack data. Removing them permanently deletes that data, even if the stack is started again.",
+        "volume" => "Removing a volume permanently deletes its data. Back it up first.",
+        "cache" => "Read only: Docker may clear more than the selected entries.",
+        "image" => "Remove images with several tags one tag at a time under Images.",
+        _ => "",
+    }
+    DockDiskView { note,warning:d.kind=="stack" || d.kind=="volume",empty:d.choices==0,label,
+        suffix:if d.stack.is_empty() { "" } else { " · Stack: ${d.stack}" },unknown:d.bytes<0,disabled:!d.manage || !d.available }
+}
+
+@derive(std.Json)
+struct DockBulk { pub names: Vec<str>,pub manage: bool }
+
+@derive(std.Json)
+struct DockLayer { pub id: str,pub created: u64,pub size: u64 }
+
+priv fn dock_layers(rows: Vec<DockLayer>) -> Vec<DockLayer> {
+    let out: Vec<DockLayer> = []
+    for row in rows {
+        let end = std.num.min(19u64,row.id.len())
+        let bytes = std.bytes.of_str(row.id)
+        let id = std.text.from_utf8_lossy(bytes[0..end])
+        out.push(DockLayer {id,created:row.created,size:row.size})
+    }
+    out
+}
+
+@derive(std.Json)
+struct DockInventoryCreate { pub current: bool, pub draft: SectionInventoryDraft }
+
+@derive(std.Json)
+struct DockBulkApproval { pub current: bool, pub review: std.json.Value }
+
+priv fn dock_inventory_dispatch(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        130u32 => std.json.encode(dock_edit_form(std.json.decode<DockEdit>(text)?)),
+        131u32 => dock_edit_request(std.json.decode<DockEdit>(text)?),
+        132u32 => std.json.encode(dock_control_buttons(std.json.decode<DockControls>(text)?)),
+        133u32 => std.json.encode(dock_recoveries(std.json.decode<Vec<str>>(text)?)),
+        134u32 => dock_control_action(std.json.decode<DockControlAction>(text)?),
+        135u32 => { let d = std.json.decode<DockBulk>(text)?; std.json.encode(dock_bulk_form(d.names,d.manage)) },
+        136u32 => std.json.encode(dock_inventory_form(std.json.decode<DockInventoryForm>(text)?)),
+        137u32 => dock_inventory_request(std.json.decode<DockInventoryAction>(text)?),
+        138u32 => std.json.encode(dock_image_result(std.json.decode<DockImageReport>(text)?)),
+        139u32 => std.json.encode(dock_backup_form(std.json.decode<DockBackup>(text)?)),
+        140u32 => std.json.encode(dock_transfer(std.json.decode<DockTransfer>(text)?)),
+        141u32 => std.json.encode(dock_create_view(std.json.decode<DockCreateAccess>(text)?)),
+        142u32 => std.json.encode(dock_resource_view(std.json.decode<DockResource>(text)?)),
+        143u32 => std.json.encode(dock_cleanup_job(std.json.decode<DockJobs>(text)?)),
+        144u32 => std.json.encode(dock_disk_presentation(std.json.decode<DockDiskPresentation>(text)?)),
+        145u32 => std.json.encode(dock_layers(std.json.decode<Vec<DockLayer>>(text)?)),
+        146u32 => {
+            let d = std.json.decode<DockInventoryCreate>(text)?
+            if d.current { section_inventory_create(d.draft) } else { section_error("This Docker target has changed. Open the form again.") }
+        },
+        147u32 => {
+            let d = std.json.decode<DockBulkApproval>(text)?
+            if d.current { std.json.encode(d.review) } else { section_error("This Docker target has changed. Review the action again.") }
+        },
+        _ => "",
+    }
+}

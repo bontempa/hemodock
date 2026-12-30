@@ -1,0 +1,218 @@
+/// Git decisions operate on outcome/status data and leave credential values and effects in the host.
+namespace hemodock_client
+
+@derive(std.Json)
+struct GitClientSource {
+    pub name: str
+    pub branch: str = "main"
+    pub folder: str = "."
+    pub file: str = "compose.yaml"
+    pub auto: bool = false
+    pub minutes: u64 = 0
+    pub webhook: bool = false
+    pub credential: bool = false
+    pub checked: u64 = 0
+    pub head: str = ""
+    pub deployed: str = ""
+    pub history: Vec<str> = []
+    pub behind: u64 = 0
+    pub commits: str = ""
+    pub files: str = ""
+    pub has_error: bool = false
+    pub failed: bool = false
+    pub conflict: bool = false
+}
+
+@derive(std.Json)
+struct GitFormContext { pub source: Option<GitClientSource> = .None, pub manage: bool, pub level: u64 }
+@derive(std.Json)
+struct GitForm { pub title: str, pub fields: Vec<DockField>, pub minutes_max: u64 }
+
+priv fn git_client_admin(manage: bool, level: u64) -> bool { manage && level >= 5 }
+
+priv fn git_form(d: GitFormContext) -> GitForm {
+    let editing = d.source.is_some()
+    let x = d.source ?? GitClientSource { name: "" }
+    let fields: Vec<DockField> = []
+    if !editing { fields.push(DockField { name: "name", label: "Stack name", required: true, placeholder: "my-stack" }) }
+    fields.push(DockField { name: "branch", label: "Branch", value: x.branch.clone(), required: true })
+    fields.push(DockField { name: "url", label: "Repository address", required: true, placeholder: "https://host/team/repo.git", help: "HTTPS or SSH. Changing the address clears saved credentials and the webhook." })
+    fields.push(DockField { name: "folder", label: "Folder to watch", value: x.folder.clone(), required: true, help: "Use . for the entire repository." })
+    fields.push(DockField { name: "file", label: "Compose files in order (comma-separated)", value: x.file.clone(), required: true })
+    fields.push(DockField { name: "env", label: "Environment file on this machine", placeholder: "/srv/secrets/production.env" })
+    fields.push(DockField { name: "minutes", label: "Check every (minutes)", type: "number", value: "${x.minutes}", help: "0 turns off scheduled checks." })
+    fields.push(DockField { name: "auto", label: "Deploy changes automatically after scheduled checks or pushes", type: "checkbox", checked: x.auto })
+    if git_client_admin(d.manage, d.level) {
+        fields.push(DockField { name: "token", label: "HTTPS access token", type: "password" })
+        fields.push(DockField { name: "key", label: "SSH key path on this machine", type: "password" })
+        if x.credential { fields.push(DockField { name: "clear", label: "Forget saved credentials", type: "checkbox" }) }
+        fields.push(DockField { name: "generate", label: if x.webhook { "Replace webhook secret" } else { "Create a webhook secret" }, type: "checkbox" })
+        if x.webhook { fields.push(DockField { name: "disable", label: "Disable webhook", type: "checkbox" }) }
+    }
+    GitForm { title: if editing { "Edit ${x.name}" } else { "Add Git source" }, fields, minutes_max: 525600 }
+}
+
+@derive(std.Json)
+struct GitEdit {
+    pub previous: Option<str> = .None
+    pub name: str = ""
+    pub branch: str
+    pub folder: str
+    pub file: str
+    pub minutes: f64
+    pub auto: bool
+    pub manage: bool
+    pub level: u64
+    pub generate: bool = false
+    pub disable: Option<bool> = .None
+    pub clear: Option<bool> = .None
+}
+@derive(std.Json)
+struct GitEditBody { pub branch: str, pub folder: str, pub file: str, pub minutes: u64, pub auto: bool }
+@derive(std.Json)
+struct GitEditPlan {
+    pub name: str, pub action: str, pub body: GitEditBody, pub generate: bool, pub show_secret: bool, pub host_fields: Vec<str>
+}
+
+priv fn git_edit(d: GitEdit) -> str {
+    if d.generate && (d.disable ?? false) { return section_error("Choose either replace or disable.") }
+    if !d.manage || (!git_client_admin(d.manage, d.level) && (d.generate || d.disable.is_some() || d.clear.is_some())) {
+        return section_error("Only an administrator can change secrets.")
+    }
+    if d.minutes < 0.0 || d.minutes > 525600.0 { return section_error("Check the interval.") }
+    let minutes = d.minutes.to_u64()
+    if minutes.to_f64() != d.minutes { return section_error("Check the interval.") }
+    let host_fields: Vec<str> = ["url", "env"]
+    if git_client_admin(d.manage, d.level) {
+        host_fields.push("token"); host_fields.push("key")
+        if d.disable.is_some() { host_fields.push("disable") }
+        if d.clear.is_some() { host_fields.push("clear") }
+    }
+    let name = (d.previous ?? d.name).clone()
+    std.json.encode(GitEditPlan { name, action: if d.previous.is_some() { "edit" } else { "add" },
+        body: GitEditBody { branch: d.branch.clone(), folder: d.folder.clone(), file: d.file.clone(), minutes, auto: d.auto },
+        generate: d.generate, show_secret: d.generate, host_fields })
+}
+
+@derive(std.Json)
+struct ManagedJobRow { pub id: u64, pub state: str }
+@derive(std.Json)
+struct ManagedJob {
+    pub kind: str, pub id: u64 = 0, pub attempt: u64 = 0, pub rows: Option<Vec<ManagedJobRow>> = .None,
+    pub event: bool = false, pub state: str = ""
+}
+@derive(std.Json)
+struct ManagedOutcome { pub wait: u64 = 0, pub refresh: bool = false, pub error: str = "", pub detail: Option<u64> = .None }
+
+priv fn managed_job(d: ManagedJob) -> ManagedOutcome {
+    let git = d.kind == "git"
+    if d.event { return ManagedOutcome { refresh: git && d.state != "running" } }
+    if d.rows is .Some(rows) {
+        let idx: Option<u64> = .None
+        let state = ""
+        for i in 0..rows.len() { if rows[i].id == d.id { idx = .Some(i); state = rows[i].state.clone(); break } }
+        if state == "ok" { return ManagedOutcome { refresh: true } }
+        if git && state != "running" { return ManagedOutcome { refresh: true, error: "Check history for the result.", detail: idx } }
+        if !git && state == "failed" { return ManagedOutcome { error: "Could not save. See the action result." } }
+    }
+    if d.attempt < (if git { 120u64 } else { 100u64 }) { return ManagedOutcome { wait: 250 } }
+    ManagedOutcome { error: if git { "Still running. Check history before trying again." } else { "Still saving. Check the action before trying again." } }
+}
+
+priv fn git_revision_id(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !dock_digit(b) && !(b >= 97 && b <= 102) { return false } }
+    true
+}
+
+priv fn git_short(id: str) -> str { if git_revision_id(id) { id[0..10].clone() } else { id.clone() } }
+
+@derive(std.Json)
+struct GitRevisionContext { pub source: GitClientSource, pub back: bool, pub manage: bool }
+@derive(std.Json)
+struct GitRevision {
+    pub action: str, pub title: str, pub accept: str, pub options: Vec<Vec<str>>, pub value: str,
+    pub changes: str, pub confirm: str
+}
+priv fn git_revision(d: GitRevisionContext) -> GitRevision {
+    let x = d.source
+    let options: Vec<Vec<str>> = []
+    let label = if d.back { "Roll back" } else { "Deploy" }
+    if d.back {
+        for i in (if x.failed { 0u64 } else { 1u64 })..x.history.len() {
+            let h = x.history[i]
+            if git_revision_id(h) { options.push([h.clone(), h.clone()]) }
+        }
+    } else if git_revision_id(x.head) {
+        options.push([x.head.clone(), x.head.clone()])
+        for line in x.commits.split("\n") {
+            let h = line[0..(line.find(" ") ?? line.len())]
+            if h.len() == 40 && git_revision_id(h) && h != x.head { options.push([h.clone(), line.clone()]) }
+        }
+    }
+    let changes = if d.back { "" } else if x.files.is_empty() { "No changes in this folder." } else { x.files.clone() }
+    let confirm = if x.conflict && d.manage { "Replace the existing ${x.name} project with this source" } else { "" }
+    GitRevision { action: if d.back { "rollback" } else { "deploy" }, title: "$label ${x.name}?", accept: label,
+        value: if options.is_empty() { "" } else { options[0][0].clone() }, options, changes, confirm }
+}
+
+@derive(std.Json)
+struct GitRevisionDraft { pub context: GitRevisionContext, pub commit: str, pub confirm_replace: Option<bool> = .None }
+@derive(std.Json)
+struct GitDeployBody { pub commit: str }
+@derive(std.Json)
+struct GitReplaceBody { pub commit: str, pub confirm_replace: bool }
+priv fn git_revision_submit(d: GitRevisionDraft) -> str {
+    let r = git_revision(d.context)
+    let allowed = false
+    for o in r.options { if o[0] == d.commit { allowed = true; break } }
+    if !allowed { return section_error("Choose an available commit.") }
+    if r.confirm.is_empty() { return std.json.encode(GitDeployBody { commit: d.commit.clone() }) }
+    if !(d.confirm_replace ?? false) { return section_error("Confirm replacement of the existing project.") }
+    std.json.encode(GitReplaceBody { commit: d.commit.clone(), confirm_replace: true })
+}
+
+@derive(std.Json)
+struct GitSourceContext { pub source: GitClientSource, pub act: bool, pub manage: bool, pub checked: str }
+@derive(std.Json)
+struct GitCard {
+    pub status: str, pub color: str, pub path: str, pub activity: str, pub schedule: str, pub review: str, pub changes: str,
+    pub check: bool, pub deploy: bool, pub restore: str, pub restore_label: str, pub rollback: bool, pub manage: bool, pub webhook: bool
+}
+priv fn git_card(d: GitSourceContext) -> GitCard {
+    let x = d.source
+    let status = if x.has_error || x.failed { "Failed" } else if x.checked == 0 { "Not checked" }
+        else if x.deployed.is_empty() { "Not deployed" } else if x.files.is_empty() { "Up to date" }
+        else if x.behind > 0 { "${x.behind} commit${if x.behind == 1 { "" } else { "s" }} behind" } else { "Changes available" }
+    let color = if status == "Failed" { "hot" } else if status == "Up to date" { "ok" } else { "warn" }
+    let deploy = git_revision_id(x.head)
+    let deployed = if x.deployed.is_empty() { "No deployment yet" } else { "Deployed ${git_short(x.deployed)}" }
+    let checked = if x.checked == 0 { "No checks yet" } else { "Checked ${d.checked}" }
+    let automatic = if x.auto { "Automatic" } else { "Manual" }
+    let frequency = if x.minutes > 0 { "Every ${x.minutes} min" } else { "No schedule" }
+    let credential = if x.credential { " · Credentials saved" } else { "" }
+    let changes = "${x.commits}\n${x.files}"
+    let trimmed = changes.trim()
+    let restore = d.act && !x.conflict && x.failed && git_revision_id(x.deployed)
+    GitCard { status, color, path: "${x.branch} · ${x.folder}/${x.file}", activity: "$deployed · $checked",
+        schedule: "$automatic deployment · $frequency$credential", review: if deploy { "Review changes · ${git_short(x.head)}" } else { "" },
+        changes: if trimmed.is_empty() { "No changes in this folder." } else { trimmed.clone() }, check: d.act, deploy: d.act && deploy,
+        restore: if restore { x.deployed.clone() } else { "" }, restore_label: if restore { "Restore ${git_short(x.deployed)}" } else { "" },
+        rollback: d.act && x.history.len() > 1, manage: d.manage, webhook: x.webhook }
+}
+
+priv fn template_git_dispatch(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        90u32 => std.json.encode(template_form(std.json.decode<TemplateForm>(text)?)),
+        91u32 => template_preview(std.json.decode<TemplateDraft>(text)?),
+        92u32 => template_import(std.json.decode<ImportDraft>(text)?),
+        93u32 => std.json.encode(template_filter(std.json.decode<TemplateFilter>(text)?)),
+        94u32 => std.json.encode(git_form(std.json.decode<GitFormContext>(text)?)),
+        95u32 => std.json.encode(managed_job(std.json.decode<ManagedJob>(text)?)),
+        96u32 => git_edit(std.json.decode<GitEdit>(text)?),
+        97u32 => std.json.encode(git_revision(std.json.decode<GitRevisionContext>(text)?)),
+        98u32 => std.json.encode(git_card(std.json.decode<GitSourceContext>(text)?)),
+        99u32 => git_revision_submit(std.json.decode<GitRevisionDraft>(text)?),
+        _ => "",
+    }
+}

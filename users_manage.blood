@@ -173,7 +173,9 @@ priv fn route_users(mut s: Server, req: Request, parts: Vec<str>, body: str) -> 
         let i = user_slot(db,who) ?? return missing
         if !db.people[i].secret.is_empty() { return refuse(409,"two-step sign-in is already on") }
         let secret = std.sys.Random.bytes(20) ?? fail Problem { message: "no random bytes" }
-        return Reply { body: std.json.encode(std.enc.base32_str(secret,.Standard)) }
+        let id = std.enc.base32_str(secret,.Standard)
+        if page_client(req) { return Reply { body: std.json.encode(page_two_step(who,id)?) } }
+        return Reply { body: std.json.encode(id) }
     } else { return missing }
     user_audit(dir,who,req.peer,action,who,"ok")
     reply

@@ -49,6 +49,7 @@ priv fn inventory_args(kind: str, a: Vec<str>) -> bool {
         if !image_ref(name) { return false }
         return match a[0] {
             "pull" | "build" | "rm" => a.len() == 2
+            "push" => a.len() == 2 && !image_id(name) && !name.contains("@")
             "tag" => a.len() == 3 && image_ref(a[2])
             _ => false
         }
@@ -83,7 +84,7 @@ priv fn route_inventory(mut s: Server, req: Request, parts: Vec<str>, body: str)
     if parts.len() != 5 { return refuse(404,"not found") }
     let kind = parts[3].clone()
     let action = parts[4].clone()
-    if !req.server.is_empty() && (!req.post || action == "backup" || action == "restore") { return refuse(409,"Open this page on the Docker server itself.") }
+    if !req.server.is_empty() && ((!req.post && kind != "image") || action == "backup" || action == "restore") { return refuse(409,"Open this page on the Docker server itself.") }
     if !req.post {
         let socket = socket_for(s,req)?
         let name = req.query.lookup_str("name") ?? ""
@@ -166,8 +167,8 @@ priv fn inventory_run(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Po
     if action == "create" {
         let input = if a.len() == 3 { resource_input()? } else { "{}" }
         make_resource(socket,kind,name,input)?
-    } else if action == "build" || action == "pull" {
-        image_progress(socket,name,action == "build")?
+    } else if action == "build" || action == "pull" || action == "push" {
+        image_progress(s.state,socket,name,action == "build",action == "push")?
     } else {
         let args: Vec<str> = [kind.clone(),action.clone()]
         if action == "rm" {
@@ -180,7 +181,7 @@ priv fn inventory_run(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Po
         if a.len() == 3 {
             if kind == "network" { args.push(resource_id(records(socket)?,a[2])?) } else { args.push(a[2].clone()) }
         }
-        docker_quiet(socket,args)?
+        docker_quiet(s.state,socket,args)?
     }
     emit("$name: $action succeeded\n")
 }
@@ -194,11 +195,12 @@ priv fn local_image(socket: str, name: str) -> str needs { std.sys.Unix, std.sys
     id
 }
 
-priv fn command_inventory(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+priv fn command_inventory(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
     let a = s.rest.clone()
     if s.cmd == "system" && a.len() == 1 && a[0] == "df" { emit("${std.json.encode(disk_items(s.socket)?)}\n"); return }
     if s.cmd == "volume" && a.len() == 1 && a[0] == "backups" { emit("${volume_archives(s.state)?}\n"); return }
     if s.cmd == "image" && a.len() == 2 && a[0] == "history" { emit("${image_layers(s.socket,local_image(s.socket,a[1])?)?}\n"); return }
+    if s.cmd == "image" && a.len() >= 2 && (a[0] == "export" || a[0] == "import") { image_file(s)?; return }
     if !inventory_args(s.cmd,a) { fail Usage { message:"image pull|build|tag|rm NAME [TAG]; volume create|rm|backup|restore NAME [ARCHIVE]; network create|rm|connect|disconnect NAME [CONTAINER]; system df|clean ID... [--confirm=delete for volumes]; use create NAME --config for JSON on stdin" } }
     let turn = begin_turn(s.state,s.cmd,a[1],a[0])?
     let result = try inventory_run(s)

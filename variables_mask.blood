@@ -1,0 +1,84 @@
+namespace hemodock
+
+priv fn variable_url(value: str, form: bool, lower: bool) -> str {
+    let out = ""
+    let hex = if lower { "0123456789abcdef" } else { "0123456789ABCDEF" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if alnum(c,false) || c == '-' || c == '_' || c == '.' || c == '~' { out.push(value[i..i+1]) }
+        else if c == ' ' && form { out.push("+") }
+        else {
+            out.push("%")
+            let hi = c.to_u64()/16
+            let lo = c.to_u64()%16
+            out.push(hex[hi..hi+1])
+            out.push(hex[lo..lo+1])
+        }
+    }
+    out
+}
+
+priv fn variable_replace(text: str, pattern: str) -> str {
+    if pattern.is_empty() || !text.contains(pattern) { return text.clone() }
+    std.text.join(text.split(pattern),"[hidden]")
+}
+
+// Match soft line wraps too. Keep all line breaks outside a matched span.
+priv fn variable_wrap(text: str, pattern: str) -> str {
+    let direct = variable_replace(text,pattern)
+    if !direct.contains("\n") { return direct.clone() }
+    let key = std.text.join(std.text.join(pattern.split("\r"),"").split("\n"),"")
+    if key.len() < 4 { return direct.clone() }
+    let flat = std.text.join(std.text.join(direct.split("\r"),"").split("\n"),"")
+    if !flat.contains(key) { return direct.clone() }
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    let pos: u64 = 0
+    while pos < flat.len() {
+        let offset = flat[pos..].find(key) ?? break
+        let end = pos+offset+key.len()
+        while pos < end && at < direct.len() {
+            if direct.byte(at) != 10 && direct.byte(at) != 13 {
+                if pos == end-key.len() { out.push(direct[start..at]) }
+                pos += 1
+            }
+            at += 1
+        }
+        out.push("[hidden]")
+        start = at
+    }
+    out.push(direct[start..])
+    out
+}
+
+priv fn variable_mask(text: str, value: str) -> str {
+    let json = std.json.encode(value)
+    let base = std.enc.base64_str(std.bytes.of_str(value),.Standard)
+    let out = variable_wrap(text,json[1..json.len()-1])
+    out = variable_wrap(out,value)
+    out = variable_wrap(out,base)
+    let url64 = std.text.join(std.text.join(base.split("+"),"-").split("/"),"_")
+    out = variable_wrap(out,url64.split("=")[0])
+    if out.contains("%") || out.contains("+") {
+        for form in [false,true] {
+            for lower in [false,true] { out = variable_wrap(out,variable_url(value,form,lower)) }
+        }
+    }
+    out
+}
+
+// Never return a masked editor document: saving it would overwrite the secret.
+priv fn variable_projection(state: str, text: str, editor: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let book = variable_read(state)?
+    let out = text.clone()
+    for v in book.items {
+        if !v.secret { continue }
+        let encoded = std.json.encode(v.value)
+        let pattern = encoded[1..encoded.len()-1].clone()
+        if !out.contains(pattern) { continue }
+        if editor { fail Problem { code: 403, message: "This configuration contains a shared secret. Edit its Compose source instead." } }
+        out = variable_replace(out,pattern)
+    }
+    out
+}

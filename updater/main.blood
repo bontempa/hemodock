@@ -270,7 +270,7 @@ priv fn update(bin: str, t: Target, apply: bool, mut r: Receipt) -> str needs { 
     if t.require_health && s.health != "healthy" { fail Fault { reason: "health-required" } }
     if t.approve == "hold" { return "held" }
     if !t.approve.is_empty() && !digest(t.approve) { fail Fault { reason: "invalid-approval" } }
-    if t.approve.is_empty() && (key.contains("postgres") || key.contains("vehicle") || key.contains("tesla") || key.contains("hemovane") || key.contains("fin")) { return "approval-required" }
+    if t.approve.is_empty() && (key.contains("postgres") || key.contains("vehicle") || key.contains("fin")) { return "approval-required" }
     if !apply { return "eligible" }
     let io = Fault { reason: "journal-failed" }
     if !log_event(r,"pulling",0) { fail io }
@@ -342,18 +342,30 @@ priv fn session(bin: str, file: str, apply: bool) -> u8 needs { Journal, std.sys
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
+    if args.len() == 3 && args[0] == "status" && args[1] == "--json" {
+        provide { ReceiptRead } {
+            try {
+                let json = receipt_status(args[2])?
+                if std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$json\n")) ?? false { 0 } else { 2 }
+            } catch {
+                Fault { reason } => { std.sys.Stdio.eprintln(reason); 2 }
+            }
+        }
+    } else { provide { Journal } { rollout(args) } }
+}
+
+priv fn rollout(args: Vec<str>) -> u8 needs { Journal, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     if args.len() != 4 || (args[0] != "--apply" && args[0] != "--dry-run") || !args[3].starts_with("/") {
         std.sys.Stdio.eprintln("usage: hemodock-update --dry-run|--apply ALLOW.json STATE /absolute/path/to/docker")
+        std.sys.Stdio.eprintln("       hemodock-update status --json /absolute/private/state")
         return 2
     }
-    provide { Journal } {
-        if Journal.lock(std.bytes.of_str(args[2])) != 0 { std.sys.Stdio.eprintln("state directory unsafe, missing or locked"); return 2 }
-        try { session(args[3],args[1],args[0] == "--apply")? } catch {
-            Fault { reason } => {
-                let _ = log_event(Receipt {},reason,0)
-                std.sys.Stdio.eprintln(reason)
-                1
-            }
+    if Journal.lock(std.bytes.of_str(args[2])) != 0 { std.sys.Stdio.eprintln("state directory unsafe, missing or locked"); return 2 }
+    try { session(args[3],args[1],args[0] == "--apply")? } catch {
+        Fault { reason } => {
+            let _ = log_event(Receipt {},reason,0)
+            std.sys.Stdio.eprintln(reason)
+            1
         }
     }
 }

@@ -1,0 +1,751 @@
+/// Terminal emulator and stream projections. All transitions are pure: the host
+/// commits returned state once, after it has a complete response.
+namespace hemodock_client.vt
+
+@derive(std.Json)
+pub struct Cell {
+    pub c: str
+    pub style: str = ""
+}
+@derive(std.Json)
+pub struct Ink {
+    pub fg: str = ""
+    pub bg: str = ""
+    pub flags: u32 = 0
+    pub seen: u32 = 0
+}
+@derive(std.Json)
+pub struct Pos {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub ink: Ink = Ink {}
+    pub style: str = ""
+    pub charset: u32 = 0
+}
+@derive(std.Json)
+pub struct Screen {
+    pub pos: Pos = Pos {}
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+    pub lines: Vec<Vec<Cell>>
+    pub saved: Option<Pos> = .None
+}
+@derive(std.Json)
+pub struct Size {
+    pub cols: i32
+    pub rows: i32
+}
+@derive(std.Json)
+pub struct State {
+    pub cols: i32
+    pub rows: i32
+    pub screen: Screen
+    pub main: Option<Screen> = .None
+    pub visible: bool = true
+    pub app: bool = false
+    pub paste: bool = false
+    pub origin: bool = false
+    pub auto: bool = true
+    pub insert: bool = false
+    pub wrap: bool = false
+    pub esc: u32 = 0
+    pub seq: str = ""
+    pub seq_units: u64 = 0
+    pub last: u32 = 0
+    pub utf: Utf = Utf {}
+    pub history: u64 = 0
+}
+@derive(std.Json)
+pub struct Utf {
+    pub code: u32 = 0
+    pub remain: u32 = 0
+    pub low: u8 = 128
+    pub high: u8 = 191
+    pub started: bool = false
+}
+@derive(std.Json)
+pub struct Feed {
+    pub state: State
+    pub bytes: Vec<u8>
+}
+@derive(std.Json)
+pub struct Change {
+    pub state: State
+    pub size: Size
+}
+@derive(std.Json)
+pub struct Effects {
+    pub append: Vec<Vec<Cell>> = []
+    pub drop: u64 = 0
+    pub clear: bool = false
+    pub replies: Vec<str> = []
+}
+@derive(std.Json)
+pub struct Update {
+    pub state: State
+    pub effects: Effects
+}
+
+priv fn min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn clamp(n: i32, end: i32) -> i32 { min(max(0, n), end) }
+priv fn row(cols: i32) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for _ in 0..cols.to_u64() { out.push(Cell { c: " " }) }
+    out
+}
+priv fn screen(cols: i32, rows: i32) -> Screen {
+    let lines: Vec<Vec<Cell>> = []
+    for _ in 0..rows.to_u64() { lines.push(row(cols)) }
+    Screen { lines: move lines, bottom: rows - 1 }
+}
+pub fn init(size: Size) -> State {
+    let cols = max(1, min(1000, size.cols))
+    let rows = max(1, min(500, size.rows))
+    State { cols, rows, screen: screen(cols, rows) }
+}
+priv fn resize_screen(mut s: Screen, cols: i32, rows: i32) {
+    for i in 0..s.lines.len() {
+        let l = s.lines.take(i) ?? []
+        while l.len() < cols.to_u64() { l.push(Cell { c: " " }) }
+        l.truncate(cols.to_u64())
+        s.lines[i] = move l
+    }
+    while s.lines.len() < rows.to_u64() { s.lines.push(row(cols)) }
+    let drop = max(0, s.pos.y - rows + 1)
+    s.lines.drop_front(drop.to_u64())
+    s.pos.y = s.pos.y - drop
+    s.lines.truncate(rows.to_u64())
+    s.pos.x = clamp(s.pos.x, cols - 1)
+    s.top = 0
+    s.bottom = rows - 1
+}
+pub fn resize(move input: Change) -> State {
+    let s = move input.state
+    s.cols = max(1, min(1000, input.size.cols))
+    s.rows = max(1, min(500, input.size.rows))
+    resize_screen(mut s.screen, s.cols, s.rows)
+    if s.main is .Some(main) {
+        let m = main.clone()
+        resize_screen(mut m, s.cols, s.rows)
+        s.main = .Some(move m)
+    }
+    s.wrap = false
+    move s
+}
+priv fn cursor(mut s: State, x: i32, y: i32) {
+    s.screen.pos.x = clamp(x, s.cols - 1)
+    s.screen.pos.y = clamp(y, s.rows - 1)
+    s.wrap = false
+}
+priv fn restore(mut s: State, p: Option<Pos>) {
+    if p is .Some(pos) {
+        s.screen.pos = pos.clone()
+        cursor(mut s, pos.x, pos.y)
+    }
+}
+priv fn shift(mut s: State, mut effects: Effects, count: i32, up: bool, start: i32, history: bool) {
+    let bottom = s.screen.bottom
+    if start < s.screen.top || start > bottom { return }
+    for _ in 0..min(count, bottom - start + 1).to_u64() {
+        let removed = s.screen.lines.remove((if up { start } else { bottom }).to_u64()) ?? []
+        if history && up && start == 0 && bottom == s.rows - 1 && s.main.is_none() {
+            effects.append.push(move removed)
+            if s.history == 2000 { effects.drop = effects.drop + 1 }
+            else { s.history = s.history + 1 }
+        }
+        let _ = s.screen.lines.insert((if up { bottom } else { start }).to_u64(), row(s.cols)) ?? ()
+    }
+}
+priv fn index(mut s: State, mut effects: Effects, up: bool) {
+    let x = s.screen.pos.x
+    let y = s.screen.pos.y
+    s.wrap = false
+    if y == (if up { s.screen.bottom } else { s.screen.top }) {
+        let top = s.screen.top
+        shift(mut s, mut effects, 1, up, top, true)
+    } else { cursor(mut s, x, y + (if up { 1 } else { -1 })) }
+}
+priv fn blank(style: str) -> Cell { Cell { c: " ", style: style.clone() } }
+priv fn erase_line(mut l: Vec<Cell>, a: i32, b: i32, style: str) {
+    let begin = a
+    let end = b
+    if l[begin.to_u64()].c.is_empty() { begin = begin - 1 }
+    if end.to_u64() < l.len() && l[end.to_u64()].c.is_empty() { end = end + 1 }
+    for i in max(0, begin).to_u64()..min(end, l.len().to_i32()).to_u64() { l[i] = blank(style) }
+}
+priv fn erase(mut s: State, y: i32, a: i32, b: i32) {
+    let l = s.screen.lines.take(y.to_u64()) ?? []
+    erase_line(mut l, a, b, s.screen.pos.style)
+    s.screen.lines[y.to_u64()] = move l
+}
+priv fn put(mut s: State, mut effects: Effects, scalar: u32) {
+    if combining(scalar) {
+        let y = s.screen.pos.y.to_u64()
+        let l = s.screen.lines.take(y) ?? []
+        let x = s.screen.pos.x - (if s.wrap { 0 } else { 1 })
+        if x >= 0 && l[x.to_u64()].c.is_empty() { x = x - 1 }
+        if x >= 0 {
+            let cell = l[x.to_u64()].clone()
+            cell.c.push(std.text.from_scalar(scalar))
+            l[x.to_u64()] = move cell
+        }
+        s.screen.lines[y] = move l
+        return
+    }
+    let n = scalar
+    if s.screen.pos.charset == 48 && n >= 96 && n <= 126 {
+        // DEC Special Graphics: ASCII 0x60 through 0x7e.
+        let glyphs = [9670u32,9618,9225,9228,9229,9226,176,177,9252,9227,9496,9488,9484,9492,9532,
+            9146,9147,9472,9148,9149,9500,9508,9524,9516,9474,8804,8805,960,8800,163,183]
+        n = glyphs[(n - 96).to_u64()]
+    }
+    let c = std.text.from_scalar(n)
+    let w = if s.cols > 1 && wide(n) { 2 } else { 1 }
+    if s.auto && (s.wrap || s.screen.pos.x + w > s.cols) { s.screen.pos.x = 0; index(mut s, mut effects, true) }
+    let x = s.screen.pos.x
+    let y = s.screen.pos.y.to_u64()
+    let l = s.screen.lines.take(y) ?? []
+    if s.insert {
+        for _ in 0..w.to_u64() { let _ = l.insert(x.to_u64(), blank("")) ?? () }
+        l.truncate(s.cols.to_u64())
+    }
+    erase_line(mut l, x, x + w, s.screen.pos.style)
+    l[x.to_u64()] = Cell { c: move c, style: s.screen.pos.style.clone() }
+    if w == 2 && x + 1 < s.cols { l[(x + 1).to_u64()] = Cell { c: "" } }
+    s.screen.lines[y] = move l
+    s.last = n
+    s.wrap = x + w >= s.cols
+    s.screen.pos.x = min(x + w, s.cols - 1)
+}
+priv fn rgb(r: i32, g: i32, b: i32) -> str { "rgb(${r},${g},${b})" }
+priv fn color(n: i32) -> str {
+    let palette = ["#151820", "#f97785", "#8cd59f", "#f3cb75", "#79adff", "#cd98f7", "#66ccd8", "#d4dbe6", "#7e899c", "#ff9aab", "#a0edaf", "#ffdf99", "#a4c8ff", "#e1afff", "#96f2ec", "#fff"]
+    if n < 16 { return palette[n.to_u64()].clone() }
+    if n > 255 { return "" }
+    if n >= 232 { let level = 8 + (n - 232) * 10; return rgb(level, level, level) }
+    let steps = [0i32, 95, 135, 175, 215, 255]
+    let k = n - 16
+    rgb(steps[(k / 36 % 6).to_u64()], steps[(k / 6 % 6).to_u64()], steps[(k % 6).to_u64()])
+}
+priv fn flag(ink: Ink, i: u32) -> bool { (ink.flags & (1u32 << i)) != 0 }
+priv fn set_flag(mut ink: Ink, i: u32, on: bool) {
+    let bit = 1u32 << i
+    ink.seen = ink.seen | bit
+    ink.flags = if on { ink.flags | bit } else { ink.flags & ~bit }
+}
+priv fn sgr(mut s: State, p: Vec<i32>) {
+    let ink = s.screen.pos.ink.clone()
+    let i = 0u64
+    while i < p.len() {
+        let v = p[i]
+        if v == 0 { ink = Ink {} }
+        else if v == 38 || v == 48 {
+            i = i + 1
+            let c = ""
+            if i + 1 < p.len() && p[i] == 5 { i = i + 1; c = color(p[i]) }
+            else if i + 3 < p.len() && p[i] == 2 { c = rgb(clamp(p[i+1],255), clamp(p[i+2],255), clamp(p[i+3],255)); i = i + 3 }
+            if !c.is_empty() { if v == 38 { ink.fg = move c } else { ink.bg = move c } }
+        } else if (v >= 30 && v <= 37) || (v >= 90 && v <= 97) { ink.fg = color(v % 10 + (if v >= 90 { 8 } else { 0 })) }
+        else if (v >= 40 && v <= 47) || (v >= 100 && v <= 107) { ink.bg = color(v % 10 + (if v >= 100 { 8 } else { 0 })) }
+        else if v == 39 { ink.fg = "" }
+        else if v == 49 { ink.bg = "" }
+        else if v == 22 { set_flag(mut ink, 1, false); set_flag(mut ink, 2, false) }
+        else if v < 10 { set_flag(mut ink, v.to_u32(), true) }
+        else if v >= 23 && v <= 29 { set_flag(mut ink, (v - 20).to_u32(), false) }
+        i = i + 1
+    }
+    let fg = if ink.fg.is_empty() { "#d4dbe6" } else { ink.fg.clone() }
+    let bg = if ink.bg.is_empty() { "#10131a" } else { ink.bg.clone() }
+    let front = if flag(ink, 8) || flag(ink, 7) { bg.clone() } else { fg.clone() }
+    let back = if flag(ink, 7) { fg.clone() } else { bg.clone() }
+    let weight = if flag(ink, 1) { "700" } else { "400" }
+    let italic = if flag(ink, 3) { "italic" } else { "normal" }
+    let opacity = if flag(ink, 2) { "0.65" } else { "1" }
+    let deco = if flag(ink, 4) { "underline" } else if flag(ink, 9) { "line-through" } else { "none" }
+    s.screen.pos.style = if ink.seen == 0 && ink.fg.is_empty() && ink.bg.is_empty() { "" }
+        else { "color:${front};background:${back};font-weight:${weight};font-style:${italic};opacity:${opacity};text-decoration:${deco}" }
+    s.screen.pos.ink = move ink
+}
+priv fn mode(mut s: State, n: i32, on: bool, private_mode: bool) {
+    if !private_mode { if n == 4 { s.insert = on }; return }
+    if n == 1 { s.app = on }
+    if n == 6 { s.origin = on; let top = if on { s.screen.top } else { 0 }; cursor(mut s, 0, top) }
+    if n == 7 { s.auto = on }
+    if n == 25 { s.visible = on }
+    if n == 2004 { s.paste = on }
+    if n == 47 || n == 1047 || n == 1049 {
+        if on && s.main.is_none() {
+            s.main = .Some(s.screen.clone())
+            let old = s.screen.pos.clone()
+            let saved = s.screen.saved.clone()
+            s.screen = screen(s.cols, s.rows)
+            s.screen.pos = move old
+            s.screen.saved = move saved
+            cursor(mut s, 0, 0)
+        } else if !on {
+            if s.main is .Some(main) {
+                s.screen = main.clone()
+                s.main = .None
+                let x = s.screen.pos.x
+                let y = s.screen.pos.y
+                cursor(mut s, x, y)
+            }
+        }
+    }
+}
+priv fn csi(mut s: State, mut effects: Effects, key: u32) {
+    let seq = s.seq.clone()
+    let private_mode = seq.starts_with("?")
+    let start = if private_mode { 1u64 } else { 0u64 }
+    let p: Vec<i32> = []
+    let value = 0i32
+    for i in start..seq.len() {
+        let c = seq.byte(i)
+        if c >= 48 && c <= 57 { value = min(65535, value * 10 + (c - 48).to_i32()) }
+        else if c == 59 || c == 58 { p.push(value); value = 0 }
+        else { return }
+    }
+    p.push(value)
+    if key == 104 || key == 108 {
+        for i in 0..p.len() { mode(mut s, p[i], key == 104, private_mode) }
+        return
+    }
+    if private_mode { return }
+    let v = p[0]
+    let n = max(1, v)
+    let second = if p.len() > 1 { p[1] } else { 0 }
+    let x = s.screen.pos.x
+    let y = s.screen.pos.y
+    let top = if s.origin { s.screen.top } else { 0 }
+    let bottom = s.screen.bottom
+    let cols = s.cols
+    let rows = s.rows
+    match key {
+        65 => cursor(mut s, x, max(if y >= s.screen.top { s.screen.top } else { 0 }, y - n)),
+        66 | 101 => cursor(mut s, x, min(if y <= bottom { bottom } else { rows - 1 }, y + n)),
+        97 | 67 => cursor(mut s, x + n, y),
+        68 => cursor(mut s, x - n, y),
+        69 => cursor(mut s, 0, y + n),
+        70 => cursor(mut s, 0, y - n),
+        96 | 71 => cursor(mut s, n - 1, y),
+        100 => cursor(mut s, x, top + n - 1),
+        72 | 102 => cursor(mut s, max(1, second) - 1, min(top + n - 1, if s.origin { bottom } else { rows - 1 })),
+        74 => {
+            if v == 3 { clear_history(mut s, mut effects) }
+            else {
+                for j in 0..rows.to_u64() {
+                    let line = j.to_i32()
+                    if v == 2 || (v == 0 && line >= y) || (v == 1 && line <= y) {
+                        erase(mut s, line, if line == y && v == 0 { x } else { 0 }, if line == y && v == 1 { x + 1 } else { cols })
+                    }
+                }
+            }
+        },
+        75 => erase(mut s, y, if v == 0 { x } else { 0 }, if v == 1 { x + 1 } else { cols }),
+        88 => erase(mut s, y, x, x + n),
+        80 | 64 => {
+            let l = s.screen.lines.take(y.to_u64()) ?? []
+            if key == 80 {
+                for _ in 0..min(n, cols - x).to_u64() { let _ = l.remove(x.to_u64()) ?? blank("") }
+                while l.len() < cols.to_u64() { l.push(blank(s.screen.pos.style)) }
+            } else {
+                for _ in 0..min(n, cols).to_u64() { let _ = l.insert(x.to_u64(), blank(s.screen.pos.style)) ?? () }
+                l.truncate(cols.to_u64())
+            }
+            s.screen.lines[y.to_u64()] = move l
+        },
+        76 | 77 => shift(mut s, mut effects, n, key == 77, y, false),
+        83 | 84 => { let begin = s.screen.top; shift(mut s, mut effects, n, key == 83, begin, false) },
+        114 => {
+            let end = if second == 0 { rows } else { second }
+            if n < end && end <= rows { s.screen.top = n - 1; s.screen.bottom = end - 1; cursor(mut s, 0, if s.origin { n - 1 } else { 0 }) }
+        },
+        115 => { s.screen.saved = .Some(s.screen.pos.clone()) },
+        117 => { let saved = s.screen.saved.clone(); restore(mut s, saved) },
+        109 => sgr(mut s, p),
+        110 => {
+            if seq == "6" { let r = y - top + 1; let c = x + 1; effects.replies.push("\x1b[${r};${c}R") }
+            if seq == "5" { effects.replies.push("\x1b[0n") }
+        },
+        90 => cursor(mut s, ((x + 7) / 8 - n) * 8, y),
+        98 => { let last = s.last; if last != 0 { for _ in 0..min(n, cols).to_u64() { put(mut s, mut effects, last) } } },
+        _ => {},
+    }
+}
+priv fn clear_history(mut s: State, mut effects: Effects) {
+    s.history = 0
+    effects.append = []
+    effects.drop = 0
+    effects.clear = true
+}
+priv fn examine(mut s: State, mut effects: Effects, c: u32) {
+    // 1=ESC, 2=CSI, 3=control string, 4=control string after ESC.
+    let esc = s.esc
+    if esc == 3 || esc == 4 {
+        s.esc = if c == 7 || c == 156 || (esc == 4 && c == 92) { 0 } else if c == 27 { 4 } else { 3 }
+        return
+    }
+    if c == 27 { s.esc = 1; return }
+    if c == 155 { s.seq = ""; s.seq_units = 0; s.esc = 2; return }
+    if c == 144 || c == 152 || (c >= 157 && c <= 159) { s.esc = 3; return }
+    if esc == 1 {
+        s.esc = 0
+        match c {
+            91 => { s.seq = ""; s.seq_units = 0; s.esc = 2 },
+            93 | 80 | 94 | 95 | 88 => { s.esc = 3 },
+            40 | 41 | 42 | 43 | 35 | 37 => { s.esc = c },
+            55 => { s.screen.saved = .Some(s.screen.pos.clone()) },
+            56 => { let saved = s.screen.saved.clone(); restore(mut s, saved) },
+            68 => index(mut s, mut effects, true),
+            77 => index(mut s, mut effects, false),
+            69 => { s.screen.pos.x = 0; index(mut s, mut effects, true) },
+            99 => {
+                s.screen = screen(s.cols, s.rows)
+                s.main = .None
+                s.visible = true; s.app = false; s.paste = false; s.origin = false; s.auto = true; s.insert = false; s.wrap = false
+                clear_history(mut s, mut effects)
+            },
+            _ => {},
+        }
+        return
+    }
+    if esc == 2 {
+        if c >= 64 && c <= 126 { s.esc = 0; csi(mut s, mut effects, c) }
+        else if s.seq_units < 256 { s.seq.push(std.text.from_scalar(c)); s.seq_units = s.seq_units + (if c >= 65536 { 2u64 } else { 1u64 }) }
+        else { s.esc = 0 }
+        return
+    }
+    if esc != 0 { if esc == 40 { s.screen.pos.charset = c }; s.esc = 0; return }
+    let x = s.screen.pos.x
+    let y = s.screen.pos.y
+    if c == 13 { cursor(mut s, 0, y) }
+    else if c >= 10 && c <= 12 { index(mut s, mut effects, true) }
+    else if c == 8 { cursor(mut s, x - 1, y) }
+    else if c == 9 { cursor(mut s, (x / 8 + 1) * 8, y) }
+    else if c >= 32 && (c < 127 || c > 159) { put(mut s, mut effects, c) }
+}
+/// WHATWG streaming replacement rules, including reconsuming an invalid continuation.
+priv fn decode(mut u: Utf, bytes: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let c = 0u32
+        if u.remain == 0 {
+            if b < 128 { c = b.to_u32() }
+            else if b >= 194 && b <= 244 {
+                u.remain = if b < 224 { 1 } else if b < 240 { 2 } else { 3 }
+                u.code = (b & (if b < 224 { 31u8 } else if b < 240 { 15u8 } else { 7u8 })).to_u32()
+                u.low = if b == 224 { 160 } else if b == 240 { 144 } else { 128 }
+                u.high = if b == 237 { 159 } else if b == 244 { 143 } else { 191 }
+                i = i + 1
+                continue
+            } else { c = 65533 }
+            i = i + 1
+        } else if b < u.low || b > u.high { u.remain = 0; c = 65533 }
+        else {
+            u.code = (u.code << 6) | (b & 63).to_u32()
+            u.low = 128; u.high = 191
+            u.remain = u.remain - 1
+            i = i + 1
+            if u.remain != 0 { continue }
+            c = u.code
+        }
+        if u.started || c != 65279 { out.push(c) }
+        u.started = true
+    }
+    out
+}
+pub fn feed(move input: Feed) -> Update {
+    let s = move input.state
+    let effects = Effects {}
+    let codes = decode(mut s.utf, input.bytes)
+    for c in codes { examine(mut s, mut effects, c) }
+    if effects.append.len() > 2000 {
+        let excess = effects.append.len() - 2000
+        effects.append.drop_front(excess)
+        effects.drop = effects.drop - excess
+    }
+    Update { state: move s, effects: move effects }
+}
+
+// Unicode property ranges for the terminal width contract (combining).
+priv fn combining(c: u32) -> bool {
+    if c < 0x300 { return false }
+    let ranges = [
+        0x300u32, 0x36fu32, 0x483u32, 0x489u32, 0x591u32, 0x5bdu32, 0x5bfu32, 0x5bfu32, 0x5c1u32, 0x5c2u32, 0x5c4u32, 0x5c5u32, 0x5c7u32, 0x5c7u32, 0x610u32, 0x61au32,
+        0x64bu32, 0x65fu32, 0x670u32, 0x670u32, 0x6d6u32, 0x6dcu32, 0x6dfu32, 0x6e4u32, 0x6e7u32, 0x6e8u32, 0x6eau32, 0x6edu32, 0x711u32, 0x711u32, 0x730u32, 0x74au32,
+        0x7a6u32, 0x7b0u32, 0x7ebu32, 0x7f3u32, 0x7fdu32, 0x7fdu32, 0x816u32, 0x819u32, 0x81bu32, 0x823u32, 0x825u32, 0x827u32, 0x829u32, 0x82du32, 0x859u32, 0x85bu32,
+        0x897u32, 0x89fu32, 0x8cau32, 0x8e1u32, 0x8e3u32, 0x903u32, 0x93au32, 0x93cu32, 0x93eu32, 0x94fu32, 0x951u32, 0x957u32, 0x962u32, 0x963u32, 0x981u32, 0x983u32,
+        0x9bcu32, 0x9bcu32, 0x9beu32, 0x9c4u32, 0x9c7u32, 0x9c8u32, 0x9cbu32, 0x9cdu32, 0x9d7u32, 0x9d7u32, 0x9e2u32, 0x9e3u32, 0x9feu32, 0x9feu32, 0xa01u32, 0xa03u32,
+        0xa3cu32, 0xa3cu32, 0xa3eu32, 0xa42u32, 0xa47u32, 0xa48u32, 0xa4bu32, 0xa4du32, 0xa51u32, 0xa51u32, 0xa70u32, 0xa71u32, 0xa75u32, 0xa75u32, 0xa81u32, 0xa83u32,
+        0xabcu32, 0xabcu32, 0xabeu32, 0xac5u32, 0xac7u32, 0xac9u32, 0xacbu32, 0xacdu32, 0xae2u32, 0xae3u32, 0xafau32, 0xaffu32, 0xb01u32, 0xb03u32, 0xb3cu32, 0xb3cu32,
+        0xb3eu32, 0xb44u32, 0xb47u32, 0xb48u32, 0xb4bu32, 0xb4du32, 0xb55u32, 0xb57u32, 0xb62u32, 0xb63u32, 0xb82u32, 0xb82u32, 0xbbeu32, 0xbc2u32, 0xbc6u32, 0xbc8u32,
+        0xbcau32, 0xbcdu32, 0xbd7u32, 0xbd7u32, 0xc00u32, 0xc04u32, 0xc3cu32, 0xc3cu32, 0xc3eu32, 0xc44u32, 0xc46u32, 0xc48u32, 0xc4au32, 0xc4du32, 0xc55u32, 0xc56u32,
+        0xc62u32, 0xc63u32, 0xc81u32, 0xc83u32, 0xcbcu32, 0xcbcu32, 0xcbeu32, 0xcc4u32, 0xcc6u32, 0xcc8u32, 0xccau32, 0xccdu32, 0xcd5u32, 0xcd6u32, 0xce2u32, 0xce3u32,
+        0xcf3u32, 0xcf3u32, 0xd00u32, 0xd03u32, 0xd3bu32, 0xd3cu32, 0xd3eu32, 0xd44u32, 0xd46u32, 0xd48u32, 0xd4au32, 0xd4du32, 0xd57u32, 0xd57u32, 0xd62u32, 0xd63u32,
+        0xd81u32, 0xd83u32, 0xdcau32, 0xdcau32, 0xdcfu32, 0xdd4u32, 0xdd6u32, 0xdd6u32, 0xdd8u32, 0xddfu32, 0xdf2u32, 0xdf3u32, 0xe31u32, 0xe31u32, 0xe34u32, 0xe3au32,
+        0xe47u32, 0xe4eu32, 0xeb1u32, 0xeb1u32, 0xeb4u32, 0xebcu32, 0xec8u32, 0xeceu32, 0xf18u32, 0xf19u32, 0xf35u32, 0xf35u32, 0xf37u32, 0xf37u32, 0xf39u32, 0xf39u32,
+        0xf3eu32, 0xf3fu32, 0xf71u32, 0xf84u32, 0xf86u32, 0xf87u32, 0xf8du32, 0xf97u32, 0xf99u32, 0xfbcu32, 0xfc6u32, 0xfc6u32, 0x102bu32, 0x103eu32, 0x1056u32, 0x1059u32,
+        0x105eu32, 0x1060u32, 0x1062u32, 0x1064u32, 0x1067u32, 0x106du32, 0x1071u32, 0x1074u32, 0x1082u32, 0x108du32, 0x108fu32, 0x108fu32, 0x109au32, 0x109du32, 0x135du32, 0x135fu32,
+        0x1712u32, 0x1715u32, 0x1732u32, 0x1734u32, 0x1752u32, 0x1753u32, 0x1772u32, 0x1773u32, 0x17b4u32, 0x17d3u32, 0x17ddu32, 0x17ddu32, 0x180bu32, 0x180du32, 0x180fu32, 0x180fu32,
+        0x1885u32, 0x1886u32, 0x18a9u32, 0x18a9u32, 0x1920u32, 0x192bu32, 0x1930u32, 0x193bu32, 0x1a17u32, 0x1a1bu32, 0x1a55u32, 0x1a5eu32, 0x1a60u32, 0x1a7cu32, 0x1a7fu32, 0x1a7fu32,
+        0x1ab0u32, 0x1addu32, 0x1ae0u32, 0x1aebu32, 0x1b00u32, 0x1b04u32, 0x1b34u32, 0x1b44u32, 0x1b6bu32, 0x1b73u32, 0x1b80u32, 0x1b82u32, 0x1ba1u32, 0x1badu32, 0x1be6u32, 0x1bf3u32,
+        0x1c24u32, 0x1c37u32, 0x1cd0u32, 0x1cd2u32, 0x1cd4u32, 0x1ce8u32, 0x1cedu32, 0x1cedu32, 0x1cf4u32, 0x1cf4u32, 0x1cf7u32, 0x1cf9u32, 0x1dc0u32, 0x1dffu32, 0x200du32, 0x200du32,
+        0x20d0u32, 0x20f0u32, 0x2cefu32, 0x2cf1u32, 0x2d7fu32, 0x2d7fu32, 0x2de0u32, 0x2dffu32, 0x302au32, 0x302fu32, 0x3099u32, 0x309au32, 0xa66fu32, 0xa672u32, 0xa674u32, 0xa67du32,
+        0xa69eu32, 0xa69fu32, 0xa6f0u32, 0xa6f1u32, 0xa802u32, 0xa802u32, 0xa806u32, 0xa806u32, 0xa80bu32, 0xa80bu32, 0xa823u32, 0xa827u32, 0xa82cu32, 0xa82cu32, 0xa880u32, 0xa881u32,
+        0xa8b4u32, 0xa8c5u32, 0xa8e0u32, 0xa8f1u32, 0xa8ffu32, 0xa8ffu32, 0xa926u32, 0xa92du32, 0xa947u32, 0xa953u32, 0xa980u32, 0xa983u32, 0xa9b3u32, 0xa9c0u32, 0xa9e5u32, 0xa9e5u32,
+        0xaa29u32, 0xaa36u32, 0xaa43u32, 0xaa43u32, 0xaa4cu32, 0xaa4du32, 0xaa7bu32, 0xaa7du32, 0xaab0u32, 0xaab0u32, 0xaab2u32, 0xaab4u32, 0xaab7u32, 0xaab8u32, 0xaabeu32, 0xaabfu32,
+        0xaac1u32, 0xaac1u32, 0xaaebu32, 0xaaefu32, 0xaaf5u32, 0xaaf6u32, 0xabe3u32, 0xabeau32, 0xabecu32, 0xabedu32, 0xfb1eu32, 0xfb1eu32, 0xfe00u32, 0xfe0fu32, 0xfe20u32, 0xfe2fu32,
+        0x101fdu32, 0x101fdu32, 0x102e0u32, 0x102e0u32, 0x10376u32, 0x1037au32, 0x10a01u32, 0x10a03u32, 0x10a05u32, 0x10a06u32, 0x10a0cu32, 0x10a0fu32, 0x10a38u32, 0x10a3au32, 0x10a3fu32, 0x10a3fu32,
+        0x10ae5u32, 0x10ae6u32, 0x10d24u32, 0x10d27u32, 0x10d69u32, 0x10d6du32, 0x10eabu32, 0x10eacu32, 0x10efau32, 0x10effu32, 0x10f46u32, 0x10f50u32, 0x10f82u32, 0x10f85u32, 0x11000u32, 0x11002u32,
+        0x11038u32, 0x11046u32, 0x11070u32, 0x11070u32, 0x11073u32, 0x11074u32, 0x1107fu32, 0x11082u32, 0x110b0u32, 0x110bau32, 0x110c2u32, 0x110c2u32, 0x11100u32, 0x11102u32, 0x11127u32, 0x11134u32,
+        0x11145u32, 0x11146u32, 0x11173u32, 0x11173u32, 0x11180u32, 0x11182u32, 0x111b3u32, 0x111c0u32, 0x111c9u32, 0x111ccu32, 0x111ceu32, 0x111cfu32, 0x1122cu32, 0x11237u32, 0x1123eu32, 0x1123eu32,
+        0x11241u32, 0x11241u32, 0x112dfu32, 0x112eau32, 0x11300u32, 0x11303u32, 0x1133bu32, 0x1133cu32, 0x1133eu32, 0x11344u32, 0x11347u32, 0x11348u32, 0x1134bu32, 0x1134du32, 0x11357u32, 0x11357u32,
+        0x11362u32, 0x11363u32, 0x11366u32, 0x1136cu32, 0x11370u32, 0x11374u32, 0x113b8u32, 0x113c0u32, 0x113c2u32, 0x113c2u32, 0x113c5u32, 0x113c5u32, 0x113c7u32, 0x113cau32, 0x113ccu32, 0x113d0u32,
+        0x113d2u32, 0x113d2u32, 0x113e1u32, 0x113e2u32, 0x11435u32, 0x11446u32, 0x1145eu32, 0x1145eu32, 0x114b0u32, 0x114c3u32, 0x115afu32, 0x115b5u32, 0x115b8u32, 0x115c0u32, 0x115dcu32, 0x115ddu32,
+        0x11630u32, 0x11640u32, 0x116abu32, 0x116b7u32, 0x1171du32, 0x1172bu32, 0x1182cu32, 0x1183au32, 0x11930u32, 0x11935u32, 0x11937u32, 0x11938u32, 0x1193bu32, 0x1193eu32, 0x11940u32, 0x11940u32,
+        0x11942u32, 0x11943u32, 0x119d1u32, 0x119d7u32, 0x119dau32, 0x119e0u32, 0x119e4u32, 0x119e4u32, 0x11a01u32, 0x11a0au32, 0x11a33u32, 0x11a39u32, 0x11a3bu32, 0x11a3eu32, 0x11a47u32, 0x11a47u32,
+        0x11a51u32, 0x11a5bu32, 0x11a8au32, 0x11a99u32, 0x11b60u32, 0x11b67u32, 0x11c2fu32, 0x11c36u32, 0x11c38u32, 0x11c3fu32, 0x11c92u32, 0x11ca7u32, 0x11ca9u32, 0x11cb6u32, 0x11d31u32, 0x11d36u32,
+        0x11d3au32, 0x11d3au32, 0x11d3cu32, 0x11d3du32, 0x11d3fu32, 0x11d45u32, 0x11d47u32, 0x11d47u32, 0x11d8au32, 0x11d8eu32, 0x11d90u32, 0x11d91u32, 0x11d93u32, 0x11d97u32, 0x11ef3u32, 0x11ef6u32,
+        0x11f00u32, 0x11f01u32, 0x11f03u32, 0x11f03u32, 0x11f34u32, 0x11f3au32, 0x11f3eu32, 0x11f42u32, 0x11f5au32, 0x11f5au32, 0x13440u32, 0x13440u32, 0x13447u32, 0x13455u32, 0x1611eu32, 0x1612fu32,
+        0x16af0u32, 0x16af4u32, 0x16b30u32, 0x16b36u32, 0x16f4fu32, 0x16f4fu32, 0x16f51u32, 0x16f87u32, 0x16f8fu32, 0x16f92u32, 0x16fe4u32, 0x16fe4u32, 0x16ff0u32, 0x16ff1u32, 0x1bc9du32, 0x1bc9eu32,
+        0x1cf00u32, 0x1cf2du32, 0x1cf30u32, 0x1cf46u32, 0x1d165u32, 0x1d169u32, 0x1d16du32, 0x1d172u32, 0x1d17bu32, 0x1d182u32, 0x1d185u32, 0x1d18bu32, 0x1d1aau32, 0x1d1adu32, 0x1d242u32, 0x1d244u32,
+        0x1da00u32, 0x1da36u32, 0x1da3bu32, 0x1da6cu32, 0x1da75u32, 0x1da75u32, 0x1da84u32, 0x1da84u32, 0x1da9bu32, 0x1da9fu32, 0x1daa1u32, 0x1daafu32, 0x1e000u32, 0x1e006u32, 0x1e008u32, 0x1e018u32,
+        0x1e01bu32, 0x1e021u32, 0x1e023u32, 0x1e024u32, 0x1e026u32, 0x1e02au32, 0x1e08fu32, 0x1e08fu32, 0x1e130u32, 0x1e136u32, 0x1e2aeu32, 0x1e2aeu32, 0x1e2ecu32, 0x1e2efu32, 0x1e4ecu32, 0x1e4efu32,
+        0x1e5eeu32, 0x1e5efu32, 0x1e6e3u32, 0x1e6e3u32, 0x1e6e6u32, 0x1e6e6u32, 0x1e6eeu32, 0x1e6efu32, 0x1e6f5u32, 0x1e6f5u32, 0x1e8d0u32, 0x1e8d6u32, 0x1e944u32, 0x1e94au32, 0xe0100u32, 0xe01efu32,
+    ]
+    let lo = 0u64
+    let hi = ranges.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < ranges[mid * 2] { hi = mid }
+        else if c > ranges[mid * 2 + 1] { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+// Unicode property ranges for the terminal width contract (wide).
+priv fn wide(c: u32) -> bool {
+    if c < 0x1100 { return false }
+    let ranges = [
+        0x1100u32, 0x115fu32, 0x231au32, 0x231bu32, 0x2329u32, 0x232au32, 0x23e9u32, 0x23ecu32, 0x23f0u32, 0x23f0u32, 0x23f3u32, 0x23f3u32, 0x25fdu32, 0x25feu32, 0x2614u32, 0x2615u32,
+        0x2648u32, 0x2653u32, 0x267fu32, 0x267fu32, 0x2693u32, 0x2693u32, 0x26a1u32, 0x26a1u32, 0x26aau32, 0x26abu32, 0x26bdu32, 0x26beu32, 0x26c4u32, 0x26c5u32, 0x26ceu32, 0x26ceu32,
+        0x26d4u32, 0x26d4u32, 0x26eau32, 0x26eau32, 0x26f2u32, 0x26f3u32, 0x26f5u32, 0x26f5u32, 0x26fau32, 0x26fau32, 0x26fdu32, 0x26fdu32, 0x2705u32, 0x2705u32, 0x270au32, 0x270bu32,
+        0x2728u32, 0x2728u32, 0x274cu32, 0x274cu32, 0x274eu32, 0x274eu32, 0x2753u32, 0x2755u32, 0x2757u32, 0x2757u32, 0x2795u32, 0x2797u32, 0x27b0u32, 0x27b0u32, 0x27bfu32, 0x27bfu32,
+        0x2b1bu32, 0x2b1cu32, 0x2b50u32, 0x2b50u32, 0x2b55u32, 0x2b55u32, 0x2e80u32, 0xa4cfu32, 0xac00u32, 0xd7a3u32, 0xf900u32, 0xfaffu32, 0xfe10u32, 0xfe6fu32, 0xff01u32, 0xff60u32,
+        0xffe0u32, 0xffe6u32, 0x1f004u32, 0x1f004u32, 0x1f0cfu32, 0x1f0cfu32, 0x1f18eu32, 0x1f18eu32, 0x1f191u32, 0x1f19au32, 0x1f1e6u32, 0x1f1ffu32, 0x1f201u32, 0x1f201u32, 0x1f21au32, 0x1f21au32,
+        0x1f22fu32, 0x1f22fu32, 0x1f232u32, 0x1f236u32, 0x1f238u32, 0x1f23au32, 0x1f250u32, 0x1f251u32, 0x1f300u32, 0x1f320u32, 0x1f32du32, 0x1f335u32, 0x1f337u32, 0x1f37cu32, 0x1f37eu32, 0x1f393u32,
+        0x1f3a0u32, 0x1f3cau32, 0x1f3cfu32, 0x1f3d3u32, 0x1f3e0u32, 0x1f3f0u32, 0x1f3f4u32, 0x1f3f4u32, 0x1f3f8u32, 0x1f43eu32, 0x1f440u32, 0x1f440u32, 0x1f442u32, 0x1f4fcu32, 0x1f4ffu32, 0x1f53du32,
+        0x1f54bu32, 0x1f54eu32, 0x1f550u32, 0x1f567u32, 0x1f57au32, 0x1f57au32, 0x1f595u32, 0x1f596u32, 0x1f5a4u32, 0x1f5a4u32, 0x1f5fbu32, 0x1f64fu32, 0x1f680u32, 0x1f6c5u32, 0x1f6ccu32, 0x1f6ccu32,
+        0x1f6d0u32, 0x1f6d2u32, 0x1f6d5u32, 0x1f6d8u32, 0x1f6dcu32, 0x1f6dfu32, 0x1f6ebu32, 0x1f6ecu32, 0x1f6f4u32, 0x1f6fcu32, 0x1f7e0u32, 0x1f7ebu32, 0x1f7f0u32, 0x1f7f0u32, 0x1f90cu32, 0x1f93au32,
+        0x1f93cu32, 0x1f945u32, 0x1f947u32, 0x1f9ffu32, 0x1fa70u32, 0x1fa7cu32, 0x1fa80u32, 0x1fa8au32, 0x1fa8eu32, 0x1fac6u32, 0x1fac8u32, 0x1fac8u32, 0x1facdu32, 0x1fadcu32, 0x1fadfu32, 0x1faeau32,
+        0x1faefu32, 0x1faf8u32, 0x20000u32, 0x3fffdu32,
+    ]
+    let lo = 0u64
+    let hi = ranges.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < ranges[mid * 2] { hi = mid }
+        else if c > ranges[mid * 2 + 1] { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct InputEvent {
+    pub kind: str
+    pub text: str = ""
+    pub arrow: str = ""
+    pub sequence: str = ""
+    pub plain: bool = false
+    pub control: i32 = -1
+    pub app: bool = false
+    pub paste: bool = false
+    pub alt: bool = false
+    pub isolated: bool = false
+}
+@derive(std.Json)
+pub struct Send {
+    pub text: str = ""
+    pub isolated: bool = false
+}
+pub fn input_event(e: InputEvent) -> Send {
+    if e.kind == "paste" {
+        let out = std.text.Builder.new()
+        if e.paste { out.push_str("\x1b[200~") }
+        let cr = false
+        for (at, ch) in std.text.char_indices(e.text) {
+            let byte = e.text.byte(at)
+            if e.paste { if byte != 27 { out.push_char(ch) } }
+            else {
+                if byte == 10 { out.push_str("\r"); cr = false; continue }
+                if cr { out.push_str("\r") }
+                cr = byte == 13
+                if !cr { out.push_char(ch) }
+            }
+        }
+        if cr { out.push_str("\r") }
+        if e.paste { out.push_str("\x1b[201~") }
+        return Send { text: out.finish() }
+    }
+    let text = if e.control >= 0 { std.text.from_scalar(if e.text == "?" { 127u32 } else { e.control.to_u32() & 31 }) }
+        else if e.plain { e.text.clone() }
+        else if !e.arrow.is_empty() { let arrow = e.arrow; if e.app { "\x1bO${arrow}" } else { "\x1b[${arrow}" } }
+        else { e.sequence.clone() }
+    if text.is_empty() { return Send {} }
+    Send { text: if e.alt { "\x1b${text}" } else { move text }, isolated: e.isolated && !e.alt }
+}
+@derive(std.Json)
+pub struct Item {
+    pub data: Vec<u8> = []
+    pub isolated: bool = false
+    pub size: Option<Size> = .None
+}
+@derive(std.Json)
+pub struct Queue {
+    pub items: Vec<Item> = []
+    pub seq: u64 = 0
+    pub busy: bool = false
+}
+@derive(std.Json)
+pub struct Enqueue {
+    pub queue: Queue
+    pub text: str = ""
+    pub isolated: bool = false
+    pub size: Option<Size> = .None
+}
+pub fn enqueue(move e: Enqueue) -> Queue {
+    let q = move e.queue
+    if e.size.is_some() { q.items.push(Item { size: move e.size }); return move q }
+    let bytes = std.bytes.of_str(e.text)
+    let start = 0u64
+    while start < bytes.len() {
+        let count = if bytes.len() - start > 65536 { 65536u64 } else { bytes.len() - start }
+        let n = q.items.len()
+        let data: Vec<u8> = []
+        if n > 0 && !e.isolated && !q.items[n-1].isolated && q.items[n-1].size.is_none() && q.items[n-1].data.len() + count <= 65536 {
+            let last = q.items.remove(n-1) ?? Item {}
+            data.push_bytes(last.data.view_of())
+        }
+        data.push_bytes(bytes[start..start+count])
+        q.items.push(Item { data: move data, isolated: e.isolated })
+        start = start + count
+    }
+    move q
+}
+@derive(std.Json)
+pub struct Next {
+    pub queue: Queue
+    pub ack: bool = false
+}
+@derive(std.Json)
+pub struct Delivery {
+    pub queue: Queue
+    pub item: Option<Item> = .None
+}
+pub fn next_send(move e: Next) -> Delivery {
+    let q = move e.queue
+    if e.ack { q.busy = false }
+    if q.busy || q.items.is_empty() { return Delivery { queue: move q } }
+    let item = q.items.remove(0) ?? Item {}
+    q.busy = true
+    if item.size.is_none() { q.seq = q.seq + 1 }
+    Delivery { queue: move q, item: .Some(move item) }
+}
+@derive(std.Json)
+pub struct StreamState {
+    pub utf: Utf = Utf {}
+    pub pending: str = ""
+}
+@derive(std.Json)
+pub struct StreamFeed {
+    pub state: StreamState
+    pub bytes: Vec<u8>
+}
+@derive(std.Json)
+pub struct StreamBatch {
+    pub state: StreamState
+    pub records: Vec<str>
+}
+pub fn frame_records(move e: StreamFeed) -> StreamBatch {
+    let state = move e.state
+    let rows: Vec<str> = []
+    let text = std.text.Builder.new()
+    text.push_str(state.pending)
+    let codes = decode(mut state.utf, e.bytes)
+    for c in codes {
+        if c == 10 { rows.push(text.to_str()); text.clear() }
+        else { text.push_str(std.text.from_scalar(c)) }
+    }
+    state.pending = text.finish()
+    StreamBatch { state: move state, records: move rows }
+}
+@derive(std.Json)
+pub struct Retention {
+    pub existing: u64
+    pub added: u64
+}
+pub fn live_retention(r: Retention) -> u64 {
+    let n = r.existing + r.added
+    if n > 5000 { n - 5000 } else { 0 }
+}
+@derive(std.Json)
+pub struct LiveQuery {
+    pub current: Vec<str>
+    pub frozen: Option<Vec<str>> = .None
+    pub query: str
+    pub toggle: bool = false
+}
+@derive(std.Json)
+pub struct LiveView {
+    pub snapshot: str
+    pub change: bool
+    pub paused: bool
+    pub count: u64
+    pub indexes: Vec<u64>
+}
+pub fn live_select(q: LiveQuery) -> LiveView {
+    let paused = q.frozen.is_some()
+    let current = q.toggle || !paused
+    let pool = if current { q.current.clone() } else { (q.frozen ?? []).clone() }
+    let indexes: Vec<u64> = []
+    for i in 0..pool.len() {
+        if q.query.is_empty() || pool[i].contains(q.query) { indexes.push(i) }
+    }
+    LiveView { snapshot: if current { "current" } else { "frozen" }, change: q.toggle,
+        paused: if q.toggle { !paused } else { paused }, count: pool.len(), indexes: move indexes }
+}
+@derive(std.Json)
+pub struct Sample {
+    pub time: f64
+    pub incoming: f64
+    pub outgoing: f64
+    pub read: f64
+    pub written: f64
+}
+@derive(std.Json)
+pub struct Rates {
+    pub previous: Option<Sample> = .None
+    pub current: Sample
+}
+@derive(std.Json)
+pub struct ProcessView {
+    pub measured: bool
+    pub rates: Vec<Option<f64>> = []
+}
+pub fn process_rates(q: Rates) -> ProcessView {
+    if q.previous is .Some(p) {
+        let seconds = (q.current.time - p.time) / 1000.0
+        if seconds <= 0.0 { return ProcessView { measured: true } }
+        let a = [p.incoming, p.outgoing, p.read, p.written]
+        let b = [q.current.incoming, q.current.outgoing, q.current.read, q.current.written]
+        let rates: Vec<Option<f64>> = []
+        for i in 0..4 { rates.push(if b[i] < a[i] { .None } else { .Some((b[i]-a[i])/seconds) }) }
+        return ProcessView { measured: true, rates: move rates }
+    }
+    ProcessView { measured: false }
+}

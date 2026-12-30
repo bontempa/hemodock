@@ -1,0 +1,24 @@
+# Dock section client operations
+
+Section forms use the same pure `hd_client_v1` buffer protocol as the rest of the Dock client. These operations make no requests and can be retried. The embedded host maps DOM events and raw input to JSON, renders the result, then performs the authorized HTTP operation. The native server still enforces permissions, limits, stale claims, SSH verification and cleanup rechecks. Nothing here grants write access or scans an SSH server by itself.
+
+| Opcode | Blood-owned decision |
+| --- | --- |
+| 30–31 | Update order, eligible counts, policy defaults and effective labels, recovery and rollback controls, ordered unique restart set and confirmation payload |
+| 32–36 | Recurrence expression and visibility, step shape and normalization, ordered add/edit payload, allowed step menu and run/edit/remove affordances |
+| 37–42 | Network/volume create validation and payload, connect/disconnect partition, push destination, cleanup grouping/totals and selected-item confirmation, stale/destructive confirmation guard |
+| 43–47 | Server switcher names, fingerprint review and save request, active-target reset decision, local metrics summary and row controls |
+| 48 | Selected update policy payload serialization |
+| 49 | Tagged section forms: alert channel/rule visibility and alert target parsing; variable scope and deduplicated stack names; bulk container action admission, preview and payload |
+
+Run `node tests/sections.cjs /absolute/path/to/hemodock /absolute/path/to/client-v1.wasm` with Playwright on `NODE_PATH` and Chromium selected via `HEMODOCK_TEST_BROWSER`. It gets the exact compiled standalone shell and WASM on loopback, checks the CSP, media type, imports and matching WASM bytes, then serves those bytes in Chromium under a nested mount with fictional API responses. The binary is started with a nonexistent Docker socket; no Docker or SSH action occurs. The browser assertions check visible confirmations, canceled and rejected drafts, and exact write payloads. The existing browser fixtures remain independent.
+
+## Remaining JavaScript application logic
+
+- `ui_updates.blood`: `settings` still defines and submits the check clock; `policy` still supplies field descriptors and options; `draw` assembles history/reference text and digest/source display; `queueBadges` selects running-container badges and reconciles the availability feed. Keep URL parsing and DOM/timer effects in the host when moving the decisions.
+- `ui_schedules.blood`: `edit` still defines defaults and field captions, builds each step's initial draft and changes the DOM step order. `save` interprets asynchronous job outcomes; `draw` still builds run/remove confirmation and schedule/run history copy. Recurrence, outgoing ordered step serialization and schedule controls are already Blood-owned.
+- `ui_inventory.blood`: `image`, `uploadImage`, `sendImage`, `downloadBackup`, `uploadBackup`, `backups`, `create`, and `manage` still decide parts of image import/export, file-backed backup workflows, card/action visibility, tag/removal prompts and resource presentation. `disk` still owns polling and job result handling and row display formatting. Keep actual file selection, upload/download and DOM updates in the host.
+- `ui_servers.blood`: `edit` still declares field defaults and sends the raw scan request before rendering the fingerprint review; `controls` defines test/remove dialogs and `refresh` owns request cadence and rendering. Host-key comparison and trust/save payload run in Blood; server verification is unchanged.
+- `ui_alerts.blood`: `draw` still classifies incidents, computes mute state and privileges, and formats actions; `mute`, `save`, `test` and `remove` retain local validation, job/outcome and transport orchestration. `ui_variables.blood`: `edit` still validates required stack selection for secrets and assembles the revisioned write; `refresh` and `actions` decide which records can be managed/redeployed. `ui_control.blood`: `edit` still diffs container configs, parses JSON and GPU settings, and creates the replacement payload; `controls` and `recoveryButtons` retain per-container and recovery decisions.
+- Unchanged section owners: `ui_templates.blood` (`choose`, `importApps`, `show`: placeholder validation and substitution, import translation and filtering), `ui_git.blood` (`edit`, `deploy`, `source`, `job`: credentials/webhook form, revision admission/display and outcome handling), `ui_registries.blood` (`edit`, `refresh`: identity binding/access/actions), `ui_users.blood` (`setup`, `mine`, `people`: account forms, role/access and sessions/keys), `ui_browse.blood` (`openFiles`: path, editing, upload/download, conflict handling and pagination). `ui_kit.blood` remains the shared browser widget/effect host.
+- Main `script.blood`, terminal, stack file editor and passkey sources are outside this section slice. Run the joined browser suite after merging their independent opcode additions.

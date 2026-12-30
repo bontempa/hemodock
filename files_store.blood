@@ -12,8 +12,11 @@ pub struct FileProject {
     // Relative entries are editable. Absolute entries belong to Compose alone.
     pub environment: Option<Vec<str>> = .None
     pub managed: bool
+    pub duplicate: Option<bool> = .None
     pub active: bool = false
     pub files: Vec<str> = []
+    pub outside: Option<Vec<str>> = .None
+    pub notes: Option<Vec<str>> = .None
 }
 
 priv fn file_bad() -> Problem { Problem { code: 400, message: "Choose a file from this stack." } }
@@ -70,10 +73,11 @@ priv fn file_remember(s: Settings, p: FileProject) needs { std.sys.Fs, std.sys.R
     let saved = p.clone()
     saved.active = false
     saved.files = []
+    saved.outside = .None; saved.notes = .None
     conf_write(s.state,file_index(p.name),std.json.encode(saved))?
 }
 
-priv fn file_project(s: Settings, name: str, create: bool) -> FileProject needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Problem } {
+priv fn file_project(s: Settings, name: str, create: bool) -> FileProject needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } fails { Problem } {
     if !valid_name(name,true) { fail file_bad() }
     let rows = records(s.socket)?
     let root = file_root(s)?
@@ -93,7 +97,10 @@ priv fn file_project(s: Settings, name: str, create: bool) -> FileProject needs 
     for c in rows {
         if (c.summary.stack ?? "") != name { continue }
         let info = stack_info(rows,name)?
-        if info.deploy_blocked is .Some(_) || c.directory == "/" || c.directory.contains(",") { fail Problem { code: 409, message: "Check this stack’s working folder, file labels and permissions." } }
+        if info.deploy_blocked is .Some(issue) {
+            if issue.starts_with("containers disagree") { fail Problem { code:409,message:issue.clone() } }
+        }
+        if !c.directory.starts_with("/") || c.directory == "/" || c.directory.contains(",") { fail Problem { code: 409, message: "Check this stack’s working folder, file labels and permissions." } }
         let env: Vec<str> = []
         for f in env_files(c) {
             if !valid_target(f) || env.len() >= 32 { fail file_bad() }
@@ -117,10 +124,8 @@ priv fn file_project(s: Settings, name: str, create: bool) -> FileProject needs 
     for f in p.environment ?? [] {
         if !f.starts_with("/") && !p.files.contains(f) { p.files.push(f.clone()) }
     }
-    for f in p.configs {
-        let text = file_read(p.dir,f,false)?
-        let _ = try file_envs(p.dir,text,mut p.files,false)
-    }
+    // Invalid YAML must remain repairable, and down must not require parsing it.
+    if (try file_discover(s,mut p,"","")) is .Err(e) { p.notes = .Some([e.message.clone()]) }
     p
 }
 

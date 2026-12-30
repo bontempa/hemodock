@@ -1,0 +1,87 @@
+namespace hemodock_client.stack_files
+
+priv fn example_review(op: str) -> Review {
+    Review { op: op.clone(), stack: "fixture", id: "a1", file: "compose.yaml", sha: "stamp", files: ["compose.yaml"],
+        state: Availability { active: true, managed: true, recover: false },
+        selection: Selection { expected: 8, current: 8, live: true, dirty: false, busy: false, manage: true, active: true },
+        loaded: true, values: ["1750000000000000000", "invalid", "1740000000000000000"] }
+}
+
+test "file review versions keep exact IDs and require the matching displayed comparison" {
+    let r = example_review("restore")
+    let p = review_plan(r)
+    assert p.title == "Versions · compose.yaml" && p.versions.len() == 2
+    assert p.versions[0].millis == 1750000000000
+    let version = "1740000000000000000"
+    assert version_read(ReviewChoice { review: r.clone(), version: version.clone() }).path == "/api/files/fixture/show?id=a1&version=1740000000000000000"
+    assert approve(ReviewChoice { review: r.clone(), version: "1730000000000000000" }).contains("Choose a saved version")
+    assert approve(ReviewChoice { review: r.clone(), version: version.clone(), compared: "1750000000000000000" }).contains("Review this version")
+    assert approve(ReviewChoice { review: r.clone(), version: version.clone(), compared: version.clone() }) == "{\"version\":\"1740000000000000000\",\"body\":{\"sha\":\"stamp\"}}"
+    r.selection.current = 9
+    assert approve(ReviewChoice { review: r.clone(), version: version.clone(), compared: version.clone() }).contains("Selection changed")
+}
+
+test "stack reviews gate availability, targets, cancellation and changed selection" {
+    let r = example_review("rename")
+    assert review_plan(r).danger
+    assert approve(ReviewChoice { review: r.clone(), target: "fixture" }).contains("different stack name")
+    assert approve(ReviewChoice { review: r.clone(), target: "../../bad" }).contains("Use lowercase letters")
+    assert approve(ReviewChoice { review: r.clone(), target: "\u{a0}copy-1 \u{3000}" }) == "{\"body\":{\"target\":\"copy-1\",\"sha\":\"stamp\"}}"
+    r.open = false
+    assert approve(ReviewChoice { review: r.clone(), target: "copy" }).contains("Selection changed")
+    let managed = example_review("delete")
+    assert !review_plan(managed).error.is_empty()
+    managed.state.active = false
+    assert review_plan(managed).note == "Remove the managed folder and its files: compose.yaml. Saved versions are kept."
+    assert approve(ReviewChoice { review: managed.clone() }) == "{\"body\":{\"confirm\":\"fixture\"}}"
+    let recovery = example_review("recover")
+    assert !review_plan(recovery).error.is_empty()
+    recovery.state.recover = true
+    assert review_plan(recovery).accept == "Restore stack"
+    assert approve(ReviewChoice { review: recovery.clone() }) == "{\"body\":{\"confirm\":\"fixture\"}}"
+}
+
+test "draft dialogs require the current selection and produce distinct local and write effects" {
+    let r = example_review("restore")
+    let ctx = DraftContext { kind: "convert", fresh: false, id: "a1", first: "a1", selection: r.selection }
+    assert draft_dialog(ctx).visible
+    assert draft_choice(DraftChoice { context: ctx.clone(), line: "docker ps" }).contains("Start with docker run.")
+    let local = draft_choice(DraftChoice { context: ctx.clone(), line: "docker run --unknown alpine" })
+    assert local.contains("Not converted: --unknown.") && !local.contains("\"op\"")
+    ctx.id = "b2"
+    assert !draft_dialog(ctx).visible
+    ctx.kind = "deploy"
+    assert draft_choice(DraftChoice { context: ctx.clone(), text: "draft 🐙", sha: "stamp" }) == "{\"op\":\"deploy\",\"body\":{\"text\":\"draft 🐙\",\"sha\":\"stamp\"}}"
+    ctx.open = false
+    assert draft_choice(DraftChoice { context: ctx.clone(), text: "draft", sha: "stamp" }).contains("Selection changed")
+}
+
+test "workspace routes separate waiting, remote, viewer and editable drafts" {
+    let q = WorkspaceRequest { stack: "+", signed: true, remote: false, ready: false, manage: true }
+    assert workspace(q).mode == "wait"
+    q.ready = true
+    let starter = workspace(q)
+    assert starter.mode == "starter" && starter.starter_file == "compose.yaml" && starter.name_max == 128
+    assert starter.starter_text == "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n"
+    q.manage = false
+    let denied = workspace(q)
+    assert denied.mode == "refused" && denied.path.is_empty() && denied.starter_text.is_empty()
+    q.stack = "../unsafe"
+    assert workspace(q).mode == "heading" && workspace(q).path.is_empty()
+    q.remote = true
+    assert workspace(q).note == "Choose this machine to edit files."
+}
+
+test "workspace file listing preserves explicit selection and issues no viewer content path" {
+    let q = FilesRequest { stack: "fixture", manage: true, initial: "b2", files: [
+        WorkspaceFile { id: "a1", name: "compose.yaml" }, WorkspaceFile { id: "b2", name: "override.yaml" }
+    ] }
+    let selected = workspace_files(q)
+    assert selected.first == "a1" && selected.initial == "b2"
+    assert selected.tabs[1].path == "/api/files/fixture/show?id=b2"
+    q.initial = "missing"
+    assert workspace_files(q).initial == "a1"
+    q.manage = false
+    let viewer = workspace_files(q)
+    assert viewer.tabs.len() == 2 && viewer.tabs[0].path.is_empty() && viewer.tabs[1].path.is_empty() && viewer.initial.is_empty()
+}

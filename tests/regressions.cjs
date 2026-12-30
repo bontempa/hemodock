@@ -33,7 +33,47 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
   };
   const text = (p, selector, value) => p.locator(selector).filter({ hasText: value }).first().waitFor();
   try {
+    const staticContext = await browser.newContext({javaScriptEnabled:false});
+    try {
+      const staticPage = await staticContext.newPage();
+      await staticPage.goto(base);
+      assert.deepEqual(await staticPage.locator('#views a').evaluateAll(links=>links.map(a=>a.hash)),
+        ['#stacks','#containers','#images','#volumes','#networks','#history']);
+      assert.equal(await staticPage.locator('#moreList a[href="#schedules"]').count(), 1);
+      assert.equal(await staticPage.locator('#moreList a[href="#passkeys"]').count(), 0);
+      assert.equal(await staticPage.locator('#reload').getAttribute('aria-label'), 'Refresh');
+      const keys=JSON.parse(await staticPage.locator('#dock-terminal-keys').textContent());
+      assert.equal(keys.cursor.ArrowUp,'A');
+      assert.equal(keys.sequences.F1,'\x1bOP');
+      assert.equal(keys.sequences.F12,'\x1b[24~');
+      assert.equal(keys.sequences.F13,undefined);
+      assert.equal((await staticPage.request.get(base+'/api/overview',{headers:{'X-Hemodock-View':'1'}})).status(), 401);
+    } finally { await staticContext.close(); }
     const a = await login(), b = await login();
+    const projection = await a.evaluate(async () => {
+      const old = await fetch('/api/overview').then(r=>r.json());
+      const {containers,stacks,dashboard} = HD.data;
+      return {
+        ordinaryHasProjection: Object.hasOwn(old,'dashboard'),
+        names: dashboard.loose.map(i=>containers[i].name),
+        stackNames: stacks.flatMap(s=>s.children.map(c=>c.name)),
+        slotsValid: dashboard.running.every(i=>containers[i].state==='running')
+      };
+    });
+    assert.equal(projection.ordinaryHasProjection,false);
+    assert.ok(projection.names.includes('alpha') && projection.names.includes('bravo'));
+    assert.deepEqual(projection.stackNames,[]);
+    assert.equal(projection.slotsValid,true);
+    await a.evaluate(()=>HD.go('#schedules'));
+    await text(a,'#custom h2','Schedules');
+    const preview = await a.evaluate(()=>HD.api('/api/schedules/next','15 5 * * 2'));
+    assert.equal(preview.label,'Every Tuesday at 05:15');
+    assert.equal(preview.times.length,3);
+    assert.ok(preview.times.every(t=>t.endsWith('05:15')));
+    await assert.rejects(a.evaluate(()=>HD.api('/api/schedules/next','not a cron')), /valid five-part cron/);
+    await a.evaluate(()=>HD.go('#stacks'));
+    await a.locator('#views a[href="#stacks"][aria-current="page"]').waitFor();
+    console.log('PASS native shell, dashboard projection and schedule preview');
     const start = async (p, name) => {
       await p.bringToFront();
       const accepted = p.waitForResponse((r) => r.url() === `${base}/api/containers/${name}/start`);
@@ -48,7 +88,7 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
     const second = await start(b, 'bravo');
     assert.notEqual(first.id, second.id);
     await assert.rejects(a.evaluate(() => HD.job('/api/control/stop', { name: 'charlie' })), /Wait for the current job/);
-    const get = async (url) => (await context.request.get(base + url)).json();
+    const get = async (url, options) => (await context.request.get(base + url, options)).json();
     assert.equal(await get('/api/job?id=99999999'), null);
     await text(b, '#result', '“bravo” · failed');
     await a.bringToFront();
@@ -81,7 +121,7 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
     console.log('PASS same-name container replacement clears and reloads details');
 
     const remoteSearch = hold(), remoteStarted = hold(), localSearch = hold(), localStarted = hold();
-    const local = await get('/api/overview');
+    const local = await get('/api/overview', {headers: {'X-Hemodock-View': '1'}});
     await a.route('**/api/servers', (r) => r.fulfill({ json: [{ name: 'fixture' }] }));
     await a.locator('#serverChoice').waitFor();
     await a.route('**/api/overview?server=fixture', (r) => r.fulfill({ json: local }));
@@ -162,6 +202,23 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
     await theme(a, 'light');
     await a.waitForFunction(() => window.HD?.data.actions_allowed); // auth cookie still works
     console.log('PASS shared Light/Auto and session cookie across loopback ports, 6 widths per theme');
+    const restart = `${base}/api/containers/alpha/restart`;
+    let sends = 0;
+    a.on('request', r => { if (r.url() === restart && r.method() === 'POST') sends++; });
+    const confirm = a.getByRole('dialog').filter({hasText:'Restart container “alpha”?'});
+    const ask = () => a.evaluate(() => HD.act('restart', 'container', 'alpha'));
+    await ask();
+    await confirm.waitFor();
+    await a.keyboard.press('Escape');
+    await confirm.waitFor({state:'hidden'});
+    assert.equal(sends, 0);
+    await ask();
+    const accepted = a.waitForResponse(r => r.url() === restart && r.request().method() === 'POST');
+    await confirm.getByRole('button', {name:'Restart', exact:true}).click();
+    assert.equal((await accepted).status(), 202);
+    await text(a, '#result', '“alpha” · done');
+    assert.equal(sends, 1);
+    console.log('PASS confirmation cancels without a request and accepts exactly once');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

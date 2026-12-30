@@ -16,10 +16,10 @@ priv fn remote_action(socket: str, state: str, name: str, action: str) needs { s
     if result is .Err(e) { fail e.clone() }
 }
 
-priv fn remote_cli(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Problem, std.json.Bad } {
+priv fn remote_cli(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio } fails { Usage, Problem, std.json.Bad } {
     if s.cmd == "deploy" { fail Problem { code: 409, message: SSH_DEPLOY } }
     let test_only = s.cmd == "server" && s.rest.len() == 2 && s.rest[0] == "test" && s.rest[1] == s.server
-    if !test_only && !(is_list(s.cmd) && s.cmd != "history") && s.cmd != "logs" && !is_action(s.cmd,false) { fail Problem { message: "This command works only on this machine." } }
+    if !test_only && s.cmd != "browse" && !(is_list(s.cmd) && s.cmd != "history") && s.cmd != "logs" && !is_action(s.cmd,false) { fail Problem { message: "This command works only on this machine." } }
     for r in remotes(s.state)? {
         if r.name != s.server { continue }
         if !r.enabled && !test_only { fail Problem { message: "Server is turned off." } }
@@ -27,7 +27,7 @@ priv fn remote_cli(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         let spec = ssh_spec(s.state,r,socket)?
         defer forget_socket(socket)
         let bad = Problem { message: SSH_FAILED }
-        let cmd = task_command(spec)?
+        let cmd = task_command(s.state,spec)?
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: false }
         let .Ok(child) = try std.sys.spawn_io(cmd,options) else { fail bad }
         let c = move child
@@ -42,7 +42,11 @@ priv fn remote_cli(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
                 fail Problem { message: ssh_problem(std.text.from_utf8_lossy(out.view_of())) }
             }
         }
-        if test_only {
+        if s.cmd == "browse" {
+            let remote=s.clone()
+            remote.socket=socket.clone()
+            command_browse(remote)?
+        } else if test_only {
             let version = engine(socket,"/version",false)?
             emit(std.json.encode(std.json.Cursor.new(version).field("Version")?.as_str()?))
         } else if is_list(s.cmd) {
@@ -52,7 +56,7 @@ priv fn remote_cli(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         else if s.stack { remote_action(socket,s.state,s.name,s.cmd)? }
         else {
             let turn = begin_turn(s.state,"remote-container",s.name,s.cmd)?
-            let result = try perform(socket,s.cmd,false,s.name)
+            let result = try perform(s.state,socket,s.cmd,false,s.name)
             end_turn(s.state,turn,result.is_ok())?
             if result is .Err(e) { fail e.clone() }
         }
@@ -82,7 +86,7 @@ priv fn remote_args(args: Vec<str>) -> Remote fails { Usage } {
     r
 }
 
-priv fn command_servers(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
+priv fn command_servers(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
     let args = s.rest.clone()
     let bad = Usage { message: "server list [--json] | add NAME USER HOST | edit NAME USER HOST | remove NAME | test NAME" }
     if args.is_empty() { fail bad }

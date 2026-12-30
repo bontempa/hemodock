@@ -1,0 +1,191 @@
+namespace hemodock
+
+// The first script in the shell clears the fragment before any page code runs.
+const UI_PASSKEY_FRAGMENT: str = r##"<script>
+const takeSetupTicket=(()=>{
+  let ticket='';
+  if(location.hash.startsWith('#setup=')){
+    ticket=location.hash.slice(7);
+    history.replaceState(null,'',location.pathname);
+  }
+  return ()=>{const value=ticket;ticket='';return value;};
+})();
+</script>"##
+
+const UI_PASSKEY: str = r##"<style>
+#login{display:grid;gap:16px;min-width:0}
+#login .field{display:grid;gap:10px;min-width:0;margin:0}
+#login :is(h1,h2,p,button){margin:0}
+#login [role=alert]:empty{display:none}
+#login a{color:var(--blue);text-decoration:underline}
+#login p{line-height:1.55}
+.pk-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:16px}
+.pk-row .pk-meta{display:grid;gap:6px;overflow-wrap:anywhere;flex:1 1 180px}
+.pk-meta span{color:var(--green)}
+.pk-row time{color:var(--dim);font-size:13px}
+</style><script>
+(() => {
+  'use strict';
+  const {$,el,button,head,dialog,confirm,api}=HD;
+  let ticket=takeSetupTicket();
+  const bytes=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+  const encode=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+  const call=(action,data)=>api('/passkey/'+action,data);
+  // Native projection also works before the full shell attaches WASM.
+  async function browserStatus(){
+    const query=new URLSearchParams({browser:'1'});
+    if(ticket)query.set('ticket_present','1');
+    const res=await fetch('/passkey/status?'+query,{redirect:'error',signal:AbortSignal.timeout(12000)});
+    const value=await res.json();
+    if(!res.ok)throw Error(value?.error||'Request failed.');
+    return value;
+  }
+  async function promptKey(purpose,name){
+    if(!window.PublicKeyCredential)throw Error('Open this page over HTTPS in a browser with passkey support.');
+    const create=purpose==='setup'||purpose==='add';
+    const {challenge}=purpose==='add'?await promptKey('confirm'):await call('begin',{purpose,ticket:purpose==='setup'?ticket:''});
+    const common={challenge:bytes(challenge),timeout:120000};
+    const rpId=location.hostname;
+    let key;
+    try {
+      key=create?await navigator.credentials.create({publicKey:{...common,
+        rp:{id:rpId,name:'Hemodock'},
+        user:{id:crypto.getRandomValues(new Uint8Array(32)),name,displayName:name},
+        pubKeyCredParams:[-7,-257].map(alg=>({type:'public-key',alg})),attestation:'none',
+        authenticatorSelection:{residentKey:'required',userVerification:'required'}
+      }}):await navigator.credentials.get({publicKey:{...common,rpId,userVerification:'required'}});
+    } catch { throw Error('Passkey prompt cancelled or unavailable. Try again.'); }
+    const r=key.response;
+    if(create&&!r.getPublicKey?.())throw Error('This browser cannot export a passkey public key.');
+    let out=await call('finish',{purpose,challenge,name,id:encode(key.rawId),client:encode(r.clientDataJSON),
+      auth:encode(create?r.getAuthenticatorData():r.authenticatorData),
+      ...(create?{spki:encode(r.getPublicKey()),alg:r.getPublicKeyAlgorithm()}:{signature:encode(r.signature)})});
+    while(out?.id){await new Promise(resolve=>setTimeout(resolve,75));out=await call('result',{ticket:out.id});}
+    return out;
+  }
+  function deviceName(){
+    const agent=navigator.userAgent,platform=navigator.userAgentData?.platform||navigator.platform||'';
+    if(/iPhone/.test(agent))return 'iPhone';
+    if(/iPad/.test(agent)||(/Mac/.test(platform)&&navigator.maxTouchPoints>1))return 'iPad';
+    if(/Android/.test(agent))return 'Android device';
+    if(/Mac/.test(platform))return 'Mac';
+    if(/Win/.test(platform))return 'Windows PC';
+    return /Linux/.test(platform)?'Linux device':'My device';
+  }
+  const form=$('login');
+  form.replaceChildren();
+  HD.passkeyGate=async(message)=>{
+    const alert=el('p','','bad');alert.setAttribute('role','alert');
+    form.replaceChildren(el('h1','hemodock','brand'),alert);
+    try {
+      const {browser:{screen,href}}=await browserStatus();
+      if(alert.parentNode!==form)return;
+      const field=(label,type,value)=>{
+        const box=el('label','','field'),input=el('input');
+        input.type=type;input.required=true;input.autocomplete='off';input.value=value;input.maxLength=80;
+        box.append(el('span',label),input);form.append(box);return input;
+      };
+      let secret,name;
+      if(!isSecureContext||!window.PublicKeyCredential)throw Error('Passkeys need a secure connection. Check HTTPS and browser support.');
+      if(screen!=='login'){
+        form.append(el('h2','Set up your first passkey'));
+        if(screen==='lan'){
+          const link=el('a','Start setup');link.href=href;
+          form.append(el('p','Start on your local network so only someone there can claim this server.','dim'),link);link.focus();return;
+        }
+        if(screen==='token'){
+          form.append(el('p','Sign in with the server access token to get started.','dim'));
+          secret=field('Access token','password','');secret.maxLength=4096;
+        }else{
+          form.append(el('p','Choose a name you’ll recognize. Then follow your browser’s prompt.','dim'));
+          name=field('Passkey name','text',deviceName());
+        }
+      }else form.append(el('p','Use your passkey to manage this server.','dim'));
+      const submit=el('button',secret?'Continue':screen==='setup'?'Create passkey':'Sign in with passkey','primary');submit.type='submit';
+      if(message)alert.textContent=message;
+      form.append(submit,alert);(secret||name||submit).focus();
+      form.onsubmit=async e=>{
+        e.preventDefault();if(submit.disabled)return;submit.disabled=true;alert.textContent='';
+        try{
+          if(secret){await api('/login',{token:secret.value});secret.value='';await HD.passkeyGate();return;}
+          await promptKey(screen,name?.value.trim());ticket='';
+          location.reload();
+        }catch(err){alert.textContent=err.message;submit.disabled=false;submit.focus();}
+      };
+    }catch(err){alert.textContent=err.message;}
+  };
+  let last=0;
+  for(const event of ['pointerdown','keydown','wheel'])document.addEventListener(event,e=>{
+    if(e.isTrusted&&HD.signed&&Date.now()-last>15000){last=Date.now();call('activity',{}).catch(()=>{});}
+  },{passive:true});
+  HD.addView({id:'passkeys',render(root){
+    const refresh=async()=>{
+      const keys=await call('list');root.replaceChildren();
+      const edit=k=>dialog({title:k?'Rename passkey':'Add passkey',note:k?'':'Verify with a current passkey, then create another.',
+        fields:[{name:'name',label:'Passkey name',value:k?.name||'',required:true}],
+        run:async({name})=>{if(k)await call('rename',{id:k.id,name});else await promptKey('add',name);await refresh();}});
+      head(root,'Passkeys','',button('Add passkey',()=>edit()));
+      if(keys.length===1)root.append(el('p','Add a second passkey on another device so you can still sign in if you lose this one.','dim'));
+      for(const k of keys){
+        const row=el('div','','card pk-row'),meta=el('div','','pk-meta');
+        meta.append(el('strong',k.name));
+        if(k.current)meta.append(el('span','In use now'));
+        if(k.added){
+          const date=new Date(k.added*1000),added=el('time','Added '+date.toLocaleString());
+          added.dateTime=date.toISOString();meta.append(added);
+        }else meta.append(el('small','Date added unknown','dim'));
+        row.append(meta,button('Rename',()=>edit(k)));
+        if(keys.length>1)row.append(button('Remove',()=>confirm('Remove '+k.name+'?','This ends sessions using that passkey.','Remove',async()=>{
+          await call('remove',{id:k.id});if(!(await call('status')).signed)location.reload();else await refresh();
+        })));
+        root.append(row);
+      }
+    };
+    refresh().catch(err=>root.append(el('p',err.message)));
+  }});
+})();
+</script>"##
+
+const UI_PASSKEY_LAN: str = r##"<style>
+#pk-lan{margin-top:var(--edge);gap:var(--gap);display:flex;align-items:center;flex-wrap:wrap}
+#pk-lan a{color:var(--blue);text-decoration:underline}
+#pk-lan [role=alert]{overflow-wrap:anywhere;line-height:1.5}
+#pk-lan [role=alert]:empty{display:none}
+</style><script>
+HD.lanSetup=origin=>{
+  const {el,button,api}=HD,wrap=el('div','','wrap'),card=el('section','','card');card.id='pk-lan';
+  wrap.append(card);document.querySelector('#app header').after(wrap);
+  let busy=false,old;
+  async function update(){
+    if(busy||document.hidden)return;
+    try{
+      const {setup}=await api('/passkey/status');if(busy||setup===old)return;old=setup;
+      if(!setup){
+        const link=el('a','Sign in to edit');link.href=origin;
+        card.replaceChildren(el('strong','Passkey set'),link);return;
+      }
+      const alert=el('span','','bad');alert.setAttribute('role','alert');
+      const start=button('Set up a passkey',()=>open(false));
+      const anyway=button('Open anyway',()=>open(true));anyway.hidden=true;
+      card.replaceChildren(el('span','Use a passkey to unlock editing on this server.'),start,alert,anyway);
+      async function open(skip){
+        busy=start.disabled=anyway.disabled=true;
+        alert.textContent='';
+        // LAN browsers may navigate to localhost but cannot probe its loopback network.
+        if(!skip&&new URL(origin).hostname!=='localhost'){
+          try{await fetch(origin+'/health',{mode:'no-cors',credentials:'omit',signal:AbortSignal.timeout(5000)});}
+          catch{
+            alert.textContent=`This device cannot reach the secure address ${origin}. You may need to join the same private network or VPN as that address. If your browser blocked the check, try opening it anyway.`;
+            busy=start.disabled=anyway.disabled=anyway.hidden=false;anyway.focus();return;
+          }
+        }
+        try{
+          const ticket=await api('/passkey/ticket',{});
+          location.assign(origin+'/#setup='+ticket);
+        }catch(err){alert.textContent=err.message;busy=start.disabled=anyway.disabled=false;}
+      }
+    }catch(e){old=undefined;card.textContent='Cannot read passkey settings. Check the server.';}
+  }
+  update();setInterval(update,15000);window.addEventListener('pageshow',()=>{busy=false;old=undefined;update();});
+};
+</script>"##

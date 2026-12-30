@@ -1,11 +1,17 @@
 Package {
     name: "hemodock"
-    version: "0.3.2"
-    toolchain: "0.0.25"
+    version: "0.4.0"
+    toolchain: "0.0.28"
     entry: "hemodock.main"
     ffi: Ffi {
-        symbols: ["hemodock_lock", "hemodock_unlock", "hemodock_status", "hemodock_publish", "hemodock_lease", "hemodock_release", "hemodock_lan", "hemodock_local", "hemodock_peer"]
-        linux: Link { c_sources: ["native/append.c", "native/lan.c"] }
+        symbols: ["hemodock_lock", "hemodock_unlock", "hemodock_status", "hemodock_publish", "hemodock_lease", "hemodock_release", "hemodock_lan", "hemodock_local", "hemodock_peer", "hemodock_verify", "hd_x_*"]
+        linux: Link { c_sources: ["native/append.c", "native/lan.c", "native/transfer.c"], libs: ["z"] }
     }
-    deps: [Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/fuzzy" } }, Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/metrics" } }, Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "yaml", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/yaml" } }, Dep { name: "schedule", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/schedule" }, caps: [.Clock] }]
+    deps: [
+        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/fuzzy" } },
+        Dep { name: "metrics", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/metrics" } },
+        Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "yaml", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/yaml" } },
+        Dep { name: "schedule", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/schedule" }, caps: [.Clock] }
+    ]
 }

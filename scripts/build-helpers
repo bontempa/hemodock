@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Build both startup entries on the target Linux architecture.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 0 ]] || { echo 'Usage: scripts/build-helpers' >&2; exit 2; }
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64|Linux/aarch64) ;;
+  *) echo 'Build helpers on Linux x86_64 or arm64' >&2; exit 2 ;;
+esac
+export BLOOD_CPU=${BLOOD_CPU:-generic}
+for name in browse terminal; do
+  if [[ ! -f helper/$name/package.blood ]]; then
+    printf 'Missing helper package: helper/%s/package.blood\n' "$name" >&2
+    exit 1
+  fi
+done
+mkdir -p out
+stage=$(mktemp -d "$PWD/out/.native-helper.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+for name in browse terminal; do
+  (
+    cd "helper/$name"
+    if [[ -f package.lock ]]; then
+      blood pkg fetch
+      git diff --exit-code -- package.lock
+    fi
+    blood check
+    blood lint
+    blood build "hd_$name.main" --release -o "$stage/hd-$name"
+    test -x "$stage/hd-$name"
+  )
+done
+mv -f -- "$stage/hd-browse" "$stage/hd-terminal" out/

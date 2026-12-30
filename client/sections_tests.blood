@@ -1,0 +1,57 @@
+namespace hemodock_client
+
+test "update batch uses only eligible stacks and keeps first restart occurrence" {
+    let rows: Vec<SectionUpdateRow> = [SectionUpdateRow {name:"held", state:"available", blocked:true, stack:true},
+        SectionUpdateRow {name:"app", state:"available", stack:true, dependents:[SectionUpdateMember {name:"proxy"}]},
+        SectionUpdateRow {name:"proxy", state:"available", stack:true}, SectionUpdateRow {name:"loose", state:"available"}]
+    let r = section_update_confirm(SectionUpdateAction {action:"batch", target:"all", rows, stamp:"one"})
+    assert r.request.names == ["app", "proxy"]
+    assert r.request.stamp == "one"
+    assert r.path == "/api/updates/batch"
+}
+
+test "a later failed update suppresses earlier rollback and preserves policy override" {
+    let r = SectionUpdateRow {name:"app", target:"stack", state:"available", label:"auto", stack:true}
+    let x = section_updates(SectionUpdates {rows:[r.clone()], policies:[], history:[SectionUpdateHistory {after:r.clone(), result:"Updated"},
+        SectionUpdateHistory {after:r, result:"Failed"}], pending:"stack", busy:false, act:true, manage:false})
+    assert x.rows[0].policy_label == "Automatic"
+    assert x.rows[0].policy.mode == "off"
+    assert x.rollback == [false, false]
+    assert !x.batch && x.resolve && !x.manage
+}
+
+test "timed schedule recurrence and step visibility use the same decision for payload" {
+    let weekly = section_recurrence(SectionRepeat {when:"week", time:"03:07", day:"Sunday", hours:"2", cron:"0 0 * * *"})
+    assert weekly.expression == "7 3 * * 0"
+    assert weekly.day && weekly.time && !weekly.cron && !weekly.hours
+    let wait = section_step(SectionStepDraft {action:"wait", target:"ignore", seconds:.Some(12.0), args:"ignore"})
+    assert wait.target == "" && wait.args.is_empty() && wait.seconds == 12.0
+    let cmd = section_step(SectionStepDraft {action:"exec", target:" target ", seconds:.Some(7.0), args:"echo\n\nmore\n"})
+    assert cmd.target == "target" && cmd.seconds == 0.0 && cmd.args == ["echo", "", "more", ""]
+}
+
+test "inventory rejects gateway only and stale destructive selections" {
+    let invalid = section_inventory_create(SectionInventoryDraft {kind:"network", name:"n", driver:"", labels:"", gateway:"172.30.0.1"})
+    assert invalid.contains("Add the subnet")
+    let stale = section_delete(SectionDelete {ids:["volume:v"], require_text:true, confirm:"delete", current:false})
+    assert stale.contains("This selection has changed") && !stale.contains("/clean")
+    assert section_push_destination("alpine:3") == "docker.io/library/alpine:3"
+    assert section_push_destination("group/app:3") == "docker.io/group/app:3"
+    assert section_push_destination("localhost:9000/group/app:3") == "localhost:9000/group/app:3"
+}
+
+test "an unrelated server mutation does not reset selection" {
+    assert !section_server_leave(SectionServerLeave {selected:"a", name:"b", action:"remove"})
+    assert section_server_leave(SectionServerLeave {selected:"a", name:"a", action:"edit", enabled:false})
+    assert !section_server_leave(SectionServerLeave {selected:"a", name:"a", action:"edit", enabled:true})
+    assert section_server_names(SectionServerNames {names:["b"], selected:"a"}) == ["b", "a"]
+}
+
+test "section form projections preserve alert duplicates but not variable duplicates" {
+    assert section_alert_names(" x,,x y ") == ["x", "x", "y"]
+    assert section_variable_names(SectionVariableSelection {text:"x\t y,x\n z", name:"b"}) == ["x", "y", "z", "b"]
+    let scope = section_variable_scope(SectionVariableScope {secret:true, all:true})
+    assert scope.lock_all && !scope.all
+    let bulk = section_bulk(SectionBulk {action:"rm", manage:false, names:["x"], selected:[true]})
+    assert bulk.contains("Choose a permitted action")
+}

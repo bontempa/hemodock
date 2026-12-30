@@ -1,0 +1,168 @@
+namespace hemodock_client
+
+@derive(std.Json)
+struct Identity {
+    event: str
+    session: u64
+    revision: u64
+    signed: bool
+    online: bool
+    server: str
+    selected: str
+}
+
+priv fn identity(input: Identity) -> Identity {
+    let value = input.clone()
+    if value.event == "login" || value.event == "signout" || (value.event == "server" && value.server != value.selected) {
+        value.session += 1
+        value.revision += 1
+        if value.event == "signout" {
+            value.signed = false
+            value.online = false
+        } else if value.event == "login" { value.signed = true }
+        else { value.server = value.selected.clone() }
+    }
+    value
+}
+
+@derive(std.Json)
+struct Response {
+    current: u64
+    captured: u64
+    path: str
+    status: u64
+    parsed: bool
+    seen: bool
+}
+
+@derive(std.Json)
+struct ResponseDecision { action: str, message: str = "" }
+
+priv fn response(r: Response) -> ResponseDecision {
+    if r.current != r.captured { return ResponseDecision { action: "discard" } }
+    if r.status == 401 {
+        let message = if r.path == "/login" { "That token was not accepted." } else if r.seen { "Signed out or session expired. Sign in again." } else { "" }
+        return ResponseDecision { action: "signout", message }
+    }
+    if !r.parsed { return ResponseDecision { action: "error", message: "Cannot reach hemodock. Try again." } }
+    if r.status < 200 || r.status >= 300 { return ResponseDecision { action: "error", message: "Request failed." } }
+    ResponseDecision { action: "accept" }
+}
+
+@derive(std.Json)
+struct RequestPlan { path: str, view: bool = false, timeout: u64 = 12000 }
+
+@derive(std.Json)
+struct RequestContext { path: str, server: str }
+
+priv fn request(input: RequestContext) -> RequestPlan {
+    let path = input.path.clone()
+    let view_paths: Vec<str> = ["/api/overview", "/api/schedules", "/api/schedules/next", "/api/users/setup"]
+    let view = view_paths.contains(path)
+    if !input.server.is_empty() && path.starts_with("/api/") && !path.contains("?server=") && !path.contains("&server=") {
+        let delimiter = if path.contains("?") { "&" } else { "?" }
+        path.push("${delimiter}server=${input.server}")
+    }
+    RequestPlan { path, view }
+}
+
+@derive(std.Json)
+struct Refresh {
+    kind: str
+    phase: str
+    signed: bool
+    online: bool
+    hidden: bool
+    active: bool
+    pending: bool
+    running: bool
+}
+
+@derive(std.Json)
+struct RefreshDecision { run: bool = false, pending: bool = false }
+
+priv fn refresh(r: Refresh) -> RefreshDecision {
+    if r.phase == "finish" {
+        if r.kind == "inventory" && (!r.signed || !r.online) { return RefreshDecision { pending: r.pending } }
+        return RefreshDecision { run: r.pending }
+    }
+    if r.kind == "inventory" { return RefreshDecision { run: !r.active, pending: r.pending || r.active } }
+    if r.hidden || !r.signed { return RefreshDecision { pending: r.pending } }
+    if r.kind == "job" { return RefreshDecision { run: !r.active && r.running } }
+    RefreshDecision { run: !r.active, pending: r.pending || r.active }
+}
+
+@derive(std.Json)
+struct Inventory { view: str, base: Vec<str>, limited: bool }
+
+priv fn inventory(i: Inventory) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = if i.base.contains(i.view) { i.view.clone() } else { "images" }
+    for j in 2..i.base.len() { if i.base[j] == first && (!i.limited || first == "history") { out.push(first.clone()); break } }
+    for j in 2..i.base.len() {
+        let name = i.base[j]
+        if !out.contains(name) && (!i.limited || name == "history") { out.push(name.clone()) }
+    }
+    out
+}
+
+@derive(std.Json)
+struct Connection { connected: bool, message: str, seen: bool, has_rows: bool }
+
+@derive(std.Json)
+struct ConnectionView { label: str, stale: bool, timestamp: bool, redraw: bool }
+
+priv fn connection(c: Connection) -> ConnectionView {
+    let error = !c.message.is_empty()
+    ConnectionView { label: if c.connected { "Live" } else if error { "Offline" } else { "Connecting…" },
+        stale: !c.connected && c.seen, timestamp: error && c.seen, redraw: error && c.has_rows }
+}
+
+@derive(std.Json)
+struct Cadence { overview: u64 = 5000, job: u64 = 1000, logs: u64 = 3000 }
+
+@derive(std.Json)
+struct LogRefresh {
+    auto: bool
+    open: bool
+    hidden: bool
+    reader_hidden: bool
+    fetching: bool
+    paused: bool
+    checked: bool
+    selected: bool
+}
+
+priv fn log_refresh(r: LogRefresh) -> bool {
+    r.open && !r.hidden && !r.reader_hidden && (!r.auto || (!r.fetching && !r.paused && r.checked && !r.selected))
+}
+
+@derive(std.Json)
+struct OverviewRefresh {
+    passkey: bool
+    passwordless: bool
+    allowed: bool
+    level: u64
+    unseen_job: bool
+    job_running: bool
+    now: f64
+    job_started: f64
+    job_seconds: f64
+}
+
+@derive(std.Json)
+struct OverviewDecision { hide_logout: bool, hide_readonly: bool, show_job: bool }
+
+priv fn overview_refresh(r: OverviewRefresh) -> OverviewDecision {
+    OverviewDecision { hide_logout: r.passwordless && !r.passkey, hide_readonly: r.allowed || r.level == 1,
+        show_job: r.unseen_job && (r.job_running || r.now - r.job_started - r.job_seconds <= 60.0) }
+}
+
+@derive(std.Json)
+struct LogReply { auto: bool, open: bool, selected: bool, paused: bool, checked: bool, reader_hidden: bool, current: u64, captured: u64 }
+
+priv fn log_reply(r: LogReply) -> str {
+    if r.current != r.captured || !r.open { "discard" }
+    else if r.selected || (r.auto && (r.paused || !r.checked || r.reader_hidden)) { "keep" }
+    else { "replace" }
+}

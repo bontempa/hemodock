@@ -2,24 +2,11 @@ const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {randomBytes} = require('node:crypto');
 const fs = require('node:fs');
+if(!process.argv[2]) {
+  require('./terminal_bytes.cjs')(require('node:path').resolve(__dirname,'../out/client-v1.wasm'));
+  process.exit(0);
+}
 const ui = require('./ui.cjs');
-const source = fs.readFileSync(require.resolve('../ui_terminal.blood'),'utf8');
-const VT = new Function(source.slice(source.indexOf('function terminalVT'),source.indexOf('// End VT core'))+';return terminalVT')();
-const replies=[], t=VT(10,4,x=>replies.push(x)), put=s=>t.write(Buffer.from(s)),
-  line=i=>t.lines[i].map(v=>v?.c??v).join('').trimEnd();
-for(const b of Buffer.from('A界é'))t.write(Uint8Array.of(b));
-assert.equal(t.x,4);assert.equal(t.lines[0][2],null);
-put('\x1b[2;1Habc\x1b[2D\x1b[@x');assert.equal(line(1),'axbc');
-put('\x1b[P');assert.equal(line(1),'axc');put('\x1b[K');assert.equal(line(1),'ax');
-put('\x1b[38;5;196;48;2;1;2;3mX');assert.match(t.lines[1][2].style,/255,0,0.*1,2,3/);
-put('\x1b[0m\x1b[?1049h\x1b[?25l\x1b[?1h\x1b[?2004h');
-assert.equal(t.visible,false);assert.equal(t.arrow('A'),'\x1bOA');assert.equal(t.clip('ok'),'\x1b[200~ok\x1b[201~');
-put('1\r\n2\r\n3\r\n4\x1b[2;3r\x1b[3;1H\n');assert.deepEqual([0,1,2,3].map(line),['1','3','','4']);
-put('\x1b[?1049l\x1b[?25h');assert.equal(line(1),'axX');assert(t.visible);
-put('\x1b]52;c;aGVsbG8=\x07\x1b]0;evil\x1b\\\x1b[c\x1bP\x1b[5n\x1b\\\x1b[5n\x1b[6n');
-assert.deepEqual(replies,['\x1b[0n','\x1b[2;4R']);put('\r\nx'.repeat(2200));assert.equal(t.back.length,2000);
-console.log('PASS offline VT bytes');
-if(!process.argv[2])process.exit(0);
 const name='hemodock-e2e-terminal-ui-'+randomBytes(3).toString('hex');
 const docker=(...args)=>execFileSync('docker',args,{timeout:30000});
 ui.run(async({page,shot,fits})=>{

@@ -1,0 +1,65 @@
+namespace hemodock
+
+test "shared names cannot control a process or hide a proxy credential" {
+    for name in ["PATH","LD_PRELOAD","DOCKER_HOST","COMPOSE_FILE","GIT_CONFIG","SSH_ASKPASS","BASH_ENV","HEMODOCK_REMOTE","HOME","PYTHONPATH","9X","A=B"] {
+        assert !variable_safe(name,false)
+    }
+    assert variable_safe("http_proxy",false)
+    assert !variable_safe("HTTPS_PROXY",true)
+    assert variable_safe("DB_PASSWORD",true)
+    assert variable_length("🦆abc") == 4
+}
+
+test "secret masking covers wrappers and encoded output without hiding other lines" {
+    assert variable_mask("seen %F0%9F%A6%86%20a%20b","🦆 a b") == "seen [hidden]"
+    let value = "test\nkey/&"
+    let sample = "before test\nkey/& after\ntest\\nkey/& test%0Akey%2F%26 dGVzdAprZXkvJg=="
+    assert variable_mask(sample,value) == "before [hidden] after\n[hidden] [hidden] [hidden]"
+    assert variable_mask("a pass\r\nword b password c","password") == "a [hidden] b [hidden] c"
+    assert variable_mask("invalid hostPort: secret value","secret value") == "invalid hostPort: [hidden]"
+}
+
+test "Compose warnings are names only, not raw stderr" {
+    let text = r##"level=warning msg="The \"UNSET\" variable is not set. Defaulting to a blank string."
+error while interpolating: required variable OTHER is missing a value: failed"##
+    assert std.text.join(variable_missing(text),",") == "UNSET,OTHER"
+}
+
+test "same variable name can have disjoint stack identities" {
+    let a = SharedVariable { id:"first", revision:"one", name:"KEY", value:"left", stacks:["app"] }
+    let b = SharedVariable { id:"second", revision:"two", name:"KEY", value:"right", stacks:["remote/app"] }
+    assert (try variable_validate([a.clone(),b.clone()])).is_ok()
+    let book = VariableBook { key:"fixture", items:[a.clone(),b.clone()], deployed:[], withdrawn:[] }
+    assert variable_pairs(book,"remote/app")[0] == "KEY=right"
+    assert variable_pairs(book,"app")[0] == "KEY=left"
+    b.stacks.push("app")
+    assert !(try variable_validate([a.clone(),b.clone()])).is_ok()
+    b.stacks = []; b.all = true; b.secret = true
+    assert !(try variable_validate([b.clone()])).is_ok()
+}
+
+test "variables follow a renamed stack and return when the rename fails" {
+    let v = SharedVariable { id:"first", revision:"one", name:"KEY", value:"left", secret:true, stacks:["app","other"] }
+    let b = VariableBook { key:"fixture", items:[v], deployed:[VariableStamp { stack:"app", digest:"x" }], withdrawn:["KEY:next"] }
+    assert variable_only(b,"app","next").len() == 1 && variable_only(b,"app","other").is_empty()
+    let ids: Vec<str> = ["first"]
+    assert (try variable_follow(mut b,ids,"next","","two")).is_ok()
+    assert variable_pairs(b,"app").len() == 1 && variable_pairs(b,"next").len() == 1 && b.withdrawn.is_empty() && b.deployed.len() == 1
+    let failed = b.clone()
+    assert (try variable_follow(mut b,ids,"next","app","two")).is_ok()
+    assert variable_pairs(b,"app").is_empty() && variable_pairs(b,"next").len() == 1 && variable_pairs(b,"other").len() == 1
+    assert b.withdrawn.contains("KEY:app") && b.deployed.is_empty()
+    // Interrupted after the last step: recovery must still give the old name its value back.
+    assert (try variable_follow(mut b,ids,"app","next","two")).is_ok()
+    assert (try variable_follow(mut failed,ids,"app","next","two")).is_ok()
+    for x in [b,failed] { assert variable_pairs(x,"app").len() == 1 && variable_pairs(x,"next").is_empty() && !x.withdrawn.contains("KEY:app") }
+}
+
+test "duplicate matches variable names while rename refuses a different assignment" {
+    let a = SharedVariable { id:"a",revision:"one",name:"KEY",value:"original",secret:true,stacks:["app"] }
+    let b = SharedVariable { id:"b",revision:"two",name:"KEY",value:"separate",secret:true,stacks:["copy"] }
+    let book = VariableBook { key:"fixture",items:[a,b],withdrawn:[],deployed:[] }
+    assert variable_only(book,"app","copy",true).is_empty()
+    assert variable_only(book,"app","copy").len() == 1
+    assert !(try variable_follow(mut book,["a"],"copy","","new")).is_ok()
+}

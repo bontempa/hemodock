@@ -1,0 +1,84 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct PkLabel { pub id: str, pub name: str, pub added: u64 = 0 }
+@derive(std.Json)
+pub struct PkView { pub id: str, pub name: str, pub added: u64, pub current: bool }
+@derive(std.Json)
+pub struct PkKey { pub label: PkLabel, pub spki: str, pub alg: i64, pub counter: u64, pub revision: str }
+@derive(std.Json)
+pub struct PkStore { pub origin: str, pub epoch: str, pub keys: Vec<PkKey>, pub rp: str = "" }
+
+priv fn pk_empty(origin: str, rp: str) -> PkStore needs { std.sys.Random } fails { Problem } { PkStore { origin: origin.clone(), epoch: random_hex()?, keys: [], rp: rp.clone() } }
+priv fn pk_store_rp(db: PkStore) -> str { if db.rp.is_empty() { pk_rp(db.origin) } else { db.rp.clone() } }
+priv fn pk_name(name: str) -> bool { valid_target(name) && name.len() <= 80 && !name.trim().is_empty() }
+priv fn pk_index(db: PkStore, id: str) -> Option<u64> {
+    for i in 0..db.keys.len() { if db.keys[i].label.id == id { return .Some(i) } }
+    .None
+}
+priv fn pk_list(db: PkStore, revision: str) -> str {
+    let labels: Vec<PkView> = []
+    for k in db.keys {
+        labels.push(PkView { id: k.label.id.clone(), name: k.label.name.clone(), added: k.label.added, current: k.revision == revision })
+    }
+    std.json.encode(labels)
+}
+priv fn pk_read(dir: str) -> PkStore needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "cannot read passkeys; check conf/passkeys.json" }
+    let stat = std.sys.Fs.lstat("$dir/conf/passkeys.json") ?? fail bad
+    if stat.kind != .File || stat.len > 131072 { fail bad }
+    let db = std.json.decode<PkStore>(conf_read(dir,"passkeys")?) ?? fail bad
+    if !pk_origin(db.origin) || db.keys.len() > 32 || !is_container_id(db.epoch) { fail bad }
+    if !db.rp.is_empty() { fail bad }
+    for i in 0..db.keys.len() {
+        let k = db.keys[i]
+        let id = pk_bytes(k.label.id)
+        if id.is_empty() || id.len() > 1023 || pk_index(db,k.label.id) != .Some(i) || !pk_name(k.label.name) || !is_container_id(k.revision) || !pk_spki(pk_bytes(k.spki),k.alg) || k.counter > 4294967295 { fail bad }
+    }
+    db
+}
+priv fn pk_save(dir: str, db: PkStore) needs { std.sys.Fs,std.sys.Random } fails { Problem } {
+    conf_write(dir,"passkeys",std.json.encode(db))?
+}
+priv fn pk_start(s: Settings, host: str) needs { std.sys.Fs,std.sys.Random,std.sys.Process,std.sys.Env } fails { Usage, Problem } {
+    if s.lan.is_empty() && !host_allowed(pk_host(s.origin),host,s.hosts) { fail Usage { message: "add the passkey host with --allow-host" } }
+    let missing = Problem { message: "passkeys require openssl on PATH" }
+    if (std.sys.Process.run_status(command("openssl",["version"],s.socket,2000000000,"")) ?? fail missing).status != .Code(0) { fail missing }
+    let lock = account_lock(s.state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if s.lan.is_empty() && !accounts(s.state)?.people.is_empty() {
+        fail Usage { message: "--passkey-origin replaces browser sign-in and cannot be used with named accounts; omit it to keep account sign-in" }
+    }
+    private_dir("${s.state}/conf")?
+    let entries = std.sys.Fs.list("${s.state}/conf") ?? fail Problem { message: "cannot read settings" }
+    for entry in entries {
+        if entry.name == "passkeys.json" {
+            let db = pk_read(s.state)?
+            if db.origin == s.origin && db.rp.is_empty() { return }
+            if !db.keys.is_empty() { fail Problem { message: "passkey origin or RP ID changed; reset passkeys first" } }
+        }
+    }
+    pk_save(s.state,pk_empty(s.origin,"")?)?
+}
+
+priv fn command_passkey(s: Settings) needs { std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Clock,Lan } fails { Problem, Usage } {
+    let args = s.rest.clone()
+    let bad = Usage { message: "passkey list | reset | remove ID" }
+    if args.is_empty() { fail bad }
+    let op = args[0].clone()
+    if args.len() != (if op == "remove" { 2 } else { 1 }) { fail bad }
+    if op == "verify" { pk_verify()?; return }
+    if op != "list" && op != "remove" && op != "reset" { fail bad }
+    let lock = account_lock(s.state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = pk_read(s.state)?
+    if op == "list" { emit("${pk_list(db,"")}\n"); return }
+    if op == "reset" { db = pk_empty(db.origin,db.rp)? }
+    else if op == "remove" {
+        let i = pk_index(db,args[1]) ?? fail Problem { message: "unknown passkey" }
+        let _ = db.keys.try_remove(i)
+        if db.keys.is_empty() { db.epoch = random_hex()? }
+    } else { fail bad }
+    pk_save(s.state,db)?
+    user_audit(s.state,"admin","local","passkey-$op","passkey","ok")
+}

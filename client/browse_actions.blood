@@ -1,0 +1,216 @@
+/// File-browser dialog, transfer and mutation decisions. No browser or HTTP effects.
+namespace hemodock_client
+
+@derive(std.Json)
+struct BrowserRow { id: str, name: str, kind: str, version: str = "" }
+
+@derive(std.Json)
+struct BrowserRowInput { state: BrowserState, row: BrowserRow }
+
+@derive(std.Json)
+struct BrowserRowView {
+    open: str = "", warning: str = "", download: str = "", query: Option<BrowserQuery> = .None,
+    replace: bool = false, manage: bool = false
+}
+
+priv fn browser_warning(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let prefixes: Vec<str> = ["ibdata", "pg_wal", "pgdata", "dump.rdb", "appendonly.aof"]
+    let extensions: Vec<str> = ["db", "db3", "sqlite", "sqlite0", "sqlite1", "sqlite2", "sqlite3", "sqlite4",
+        "sqlite5", "sqlite6", "sqlite7", "sqlite8", "sqlite9", "mdb", "ibd", "wal"]
+    let warning = "Possible live database. Stop the application and back it up before changing this file. "
+    for p in prefixes { if lower.starts_with(p) { return warning } }
+    let parts = lower.split(".")
+    for i in 1..parts.len() {
+        let first = parts[i].split("-")[0]
+        if extensions.contains(first) { return warning }
+    }
+    ""
+}
+
+priv fn browser_row(d: BrowserRowInput) -> BrowserRowView {
+    let warning = browser_warning(d.row.name)
+    if d.row.id.is_empty() { return BrowserRowView { warning } }
+    let key = browser_key(d.state, d.row.id)
+    if key.is_empty() { return BrowserRowView { warning } }
+    let manage = d.state.writable && !d.state.blocked && !d.state.busy
+    if d.row.kind == "folder" || d.row.kind == "file" {
+        let folder = d.row.kind == "folder"
+        let query = browser_query(d.state, key)
+        return BrowserRowView { warning, manage, replace: manage && !folder,
+            open: if folder { "enter" } else { "cat" }, download: if folder { "Download .tar.gz" } else { "Download" },
+            query: .Some(move query) }
+    }
+    BrowserRowView { warning, manage, query: .Some(browser_query(d.state, key)) }
+}
+
+@derive(std.Json)
+struct BrowserDialogInput {
+    state: BrowserState, action: str, name: str = "", kind: str = "", count: u64 = 0, original: str = ""
+}
+
+@derive(std.Json)
+struct BrowserDialog {
+    title: str = "", note: str = "", accept: str = "", confirm: bool = false, read_only: bool = false, crlf: bool = false
+}
+
+priv fn browser_dialog(d: BrowserDialogInput) -> BrowserDialog {
+    let note = browser_warning(d.name)
+    note.push(d.state.warning)
+    let name = d.name
+    match d.action {
+        "upload" => BrowserDialog { title: "Upload $name?", accept: "Upload",
+            note: "$note Existing files will not be replaced. Use Replace on a listed file instead." },
+        "replace" => BrowserDialog { title: "Replace $name?", note, accept: "Replace" },
+        "rename" => BrowserDialog { title: "Rename $name", note, accept: "Rename" },
+        "mkdir" => BrowserDialog { title: "New folder", note, accept: "Create" },
+        "remove" => {
+            let label = if d.state.crumbs.is_empty() { "" } else { browser_label(d.state) }
+            let suffix = if d.kind == "folder" { " and ${d.count} entries" } else { "" }
+            BrowserDialog { title: "Delete $name?", accept: "Delete", confirm: d.count > 0,
+                note: "$note Remove ${d.state.target} $label/$name$suffix permanently." }
+        },
+        "edit" => {
+            let read_only = !d.state.writable || d.state.blocked || d.state.busy
+            BrowserDialog { title: name.clone(), note, accept: if read_only { "Done" } else { "Save" },
+                read_only, crlf: d.original.contains("\r\n") }
+        },
+        _ => BrowserDialog {},
+    }
+}
+
+@derive(std.Json)
+struct BrowserWrite {
+    state: BrowserState, action: str, server: str, epoch: u64, id: str = "", name: str = "",
+    version: str = "", count: u64 = 0, confirm: str = "", size: u64 = 0, text: str = "", crlf: bool = false
+}
+
+@derive(std.Json)
+struct BrowserWritePlan {
+    state: BrowserState, path: str = "", mode: str = "", body: Option<BrowserBody> = .None,
+    query: Option<BrowserQuery> = .None, version: str = "", text: str = "", error: str = ""
+}
+
+priv fn browser_write_error(s: BrowserState, error: str) -> BrowserWritePlan {
+    BrowserWritePlan { state: s.clone(), error: error.clone() }
+}
+
+priv fn browser_write(d: BrowserWrite) -> BrowserWritePlan {
+    let s = d.state.clone()
+    if !browser_current(s, d.server) { return browser_write_error(s, BROWSE_REOPEN) }
+    if s.busy { return browser_write_error(s, "Wait for the file action already in progress.") }
+    if s.blocked || s.epoch != d.epoch { return browser_write_error(s, BROWSE_REVIEW) }
+    if !s.writable { return browser_write_error(s, "This folder is read only.") }
+    let key = ""
+    let dest = ""
+    let version = d.version.clone()
+    let confirm = ""
+    let text = ""
+    let size = d.size
+    let op = match d.action {
+        "mkdir" => {
+            if d.name.is_empty() || !browser_segment(std.bytes.of_str(d.name)) { return browser_write_error(s, "Use a single file name.") }
+            key = browser_key(s, "", d.name)
+            "mkdir"
+        },
+        "rename" => {
+            if d.name.is_empty() || !browser_segment(std.bytes.of_str(d.name)) { return browser_write_error(s, "Use a single file name.") }
+            if d.id.is_empty() || version.is_empty() { return browser_write_error(s, BROWSE_REVIEW) }
+            key = browser_key(s, d.id)
+            dest = browser_key(s, "", d.name)
+            if dest.is_empty() { return browser_write_error(s, "Invalid file browser path.") }
+            "mv"
+        },
+        "remove" => {
+            if d.count > 0 && d.confirm != "delete" { return browser_write_error(s, "Type delete to confirm.") }
+            if d.id.is_empty() || version.is_empty() { return browser_write_error(s, BROWSE_REVIEW) }
+            key = browser_key(s, d.id)
+            confirm = if d.count > 0 { "delete" } else { "" }
+            "rm"
+        },
+        "upload" => {
+            if d.name.is_empty() || !browser_segment(std.bytes.of_str(d.name)) { return browser_write_error(s, "Use a single file name.") }
+            key = browser_key(s, "", d.name)
+            version = ""
+            "put"
+        },
+        "replace" | "edit" => {
+            if d.id.is_empty() || version.is_empty() { return browser_write_error(s, BROWSE_REVIEW) }
+            key = browser_key(s, d.id)
+            if d.action == "edit" {
+                text = if d.crlf { std.text.join(d.text.split("\n"), "\r\n") } else { d.text.clone() }
+                size = text.len()
+                if size > 1048576 { return browser_write_error(s, "Text is larger than 1 MiB.") }
+            }
+            "put"
+        },
+        _ => return browser_write_error(s, "Unknown file action."),
+    }
+    if key.is_empty() { return browser_write_error(s, "Invalid file browser path.") }
+    s.busy = true
+    if op == "put" && size > 0 {
+        let query = browser_query(s, key)
+        return BrowserWritePlan { state: move s, path: "/api/transfer/browse", mode: "binary", query: .Some(move query), version, text }
+    }
+    let body = BrowserBody { target: s.target.clone(), path: key, version, dest, confirm }
+    BrowserWritePlan { state: move s, path: "/api/browse/$op", mode: "job", body: .Some(move body) }
+}
+
+@derive(std.Json)
+struct BrowserJob { id: u64, state: str, output: str = "" }
+
+@derive(std.Json)
+struct BrowserResult {
+    state: BrowserState, event: str, server: str, status: u64 = 0, message: str = "",
+    job: u64 = 0, attempt: u64 = 0, jobs: Vec<BrowserJob> = []
+}
+
+@derive(std.Json)
+struct BrowserOutcome {
+    state: BrowserState, poll: bool = false, delay: u64 = 0, refresh: bool = false, message: str = "", error: str = ""
+}
+
+priv fn browser_conflict(message: str) -> bool {
+    message.contains("File changed or already exists.") || message.contains("Destination exists or cannot be created.") ||
+        message.contains("This folder is not empty.")
+}
+
+priv fn browser_result(d: BrowserResult) -> BrowserOutcome {
+    let s = d.state.clone()
+    if !s.busy { return BrowserOutcome { state: move s } }
+    let success = false
+    let conflict = false
+    let reason = d.message.clone()
+    if d.event == "poll" && d.job != 0 {
+        let pending = true
+        for job in d.jobs {
+            if job.id != d.job { continue }
+            if job.state == "ok" { success = true; break }
+            if job.state != "running" {
+                pending = false
+                // A recursive job can fail after changing some entries. Its error schema does not prove rejection.
+                reason = job.output.clone()
+                break
+            }
+        }
+        if !success && pending && d.attempt < 120 && browser_current(s, d.server) {
+            return BrowserOutcome { state: move s, poll: true, delay: 300 }
+        }
+    } else if d.event == "binary" {
+        success = d.status >= 200 && d.status < 300
+        conflict = d.status == 409 && browser_conflict(reason)
+    }
+    s.busy = false
+    if success {
+        // Invalidate every draft from the just-written listing, even if the next read fails.
+        s.writable = false
+        let refresh = browser_current(s, d.server)
+        return BrowserOutcome { state: move s, refresh, message: if d.event == "binary" { "Saved." } else { "" } }
+    }
+    s.blocked = true
+    let error = if conflict { "$reason $BROWSE_REVIEW" } else {
+        let detail = if reason.is_empty() { "" } else { "$reason " }
+        "${detail}File action not confirmed. It may have changed the files; check Files and Jobs before making another change. $BROWSE_REVIEW"
+    }
+    BrowserOutcome { state: move s, error }
+}

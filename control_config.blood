@@ -23,10 +23,43 @@ priv fn resource_json(fields: Map<str,str>) -> str {
     out
 }
 
+priv fn gpu_available(info: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if info.opt_field("Runtimes")? is .Some(runtimes) {
+        if runtimes.opt_field("nvidia")? is .Some(_) { return true }
+    }
+    if info.opt_field("DiscoveredDevices")? is .Some(items) {
+        let devices = items
+        if devices.next_elem()? is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn gpu_validate(host: std.json.Cursor) fails { Problem } {
+    let bad = Problem { code:400, message:"Choose all GPUs, a positive count or distinct device IDs." }
+    let requests = (host.field("DeviceRequests") ?? fail bad).decode<Vec<std.json.Value>>() ?? fail bad
+    if requests.is_empty() { return }
+    if requests.len() != 1 { fail bad }
+    let req = std.json.Cursor.new(std.bytes.of_str(std.json.encode(requests[0])))
+    let fields = resource_fields(req)?
+    if fields.len() != 3 || (fields.lookup_str("Capabilities") ?? "") != "[[\"gpu\"]]" { fail bad }
+    let count = fields.lookup_str("Count") ?? fail bad
+    let ids = (req.field("DeviceIDs") ?? fail bad).decode<Vec<str>>() ?? fail bad
+    if ids.is_empty() {
+        if count != "-1" && (number(count) == 0 || number(count) > 1024) { fail bad }
+    } else {
+        if count != "0" || ids.len() > 1024 { fail bad }
+        let seen: Vec<str> = []
+        for id in ids {
+            if !valid_target(id) || id.contains(",") || id.contains(" ") || seen.contains(id) { fail bad }
+            seen.push(id.clone())
+        }
+    }
+}
+
 priv fn editable(key: str, host: bool) -> bool {
     if host {
         match key {
-            "Binds" | "Mounts" | "CapAdd" | "CapDrop" | "Devices" | "RestartPolicy" | "Memory" | "NanoCpus" | "NetworkMode" | "PortBindings" | "Privileged" => true
+            "Binds" | "Mounts" | "CapAdd" | "CapDrop" | "Devices" | "DeviceRequests" | "RestartPolicy" | "Memory" | "NanoCpus" | "NetworkMode" | "PortBindings" | "Privileged" => true
             _ => false
         }
     } else {
@@ -43,6 +76,7 @@ priv fn config_text(edit: std.json.Cursor) -> str fails { Problem } {
     for key in fields.keys() { if !editable(key,false) { fail resource_bad() } }
     if fields.contains_str("HostConfig") {
         let host = resource_fields(edit.field("HostConfig") ?? fail resource_bad())?
+        if host.contains_str("DeviceRequests") { gpu_validate(edit.field("HostConfig") ?? fail resource_bad())? }
         for key in host.keys() { if !editable(key,true) { fail resource_bad() } }
     }
     resource_json(fields)
@@ -63,6 +97,7 @@ priv fn edit_projection(data: [u8], id: str, missing: bool, running: bool) -> st
         let fields = resource_fields(row.field(part) ?? fail resource_bad())?
         let filtered: Map<str,str> = Map.new()
         for key in fields.keys() {
+            if key == "DeviceRequests" { continue } // driver options stay server-side
             if editable(key,part == "HostConfig") { filtered.insert(key.clone(),fields.lookup_str(key) ?? fail resource_bad()) }
         }
         if part == "Config" { out = filtered } else { out.insert("HostConfig",resource_json(filtered)) }

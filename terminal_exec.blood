@@ -1,10 +1,10 @@
 namespace hemodock
 
 /// HTTP/1.0 for close-delimited replies, HTTP/1.1 only for the hijacked pty.
-priv fn term_http(fd: std.os.Fd, path: str, payload: str, upgrade: bool, mut buf: std.bytes.Bytes) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+priv fn term_http(fd: std.os.Fd, path: str, payload: str, upgrade: bool, mut buf: std.bytes.Bytes, verb: str = "", deadline: u64 = 0) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let bad = Problem { message: "Docker stream unavailable" }
-    let until = std.sys.Clock.now()+5000000000
-    let method = if payload.is_empty() { "GET" } else { "POST" }
+    let until = if deadline == 0 { std.sys.Clock.now()+5000000000 } else { deadline }
+    let method = if !verb.is_empty() { verb } else if payload.is_empty() { "GET" } else { "POST" }
     let version = if upgrade { "1.1\r\nConnection: Upgrade\r\nUpgrade: tcp" } else { "1.0" }
     let ask = std.bytes.Bytes.new()
     ask.push_str("$method $path HTTP/$version\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\n\r\n$payload")
@@ -26,13 +26,13 @@ priv fn term_http(fd: std.os.Fd, path: str, payload: str, upgrade: bool, mut buf
     fail bad
 }
 
-priv fn term_post(socket: str, path: str, body: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+priv fn term_post(socket: str, path: str, body: str, deadline: u64 = 0) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let bad = Problem { message: "could not open or resize this terminal" }
     let fd = std.sys.Unix.connect(socket) ?? fail bad
     defer std.sys.Net.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
-    term_http(fd,path,body,false,mut buf)?
-    let until = std.sys.Clock.now()+5000000000
+    term_http(fd,path,body,false,mut buf,"",deadline)?
+    let until = if deadline == 0 { std.sys.Clock.now()+5000000000 } else { deadline }
     while buf.len() < 65536 {
         if !(ready_by(fd,.Readable,until) ?? false) { fail bad }
         if (std.sys.Net.recv_upto(fd,mut buf,4096) ?? fail bad) == 0 { return buf.to_str() ?? fail bad }
@@ -45,26 +45,16 @@ priv fn term_resize(socket: str, id: str, cols: u64, rows: u64) needs { std.sys.
     let _ = term_post(socket,"/exec/$id/resize?w=$cols&h=$rows","{}")?
 }
 
-priv fn term_create(socket: str, container: str, user: str, args: Vec<str>, marker: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+priv fn term_create(socket: str, container: str, user: str, args: Vec<str>, marker: str, capture: bool = false, deadline: u64 = 0) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let tty = !marker.is_empty()
     let env: Vec<str> = ["TERM=xterm-256color","HD_SESSION=$marker"]
-    let data = "{\"Cmd\":${std.json.encode(args)},\"User\":${std.json.encode(user)},\"Env\":${std.json.encode(env)},\"Tty\":$tty,\"AttachStdin\":$tty,\"AttachStdout\":$tty,\"AttachStderr\":$tty}"
-    let reply = term_post(socket,"/containers/$container/exec",data)?
+    let output = tty || capture
+    let data = "{\"Cmd\":${std.json.encode(args)},\"User\":${std.json.encode(user)},\"Env\":${std.json.encode(env)},\"Tty\":$tty,\"AttachStdin\":$tty,\"AttachStdout\":$output,\"AttachStderr\":$tty}"
+    let reply = term_post(socket,"/containers/$container/exec",data,deadline)?
     let bad = Problem { message: "could not create the terminal" }
     let id = std.json.Cursor.new(std.bytes.of_str(reply)).str_or("Id","") ?? fail bad
     if !is_container_id(id) { fail bad }
     id
-}
-
-// Docker exposes no signal operation for an exec. A separate, same-user exec checks the
-// random session marker before signalling. Never use the Engine's host PID as a target.
-priv fn term_stop(socket: str, container: str, user: str, marker: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let script = r##"for f in /proc/[0-9]*/environ; do
-        p=${f#/proc/}; p=${p%/*}; [ "$p" -gt 1 ] || continue
-        if tr '\000' '\n' 2>/dev/null <"$f" | grep -Fxq "HD_SESSION=$1"; then kill -KILL "$p" 2>/dev/null; fi
-    done"##
-    let id = term_create(socket,container,user,["/bin/sh","-c",script,"cleanup",marker.clone()],"") ?? return
-    let _ = try term_post(socket,"/exec/$id/start","{\"Detach\":true}")
 }
 
 priv fn term_send(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
@@ -165,8 +155,7 @@ priv fn term_restore(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty }
 priv fn term_connect(fd: std.os.Fd, socket: str, container: str, opt: TermOpen, marker: str, mut got: std.bytes.Bytes) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let args = opt.command.clone()
     if args.is_empty() {
-        if opt.shell.is_empty() { args = ["/bin/sh","-c",r#"if command -v bash >/dev/null; then exec bash; else exec sh; fi"#] }
-        else { args.push(opt.shell.clone()) }
+        args.push(if opt.shell.is_empty() { term_default_shell(socket,container,opt.user) } else { opt.shell.clone() })
     }
     let id = term_create(socket,container,opt.user,args,marker)?
     term_http(fd,"/exec/$id/start","{\"Detach\":false,\"Tty\":true,\"ConsoleSize\":[${opt.rows},${opt.cols}]}",true,mut got)?
@@ -185,10 +174,11 @@ priv fn term_exec(s: Settings, opt: TermOpen, bridge: bool) -> u8 needs { std.sy
     let fd = std.sys.Unix.connect(s.socket) ?? fail bad
     defer std.sys.Net.close_quiet(move fd)
     let turn = begin_turn(s.state,"container",opt.container,"open-shell")?
+    let binding = term_bind(s.socket,container,opt.user)
     let got = std.bytes.Bytes.new()
     let opened = try term_connect(fd,s.socket,container,opt,marker,mut got)
     let recorded = try end_turn(s.state,turn,opened.is_ok())
-    let .Ok(id) = opened else { fail bad }
+    let .Ok(id) = opened else { term_stop(s.socket,container,binding,marker); fail bad }
     let result = try {
         if recorded is .Err(e) { fail e.clone() }
         if live {
@@ -205,7 +195,8 @@ priv fn term_exec(s: Settings, opt: TermOpen, bridge: bool) -> u8 needs { std.sy
             std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
         }
     }
-    term_stop(s.socket,container,opt.user,marker)
+    term_stop(s.socket,container,binding,marker)
+    if !bridge { std.sys.Stdio.eprintln("hemodock: terminal disconnected; container processes may still be running") }
     if result is .Err(e) { fail e.clone() }
     143
 }

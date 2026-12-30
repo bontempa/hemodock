@@ -17,104 +17,100 @@ const UI_TEMPLATES: str = r##"<style>
   const field=(name,label,value='',type='text')=>({name,label,value,type,required:true});
   const compose=(value='')=>({...field('text','Compose file',value,'textarea'),rows:14});
   const secret=()=>Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,'0')).join('');
-  function choose(app){
-    const fields=[field('name','Stack name',app.name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''))];
-    if(app.text.includes('{{PORT}}')) fields.push(field('port','Port on this machine',app.port||8080,'number'));
-    if(app.port) fields.push({name:'lan',type:'checkbox',label:'Allow local network access',help:'Other devices on your network can reach all published ports at the address below, even if the app has no password.'},{name:'address',label:'Server’s local IPv4 address',placeholder:'192.168.1.20'});
-    if(app.text.includes('{{DATA}}')) fields.push(field('data','Data folder','./data'));
-    if(app.text.includes('{{TZ}}')) fields.push(field('tz','Time zone',Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'));
-    if(app.text.includes('{{PASSWORD}}')) fields.push(field('password','Generated password',secret(),'password'));
-    const form=dialog({title:app.name,note:app.notes+(app.port?' Only this machine can reach the published port by default.':'') ,fields,accept:'Preview',run:v=>{
-      if(!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(v.name))throw Error('Choose a short lowercase stack name.');
-      if('port' in v&&(!Number.isInteger(v.port)||v.port<1||v.port>65535))throw Error('Choose a port from 1 to 65535.');
-      if(v.data&&(!/^(\.\/|\/)[a-zA-Z0-9 _./-]+$/.test(v.data)||v.data.includes('..')))throw Error('Use a folder starting with / or ./ and no parent steps.');
-      if(v.tz&&!/^[a-zA-Z0-9_+/-]+$/.test(v.tz))throw Error('Check the time zone.');
-      if(v.password&&!/^[A-Za-z0-9_-]{12,128}$/.test(v.password))throw Error('Use at least 12 letters, digits, hyphens or underscores.');
-      let source=app.text;
-      if(v.lan){
-        const ip=v.address.split('.').map(Number);
-        if(ip.length!==4||ip.join('.')!==v.address||ip.some(n=>!Number.isInteger(n)||n<0||n>255)||!(ip[0]===10||ip[0]===192&&ip[1]===168||ip[0]===172&&ip[1]>=16&&ip[1]<=31))throw Error('Enter a private IPv4 address assigned to this server.');
-        source=source.replaceAll("'127.0.0.1:","'"+v.address+':');
+  let updateAccess;
+  const decide=(op,v)=>{const out=DockClient.run(op,v);if(out.error)throw Error(out.error);return out;};
+  const fillPieces=(pieces,read)=>pieces.map(({text,slot})=>text+(slot?read(slot):'')).join('');
+  function choose({name,notes,port,text:source},tokens){
+    // Report positions of Blood's known markers instead of copying the Compose document.
+    const marks=[];
+    for(const token of tokens)
+      for(let at=source.indexOf(token);at!==-1;at=source.indexOf(token,at+token.length))marks.push({at,token});
+    const plan=decide(90,{app:{name,notes,port},marks,zone:Intl.DateTimeFormat().resolvedOptions().timeZone||''});
+    const fields=plan.fields.map(f=>f.type==='password'?{...f,value:secret()}:f);
+    const form=dialog({title:plan.title,note:plan.note,fields,accept:'Preview',run:({password='',...v})=>{
+      // Pass only password shape, never its value, to the client. Resolve secret slots here.
+      const preview=decide(91,{...v,marks,password_length:password.length,password_alphabet:Array.from(password).every(c=>plan.password_chars.includes(c))});
+      const values={PASSWORD:password};
+      let text='',end=0;
+      for(const {at,width,text:literal,slot} of preview.patches){
+        text+=source.slice(end,at)+(slot?(values[slot]??=secret()):literal);
+        end=at+width;
       }
-      v.secret=secret();v.dbpass=secret();
-      const text=source.replace(/\{\{(PORT|DATA|TZ|PASSWORD|DBPASS|SECRET)\}\}/g,(_,k)=>v[k.toLowerCase()]);
-      dialog({title:'Preview '+v.name,note:'Check folders, ports and permissions. Save any generated passwords privately. Deploy creates the stack and starts it.',fields:[compose(text)],wide:true,accept:'Create and deploy',run:async values=>{
-        await HD.job('/api/files/'+v.name+'/create-deploy',{text:values.text});
+      text+=source.slice(end);
+      dialog({title:preview.title,note:'Check folders, ports and permissions. Save any generated passwords privately. Deploy creates the stack and starts it.',fields:[compose(text)],wide:true,accept:'Create and deploy',run:async values=>{
+        await HD.job('/api/files/'+encodeURIComponent(preview.name)+'/create-deploy',{text:values.text});
       }});
     }});
-    if(app.port){
+    if(plan.lan){
       const {lan,address}=form.inputs;
       lan.onchange=()=>{address.required=lan.checked;address.parentElement.hidden=!lan.checked;};lan.onchange();
     }
   }
-  // Only translate self-contained definitions. Never fetch a repository or run a pasted command.
   function importApps(text,existing){
-    let doc;try{doc=JSON.parse(text);}catch{throw Error('Paste a JSON document.');}
-    if(!['2','3'].includes(String(doc?.version))||!Array.isArray(doc.templates))throw Error('Expected a version 2 or 3 template list.');
-    const names=new Set(existing.map(a=>a.name.toLowerCase())),apps=[],skipped=[];
-    for(const t of doc.templates){
-      const name=String(t?.title||t?.name||'').trim();
-      try {
-        if(!name||names.has(name.toLowerCase())||name.length>80)throw Error('missing or duplicate name');
-        if(apps.length>=100)throw Error('import limit');
-        let file=t.stackfile||t.compose||t.fileContent;
-        if(t.type===1){
-          if(typeof t.image!=='string'||!/^[\w./:@-]+$/.test(t.image))throw Error('invalid image');
-          if(['privileged','command','network','cap_add','devices','volumes','binds','entrypoint'].some(k=>t[k]&&t[k].length!==0))throw Error('needs manual configuration');
-          const service={image:t.image,restart:'unless-stopped'};
-          if(t.ports?.length) service.ports=t.ports.map(p=>{
-            const m=/^(?:(\d+):)?(\d+)(?:\/(tcp|udp))?$/.exec(p);
-            if(!m)throw Error('unsupported port');return `127.0.0.1:${m[1]||m[2]}:${m[2]}/${m[3]||'tcp'}`;
-          });
-          if(t.env?.length)service.environment=t.env.map(e=>{
-            if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(e.name)||typeof e.value!=='string')throw Error('needs environment values');return e.name+'='+e.value;
-          });
-          file=JSON.stringify({services:{app:service}},null,2);
-        }else if(![2,3].includes(t.type)||typeof file!=='string'||!file.trim())throw Error('needs an inline Compose file');
-        names.add(name.toLowerCase());apps.push({name,text:file});
-      }catch(e){skipped.push(`${name||'Untitled'}: ${e.message}`);}
-    }
-    return {apps,skipped};
+    // Parse the envelope and retain sensitive string bodies/values behind opaque slots.
+    let doc,parsed=true;try{doc=JSON.parse(text);}catch{parsed=false;}
+    const bodies=[];
+    const keep=value=>typeof value==='string'?String(bodies.push(value)):'';
+    const file=value=>({present:!!value,nonblank:typeof value==='string'&&!!value.trim(),slot:keep(value)});
+    const array=(value,map)=>!value?.length?[]:Array.isArray(value)?value.map(map):null;
+    const templates=Array.isArray(doc?.templates)?doc.templates.map(t=>({
+      title:String(t?.title||''),name:String(t?.name||''),kind:Number.isSafeInteger(t?.type)&&t.type>=0?t.type:0,
+      files:[file(t?.stackfile),file(t?.compose),file(t?.fileContent)],image:typeof t?.image==='string'?t.image:'',
+      manual:Object.keys(t??{}).filter(k=>t[k]&&t[k].length!==0),
+      ports:array(t?.ports,String),env:array(t?.env,e=>({name:String(e?.name),slot:typeof e?.value==='string'?keep(JSON.stringify(e.value).slice(1,-1)):''}))
+    })):null;
+    const plan=decide(92,{parsed,version:String(doc?.version),templates,existing});
+    return {...plan,apps:plan.apps.map(({name,pieces})=>({name,text:fillPieces(pieces,slot=>bodies[Number(slot)-1])}))};
   }
   async function show(root){
     const box=el('div');box.style.cssText='display:grid;gap:16px;min-width:0';root.replaceChildren(box);
     const list=await api('/api/templates');if(!box.isConnected)return;
     const save=async items=>{
       const j=await HD.job('/api/templates/save',items);
-      for(let i=0;i<100;i++){
-        await new Promise(ok=>setTimeout(ok,250));
-        const x=(await api('/api/jobs')).find(x=>x.id===j.id);
-        if(x?.state==='ok'){if(box.isConnected) await show(root);return;}
-        if(x?.state==='failed')throw Error('Could not save. See the action result.');
+      let rows=null;
+      for(let attempt=0;;attempt++){
+        const out=decide(95,{kind:'templates',id:j.id,attempt,rows});
+        if(out.refresh&&box.isConnected)await show(root);
+        if(!out.wait)return;
+        await new Promise(ok=>setTimeout(ok,out.wait));
+        rows=(await api('/api/jobs')).map(({id,state})=>({id,state}));
       }
-      throw Error('Still saving. Check the action before trying again.');
     };
     const add=()=>dialog({title:'Save an app',wide:true,note:'Other managers can read these files. Use {{PASSWORD}} instead of real passwords.',fields:[field('name','App name'),compose()],run:v=>save([v])});
     const load=()=>dialog({title:'Import apps',note:'Paste a Portainer version 2 or 3 document. Remote files are never downloaded.',fields:[{...field('doc','Template JSON','','textarea'),rows:10}],accept:'Review',run:v=>{
-      const {apps,skipped}=importApps(v.doc,list);
-      const report=el('div',[...apps.map(a=>'Save: '+a.name),...skipped.map(x=>'Skipped: '+x)].join('\n'),'app-note-text');
-      dialog({title:`${apps.length} ready · ${skipped.length} skipped`,note:'Check imported files carefully before deploying.',body:report,accept:apps.length?'Save apps':'Done',run:()=>apps.length?save(apps):undefined});
+      const plan=importApps(v.doc,list.map(a=>a.name));
+      dialog({title:plan.title,note:'Check imported files carefully before deploying.',body:el('div',plan.report,'app-note-text'),accept:plan.accept,run:()=>plan.apps.length?save(plan.apps):undefined});
     }});
-    const manage=HD.can('manage');
-    head(box,'Apps','Choose a starting point for a new stack.',...(manage?[button('Save an app',add),button('Import',load)]:[]));
+    let manage;
+    const heading=head(box,'Apps','Choose a starting point for a new stack.');
+    const actions=[button('Save an app',add,'push'),button('Import',load)];
     const tools=el('div','','apps-search'),search=el('input'),fieldBox=el('div','','entry'),category=el('select'),grid=el('div','','apps-grid');
     search.type='search';search.placeholder='Search apps';HD.label(search,'Search apps');HD.label(category,'Category');
-    for(const c of ['All categories',...new Set(list.map(a=>a.category).sort())])category.append(el('option',c));
+    const rows=list.map(({name,description,category,site})=>({name,description,category,site}));
+    const catalogue=decide(93,{rows});
+    for(const c of ['All categories',...catalogue.categories])category.append(el('option',c));
     fieldBox.append(search);tools.append(fieldBox,category);box.append(tools,grid);
     function draw(){
       grid.replaceChildren();
-      for(const app of list){
-        if(category.selectedIndex&&app.category!==category.value)continue;
-        if(!(app.name+' '+app.description).toLowerCase().includes(search.value.toLowerCase()))continue;
+      for(const {index,guide} of decide(93,{rows,query:search.value,category:category.selectedIndex?category.value:null}).cards){
+        const app=list[index];
         const card=el('article','','card app-choice'),row=el('div','','row');
         card.append(el('small',app.category),el('h3',app.name),el('p',app.description,'dim'),row);
-        if(app.site.startsWith('https://')){const link=el('a','Setup guide');link.href=app.site;link.target='_blank';link.rel='noopener noreferrer';row.append(link);}
-        if(manage)row.append(button('Choose',()=>choose(app),'push'));grid.append(card);
+        if(guide){const link=el('a','Setup guide');link.href=app.site;link.target='_blank';link.rel='noopener noreferrer';row.append(link);}
+        if(manage)row.append(button('Choose',()=>choose(app,catalogue.tokens),'push'));grid.append(card);
       }
       if(!grid.childElementCount)grid.append(el('p','No apps match this search.','dim'));
     }
-    search.oninput=category.onchange=draw;draw();
+    search.oninput=category.onchange=draw;
+    updateAccess=()=>{
+      const allowed=HD.can('manage');
+      if(!box.isConnected||manage===allowed)return;
+      manage=allowed;
+      for(const action of actions){if(manage)heading.append(action);else action.remove();}
+      draw();
+    };
+    updateAccess();
   }
-  HD.addView({id:'apps',title:'Apps',path:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',render(root){show(root).catch(e=>HD.text(root,e.message));}});
+  HD.addView({id:'apps',render(root){show(root).catch(e=>HD.text(root,e.message));},update(){updateAccess?.();},leave(){updateAccess=null;}});
 })();
 </script>"##

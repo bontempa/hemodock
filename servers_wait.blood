@@ -7,6 +7,7 @@ pub struct Pending {
     pub op: str
     pub who: Who = Who {}
     pub server: str = ""
+    pub dashboard: bool = false
     pub job: Option<JobSpec> = .None
 }
 
@@ -43,11 +44,11 @@ priv fn park_read(mut s: Server, req: Request, op: str, name: str, value: str, i
     if op == "overview" && !s.feed.url.is_empty() && std.sys.Clock.now() >= s.feed.retry { args.push("feed") }
     // The child filters by the account's stacks itself, so nothing outside them ever comes back.
     if !req.who.stacks.is_empty() { args.push("scope:${std.json.encode(req.who.stacks)}") }
-    park(mut s,Pending { op: op.clone(), who: req.who.clone(), server: req.server.clone(), job: job.clone() },args,input)?
+    park(mut s,Pending { op: op.clone(), who: req.who.clone(), server: req.server.clone(), job: job.clone(), dashboard: op == "overview" && page_client(req) },args,input)?
 }
 
 /// Runs only in the child. Every error returns as a typed envelope, never a raw stderr string.
-priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } fails { Problem, std.json.Bad } {
+priv fn docker_read(s: Settings) -> ReadResult needs { TransferIO, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } fails { Problem, std.json.Bad } {
     let op = s.rest[1].clone()
     let name = s.rest[2].clone()
     let value = s.rest[3].clone()
@@ -61,6 +62,7 @@ priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
         } else { fail Problem { code: 400, message: "invalid request" } }
     }
     let limited = !scope.is_empty()
+    if op == "variables" && !limited { return ReadResult { body: variable_list(s)? } }
     if op == "search" {
         let bytes = std.sys.Stdio.read_all_bytes(BODY_LIMIT) ?? fail Problem { code: 400, message: "invalid search" }
         if limited {
@@ -74,10 +76,16 @@ priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
     if op == "detail" && valid_name(name,false) && number(value) <= 5000 {
         let tail = number(value)
         let id = resolve(user_rows(scope,records(s.socket)?),name)?
-        return ReadResult { body: inspect_id(s.socket,name,tail > 0,tail,true,id)? }
+        return ReadResult { body: variable_projection(s.state,inspect_id(s.socket,name,tail > 0,tail,true,id)?,false)? }
     }
     if limited && op != "overview" && op != "container" && op != "stack" { fail Problem { code: 404, message: "not found" } }
-    if op == "config" { return ReadResult { body: control_config(s.socket,name)? } }
+    if op == "registries" { return ReadResult { body: registry_list(s.state)? } }
+    if op == "browse" { return browse_read(s,name,value)? }
+    if op == "gpu" {
+        let info = engine(s.socket,"/info",false)?
+        return ReadResult { body:std.json.encode(gpu_available(std.json.Cursor.new(info))?) }
+    }
+    if op == "config" { return ReadResult { body: variable_projection(s.state,control_config(s.socket,name)?,true)? } }
     if op == "layers" { return ReadResult { body: image_layers(s.socket,name)? } }
     if op == "users" { return ReadResult { body: std.json.encode(resource_users(records(s.socket)?,value,name)) } }
     if op == "images" || op == "networks" || op == "volumes" { return ReadResult { body: listing(s.socket,s.state,op)? } }
@@ -113,7 +121,7 @@ priv fn docker_read(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
     result
 }
 
-priv fn read_command(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } {
+priv fn read_command(s: Settings) needs { TransferIO, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, Journal } {
     let result = docker_read(s) catch {
         Problem { code, message } => ReadResult { code, body: message.clone() }
         std.json.Bad { .. } => ReadResult { code: 503, body: BAD_REPLY }
@@ -174,7 +182,7 @@ priv fn resume_read(mut s: Server, pending: Pending, result: Completion) -> Repl
             }
         }
     }
-    Reply { body: overview(mut s,req,rows,read.body,groups) }
+    Reply { body: overview(mut s,req,rows,read.body,groups,pending.dashboard) }
 }
 
 /// Forget abandoned work before delivering any completion, including same-batch disconnects.

@@ -1,0 +1,53 @@
+namespace hemodock
+
+const CLIENT_HOST: str = r##"<script>
+const DockClient = (() => {
+  const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', {fatal:true});
+  const MAX = 64 * 1024 * 1024;
+  let call, loading;
+  function attach({exports: ex}) {
+    ex.__wasm_call_ctors?.();
+    const {memory, hd_client_v1: dispatch, blood_alloc: alloc, blood_free: free} = ex;
+    if (!(memory instanceof WebAssembly.Memory) || !dispatch || !alloc || !free)
+      throw Error('Incompatible HemoDock client');
+    const input = {ptr:0, cap:0}, output = {ptr:0, cap:0};
+    function reserve(buf, n) {
+      if (n > MAX) throw Error('HemoDock client message is too large');
+      if (n <= buf.cap) return;
+      const cap = Math.min(MAX, Math.max(n, buf.cap * 2, 1024));
+      const ptr = alloc(cap, 16) >>> 0;
+      if (!ptr) throw Error('HemoDock client allocation failed');
+      if (buf.ptr) free(buf.ptr, buf.cap);
+      Object.assign(buf, {ptr, cap});
+    }
+    call = (op, value) => {
+      const bytes = encoder.encode(JSON.stringify(value));
+      reserve(input, bytes.length);
+      reserve(output, 16384);
+      new Uint8Array(memory.buffer, input.ptr, bytes.length).set(bytes);
+      const run = () => Number(dispatch(op, input.ptr, bytes.length, output.ptr, output.cap));
+      let n = run();
+      if (n > output.cap) { reserve(output, n); n = run(); }
+      if (!Number.isSafeInteger(n) || n <= 0 || n > output.cap) throw Error('Invalid HemoDock client reply');
+      return JSON.parse(decoder.decode(new Uint8Array(memory.buffer, output.ptr, n)));
+    };
+  }
+  function start() {
+    return loading ??= (async () => {
+      const response = await fetch(new URL('./client-v1.wasm', location.href), {mode:'same-origin', redirect:'error'});
+      if (!response.ok) throw Error('HemoDock client HTTP ' + response.status);
+      const {instance} = await WebAssembly.instantiateStreaming(response);
+      attach(instance);
+    })().catch(e => { loading = null; throw e; });
+  }
+  // Preserve ECMAScript's legacy /i canonical spelling without performing a match.
+  // This keeps original UTF-16 offsets and does not expand ß or fold K to ASCII.
+  function logCase(s) {
+    return s.replace(/[^\uD800-\uDFFF]/g, c => {
+      const u = c.toUpperCase();
+      return u.length === 1 && !(c.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) ? u : c;
+    });
+  }
+  return {start, attach, logCase, run(op, input) { return call(op, input); }};
+})();
+</script>"##

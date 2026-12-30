@@ -27,23 +27,45 @@ Upgrading? Read the [0.3.0 upgrade notes](CHANGELOG.md) before restarting.
 
 ## Build
 
-Use Blood 0.0.25, Clang 16 or newer and LLD. From the checkout:
+Use Blood 0.0.28. The native release builds use Ubuntu 24.04, Clang 18, LLD 18 and `zlib1g-dev`. Install Python 3 to prepare the browser asset. From the checkout:
 
 ```sh
 blood pkg fetch
+git diff --exit-code -- package.lock
+bash scripts/prepare-client
 blood build hemodock.main --release -o ./hemodock
 ./hemodock --version
 ```
 
 Set `BLOOD_CPU=generic` for an older target CPU. The compiler version is pinned in [package.blood](package.blood).
+The preparation step uses Python 3 and embeds the pinned browser module in the binary. Re-run it after any client source change. See [browser client development](docs/client.md).
 
 Install Docker with its Compose plugin. Run hemodock as a user with access to the Docker socket. Git sources need Git, remote servers need OpenSSH and alert delivery needs curl.
 
 ## Releases
 
-CI builds and tests native Linux x86_64 and arm64 archives on pushes and pull requests. It runs Chromium on x86_64 against a fake Docker Engine. On each architecture CI builds an image from the tested archive and checks startup and health without an Engine socket. A matching `vX.Y.Z` tag in `bontempa/hemodock` publishes both archives, `SHA256SUMS` and a multi-architecture image tagged `X.Y.Z`.
+CI builds and tests native Linux x86_64 and arm64 app and helper archives. It tests the helper protocol and archive codec on both architectures and runs Chromium on x86_64 with a synthetic Docker Engine. On both architectures CI smoke-tests the app image without an Engine socket, and saves and reloads the helper image before checking its entry points and linkage. A matching `vX.Y.Z` tag in `bontempa/hemodock` publishes the attested app and helper archives, `SHA256SUMS` and the multi-architecture app image tagged `X.Y.Z` after both builds pass.
 
-Download the archive for your CPU and `SHA256SUMS` into an empty directory. Run `sha256sum --check --ignore-missing SHA256SUMS` before extracting `hemodock` and `LICENSE`.
+Download the archive for your CPU (`linux-x86_64` for `amd64`, or `linux-arm64` for `arm64`) and `SHA256SUMS` from the same release. For example, verify and extract the x86_64 app:
+
+```sh
+archive=hemodock-v0.4.0-linux-x86_64.tar.gz
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --check --strict &&
+  tar -xzf "$archive"
+```
+
+## Local helper image
+
+Volume browsing and [opt-in best-effort terminal cancellation](docs/terminal-cancellation.md) need the trusted `hemodock-helper:1` image installed on the **Docker daemon that will run the helper**. Choose the archive for that daemon's CPU, not the dashboard host. For example, on Linux amd64, download the helper archive and `SHA256SUMS` from the same release, then use the intended Docker context:
+
+```sh
+archive=hemodock-helper-v0.4.0-linux-x86_64.docker.tar.gz
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --check --strict &&
+  docker image load --input "$archive" &&
+  docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' hemodock-helper:1
+```
+
+To build the helper image locally, use the target architecture on Ubuntu 24.04, add `libarchive-dev` to the build dependencies above, then run `bash scripts/build-helpers && bash scripts/build-helper-image`. The second command explicitly builds and tags the image on the selected daemon. HemoDock never pulls, builds or installs the helper at runtime. The native helper does not install software in managed containers or require a Python interpreter at runtime. Loading it does not grant additional account or daemon permissions. See the [browse runtime notes](BROWSE_RUNTIME.md) for limits and fixtures.
 
 ## Container image
 
@@ -53,7 +75,7 @@ Run the image on Linux amd64 or arm64. This example publishes the dashboard on h
 docker run --rm -d --name hemodock-demo \
   -p 127.0.0.1:9121:9121 \
   --tmpfs /state:uid=10001,gid=10001,mode=0700 \
-  ghcr.io/bontempa/hemodock:0.3.2
+  ghcr.io/bontempa/hemodock:0.4.0
 curl --retry 8 --retry-connrefused -fsS http://127.0.0.1:9121/health
 ```
 
@@ -116,6 +138,12 @@ The server accepts up to 128 clients and can have 12 requests waiting on Docker 
 
 Remote controls don't include Compose deployment or a shell. Local graphs use Linux cgroup v2. Compose output from a normal stack deploy arrives after each step. See [operations](docs/operations.md) for systemd, pending jobs, migration, app checks and Prometheus.
 
+### Terminal disconnect and cleanup
+
+Disconnect closes the terminal connection; it does not confirm that container processes stopped. Best-effort cancellation uses the local native helper only for opted-in disposable containers with a private PID namespace. See [terminal cancellation](docs/terminal-cancellation.md) for requirements and limits.
+
+HemoDock does not fall back to signaling a numeric PID or stopping the container to clean up a terminal.
+
 ## Tests
 
 From the checkout after building:
@@ -126,6 +154,11 @@ node tests/telemetry.cjs
 python3 tests/integrations.py ./hemodock
 python3 tests/lan.py ./hemodock
 python3 tests/hostile.py ./hemodock
+bash scripts/build-helpers
+python3 -B tests/browse_helper.py out/hd-browse
+python3 -B tests/browse_codec.py out/hd-browse
+python3 -B tests/browse_bridge.py ./hemodock out/hd-browse
+python3 -B tests/terminal_cleanup.py ./hemodock
 ```
 
 The Python checks above use fixtures. The LAN test needs Linux and a C compiler. For browser checks, install Playwright for Node and set `HEMODOCK_TEST_BROWSER` to Chromium's executable path.

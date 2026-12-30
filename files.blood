@@ -48,6 +48,7 @@ priv fn file_volumes(socket: str, name: str) -> Vec<str> needs { std.sys.Unix, s
 pub struct FileLookup {
     pub name: str
     pub op: str
+    pub admin: bool = false
     pub post: bool
     pub listing: bool
     pub id: str
@@ -75,7 +76,7 @@ priv fn route_files(mut s: Server, req: Request, parts: Vec<str>, body: str) -> 
         if is_running(s,"files",key) { return Reply { body: "{\"pending\":true}" } }
         return refuse(404,"Check expired. Try again.")
     }
-    let query = FileLookup { name: name.clone(), op: op.clone(), post: req.post, listing: parts.len() == 4,
+    let query = FileLookup { admin: may(s,req,ADMIN), name: name.clone(), op: op.clone(), post: req.post, listing: parts.len() == 4,
         id: req.query.lookup_str("id") ?? "", version: req.query.lookup_str("version") ?? "", body: body.clone() }
     let args: Vec<str> = ["--state",s.settings.state.clone(),"--socket",socket_for(s,req)?]
     if !s.settings.stacks.is_empty() { args.push("--stacks"); args.push(s.settings.stacks.clone()) }
@@ -88,7 +89,7 @@ priv fn route_files(mut s: Server, req: Request, parts: Vec<str>, body: str) -> 
 }
 
 // No writes here. resume_files receives only validated command words for a POST.
-priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Problem, std.json.Bad } {
+priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
     let input = std.sys.Stdio.read_all_bytes(6 * (BODY_LIMIT + HEAD_LIMIT)) ?? fail file_bad()
     let q = std.json.decode<FileLookup>(input.to_str() ?? fail file_bad()) ?? fail file_bad()
     let name = q.name.clone()
@@ -101,20 +102,27 @@ priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
     let create = op == "create" || op == "check-new" || op == "create-deploy"
     let p = file_project(s,name,create)?
     if !q.post && q.listing {
-        return ReadResult { body: "{\"files\":${std.json.encode(file_items(p))},\"managed\":${p.managed},\"active\":${p.active},\"external_env\":${file_external(p)}}" }
+        let notes: Vec<str> = p.notes ?? []
+        return ReadResult { body: "{\"notes\":${std.json.encode(notes)},\"files\":${std.json.encode(file_items(p))},\"recover\":${!conf_read(s.state,move_index(name))?.is_empty()},\"managed\":${p.managed},\"active\":${p.active},\"external_env\":${file_external(p)}}" }
     }
-    let file = if create || op == "down" || op == "delete" { "compose.yaml" } else { file_pick(p,id)? }
+    if !q.post && op == "preview" {
+        let plan = file_plan(file_model(s,p,"","",true)?,p.name)?
+        return ReadResult { body:std.json.encode(plan.notes) }
+    }
+    let file = if create || op == "recover" || op == "duplicate" || op == "rename" || op == "down" || op == "delete" { "compose.yaml" } else { file_pick(p,id)? }
     if !q.post {
         let dir = file_versions_dir(s,p,file)?
         if op == "versions" { return ReadResult { body: std.json.encode(file_versions(dir)?) } }
         if op != "show" { fail Problem { code: 405, message: "Use POST for changes." } }
+        let stamp = file_stamp(p)?
         let text = ""
         if version.is_empty() { text = file_read(p.dir,file,!p.configs.contains(file))? }
         else {
             if !file_versions(dir)?.contains(version) { fail file_bad() }
             text = file_read(dir,version,false)?
         }
-        return ReadResult { body: "{\"text\":${std.json.encode(text)},\"sha\":\"${file_digest(text)}\"}" }
+        if file_stamp(p)? != stamp { fail file_changed() }
+        return ReadResult { body: "{\"text\":${std.json.encode(text)},\"sha\":\"$stamp\"}" }
     }
     let bytes = std.bytes.of_str(q.body)
     let data = std.json.Cursor.new(bytes)
@@ -122,7 +130,19 @@ priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
     verify.skip_value() ?? fail file_bad()
     if !verify.at_end() { fail file_bad() }
     let args: Vec<str> = ["--stacks",file_root(s)?,"file",op.clone(),name.clone()]
-    if op == "delete" {
+    if op == "duplicate" || op == "rename" {
+        let target = data.str_or("target","")?
+        if !valid_name(target,true) || target == name { fail file_bad() }
+        if op == "rename" { move_authorize(s.state,name,target,q.admin)? }
+        let stamp = file_stamp(p)?
+        if data.str_or("sha","")? != stamp { fail file_changed() }
+        let _ = file_project(s,target,true)?
+        args.push(target.clone()); args.push(stamp)
+    } else if op == "recover" {
+        let job = std.json.decode<FileMove>(conf_read(s.state,move_index(name))?) ?? fail file_bad()
+        move_authorize(s.state,name,job.target,q.admin)?
+        if data.str_or("confirm","")? != name { fail file_bad() }
+    } else if op == "delete" {
         if !p.managed || p.active { fail Problem { code: 409, message: "Only a managed stack that is down can be deleted." } }
         if data.str_or("confirm","")? != name { fail file_bad() }
     } else if op == "down" {
@@ -138,7 +158,7 @@ priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
         if !create {
             let sha = data.str_or("sha","")?
             if !is_container_id(sha) { fail Problem { code: 400, message: "Reload the file before saving." } }
-            if file_digest(file_read(p.dir,file,!p.configs.contains(file))?) != sha { fail file_changed() }
+            if file_stamp(p)? != sha { fail file_changed() }
             args.push(id.clone())
             args.push(sha)
         }
@@ -154,7 +174,7 @@ priv fn file_lookup(s: Settings) -> ReadResult needs { std.sys.Unix, std.sys.Net
     ReadResult { body: std.json.encode(args) }
 }
 
-priv fn file_preflight(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn file_preflight(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random } {
     let result = file_lookup(s) catch {
         Problem { code, message } => ReadResult { code, body: message.clone() }
         std.json.Bad { .. } => ReadResult { code: 503, body: BAD_REPLY }
@@ -169,7 +189,7 @@ priv fn resume_files(mut s: Server, pending: Pending, read: ReadResult) -> Reply
     if args.len() < 5 || args[0] != "--stacks" || args[2] != "file" || args[3] != spec.action || args[4] != spec.target { fail file_io() }
     let op = spec.action.clone()
     let input = ""
-    if op != "down" && op != "delete" && op != "restore" {
+    if op != "duplicate" && op != "rename" && op != "recover" && op != "down" && op != "delete" && op != "restore" {
         let bytes = std.bytes.of_str(spec.input)
         input = (std.json.Cursor.new(bytes).field("text") ?? fail file_bad()).as_str() ?? fail file_bad()
     }
@@ -181,6 +201,8 @@ priv fn resume_files(mut s: Server, pending: Pending, read: ReadResult) -> Reply
         return Reply { status: "202 Accepted", body: "{\"key\":\"$key\"}" }
     }
     spec.args = args
+    // Only the authenticated principal sets the worker permission, never the POST body.
+    if op == "rename" || op == "recover" { input = if pending.who.level >= ADMIN { "admin" } else { "manage" } }
     spec.input = input
     start_job(mut s,spec)?
 }

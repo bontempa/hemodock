@@ -3,6 +3,7 @@
 namespace hemodock
 
 pub struct GitRepo {
+    pub state: str
     pub dir: str
     pub env: Vec<str>
     pub host: str = ""
@@ -28,7 +29,7 @@ priv fn git_repo(state: str, r: GitRecord, k: GitKeys) -> GitRepo needs { std.sy
     env.push("HD_HOSTS=$base/git/known_hosts")
     env.push("HD_KEY=${if k.key.is_empty() { "none" } else { k.key.clone() }}")
     env.push(r##"GIT_SSH_COMMAND=ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o UserKnownHostsFile="$HD_HOSTS" -i "$HD_KEY""##)
-    GitRepo { dir, env, host, password: k.token.clone() }
+    GitRepo { state: base, dir, env, host, password: k.token.clone() }
 }
 
 priv fn git_run(repo: GitRepo, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
@@ -81,11 +82,11 @@ priv fn git_fetch(repo: GitRepo, mut x: GitSource) needs { std.sys.Process } fai
     git_compare(repo,mut x,head)?
 }
 
-priv fn git_compose(socket: str, args: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn git_compose(state: str, socket: str, args: Vec<str>, until: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Problem } {
     let now = std.sys.Clock.now()
     let timeout = Problem { message: "Compose timed out" }
     if now >= until { fail timeout }
-    let cmd = command("docker",args,socket,until-now,"")
+    let cmd = docker_command(state,socket,args,until-now)?
     cmd.stdout = .Null; cmd.stderr = .Null
     let bad = Problem { message: "Docker Compose failed. Check images, files and environment settings." }
     let result = std.sys.Process.run_status(cmd) ?? fail bad
@@ -117,17 +118,28 @@ priv fn git_current(repo: GitRepo, tree: str, x: GitSource, id: str) needs { std
     let _ = git_run(repo,["worktree","add","--detach","--",tree.clone(),id.clone()])?
 }
 
-priv fn git_start(repo: GitRepo, socket: str, mut x: GitSource, id: str, tree: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
-    let path = tree.clone()
-    let rel = if x.folder == "." { x.file.clone() } else { "${x.folder}/${x.file}" }
+priv fn git_start(repo: GitRepo, socket: str, mut x: GitSource, id: str, tree: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Problem } {
     let bad = Problem { message: "Choose a regular Compose file inside the checkout." }
-    let entry = git_run(repo,["ls-tree",id.clone(),"--",rel.clone()])?
-    if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { fail bad }
-    for p in rel.split("/") {
-        path.push("/$p")
-        if (std.sys.Fs.lstat(path) ?? fail bad).kind == .Symlink { fail bad }
+    let configs: Vec<str> = []
+    let folder = ""
+    for config in x.file.split(",") {
+        let path = tree.clone()
+        let rel = if x.folder == "." { config.clone() } else { "${x.folder}/${config}" }
+        let entry = git_run(repo,["ls-tree",id.clone(),"--",rel.clone()])?
+        if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { fail bad }
+        for p in rel.split("/") {
+            path.push("/$p")
+            if (std.sys.Fs.lstat(path) ?? fail bad).kind == .Symlink { fail bad }
+        }
+        if (std.sys.Fs.lstat(path) ?? fail bad).kind != .File { fail bad }
+        if configs.is_empty() { folder = std.path.parent(path) ?? fail bad }
+        configs.push(file_relative(folder,path) ?? fail bad)
     }
-    if (std.sys.Fs.lstat(path) ?? fail bad).kind != .File { fail bad }
+    let inputs: Vec<str> = []
+    if !x.env.is_empty() { inputs.push(x.env.clone()) }
+    let project = FileProject { name:x.name.clone(),dir:folder.clone(),configs,environment:.Some(inputs),managed:false }
+    file_discover(Settings { state:repo.state.clone(),socket:socket.clone() },mut project,"","",true)?
+    let stamp = file_stamp(project)?
     x.conflict = false
     for c in records(socket)? {
         if c.summary.stack != .Some(x.name.clone()) { continue }
@@ -137,18 +149,21 @@ priv fn git_start(repo: GitRepo, socket: str, mut x: GitSource, id: str, tree: s
             fail Problem { message: "Another Compose project already uses ${x.name}. Confirm replacement before deploying (--confirm-replace)." }
         }
     }
-    let args: Vec<str> = ["compose","-p",x.name.clone(),"--project-directory",std.path.parent(path) ?? fail bad,"-f",path]
-    if !x.env.is_empty() { args.push("--env-file"); args.push(x.env.clone()) }
+    let args = file_args(project,folder)
     let until = std.sys.Clock.now() + 1800000000000
+    variable_check(repo.state,socket,args,!x.deployed.is_empty())?
     let pull = args.clone(); pull.push("pull"); pull.push("--ignore-buildable")
     emit("Pulling images for $id\n")
-    git_compose(socket,pull,until)?
+    git_compose(repo.state,socket,pull,until)?
+    if file_stamp(project)? != stamp { fail file_changed() }
     args.push("up"); args.push("-d"); args.push("--no-build")
     emit("Starting containers\n")
-    git_compose(socket,args,until)?
+    let before = variable_read(repo.state)?
+    git_compose(repo.state,socket,args,until)?
+    variable_record(repo.state,x.name,before)
 }
 
-priv fn git_deploy(repo: GitRepo, socket: str, mut x: GitSource, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+priv fn git_deploy(repo: GitRepo, socket: str, mut x: GitSource, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Problem } {
     if !git_sha(id) { fail git_bad() }
     let tree = "${repo.dir}/current"
     git_current(repo,tree,x,id)?
@@ -171,7 +186,7 @@ priv fn git_deploy(repo: GitRepo, socket: str, mut x: GitSource, id: str) needs 
     }
 }
 
-priv fn git_work(repo: GitRepo, socket: str, mut x: GitSource, action: str, revision: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Problem } {
+priv fn git_work(repo: GitRepo, socket: str, mut x: GitSource, action: str, revision: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Problem } {
     if action == "rollback" {
         if !x.history.contains(revision) { fail Problem { message: "Choose a previously deployed commit." } }
         x.failed = true

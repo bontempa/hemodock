@@ -1,0 +1,92 @@
+namespace hemodock
+
+const UI_VARIABLES: str = r##"<style>
+.vars-list{min-width:0;overflow-wrap:anywhere}.vars-list .screen-head{gap:7px}.vars-list code{white-space:pre-wrap;max-height:8em;overflow:auto;display:block}.vars-list td>*{min-width:0}.vars-list small{display:block}.vars-list td:last-child .screen-head{justify-content:end}.vars-list .kit-table td{max-width:28vw}
+@media(max-width:800px){.vars-list .kit-table td{max-width:none;min-width:0}.vars-list td:last-child:before{display:none}.vars-list .screen-head{margin-top:6px}.vars-list .kit-table tbody tr{grid-template-columns:minmax(0,1fr);gap:9px}.vars-list .kit-table td:last-child{grid-column:1;grid-row:auto;justify-content:end}.vars-list .kit-table td:before{flex-shrink:0}}
+</style><script>
+(() => {
+  'use strict';
+  const {el,button,api,head,dialog,table,date}=HD, path='/api/variables';
+  let root, generation=0, timer;
+  const row=(...nodes)=>{const x=el('div','','screen-head');x.append(...nodes);return x};
+  async function save(op,data){
+    const j=await HD.job(path+'/'+op,data);
+    for(let i=0;i<60;i++){
+      await new Promise(resolve=>setTimeout(resolve,200));
+      const job=(await api('/api/jobs')).find(x=>x.id===j.id);
+      const result=DockClient.run(112,{feature:'variables',state:job?.state});
+      if(result.state==='pending')continue;
+      if(result.state==='failed')throw Error(job?.output||result.error);
+      await refresh();return;
+    }
+    HD.toast('Check the job for the result.');
+  }
+  const names=(text,name)=>DockClient.run(49,{kind:'variable-names',value:{text,name}});
+  const scope=(secret,all)=>DockClient.run(49,{kind:'variable-scope',value:{secret:!!secret,all}});
+  const access=()=>DockClient.run(116,{manage:HD.can('manage'),level:HD.data.level,limited:!!HD.data.limited,remote:!!HD.data.server});
+  const controls=x=>DockClient.run(118,{secret:!!x.secret,all:!!x.all,stacks:x.stacks??[],id:x.id,level:HD.data.level});
+  function edit(x={}){
+    const admin=access().secrets, existing=controls(x).existing, fields=[{name:'name',label:'Name',required:true,value:x.name,placeholder:'DATABASE_PASSWORD'}];
+    if(admin)fields.push({name:'secret',label:'Secret · write only',type:'checkbox',value:x.secret});
+    fields.push({name:'value',label:x.secret?'New value (leave blank to keep)':'Value',type:'textarea',rows:3,value:x.value},
+      {name:'note',label:'Note (visible to managers)',value:x.note},
+      {name:'all',label:'All stacks · plain variables only',type:'checkbox',value:x.all},
+      {name:'stacks',label:'Stacks',value:x.stacks?.join(', '),help:'Separate names with commas. Use server/stack for another server.'});
+    const form=dialog({title:existing?'Edit variable':'Add variable',fields,run:v=>{
+      const request=DockClient.run(117,{secret:!!v.secret,all:v.all,stacks:v.stacks,id:x.id,revision:x.revision});
+      if(request.error)throw Error(request.error);
+      return save('set',{...v,...request});
+    }});
+    const f=form.inputs;
+    f.name.readOnly=existing;
+    if(f.secret)f.secret.disabled=existing;
+    const choices=row();
+    const sync=()=>{
+      const state=scope(f.secret?.checked,f.all.checked);
+      f.all.disabled=state.lock_all;
+      f.all.checked=state.all;
+      f.stacks.disabled=state.all;
+      choices.hidden=state.all;
+    };
+    if(f.secret)f.secret.onchange=sync;
+    f.all.onchange=sync;sync();
+    for(const {name} of HD.data.stacks||[]){
+      const b=button('+ '+name,()=>{f.stacks.value=names(f.stacks.value,name).join(', ')});
+      b.type='button';choices.append(b);
+    }
+    f.stacks.closest('label').after(choices);
+  }
+  function actions(x){
+    if(!x.controls.actions)return 'Administrator only';
+    return row(button('Edit',()=>edit(x)),button('Remove',()=>HD.confirm('Remove '+x.name+'?',
+      'Running containers keep the old value. Future deployments may fail without it.','Remove',()=>save('remove',{name:x.name,id:x.id,revision:x.revision}))));
+  }
+  async function refresh(){
+    const id=++generation;
+    if(!root)return;
+    if(!access().edit){root.replaceChildren(el('p','Open this machine with unrestricted manage access to edit variables.','card'));return}
+    try{
+      const data=await api(path);
+      if(!root||id!==generation)return;
+      root.replaceChildren();
+      head(root,'Variables','Use ${NAME} in your Compose file.',button('Add variable',()=>edit(),'primary'),button('Refresh',refresh));
+      for(const w of data.warnings)root.append(el('p',w,'card hot'));
+      for(const name of data.stale){
+        const box=row(el('strong',name),el('span','Variables changed since deployment.'));
+        const deploy=DockClient.run(119,name);
+        if(deploy)box.append(button('Deploy now',()=>HD.confirm('Deploy '+name+'?',
+          'Pull images and recreate changed services.','Deploy',async()=>{await HD.job(deploy);clearTimeout(timer);timer=setTimeout(refresh,2500)})));
+        root.append(box);
+      }
+      const list=table({rows:data.items.map(x=>({...x,controls:controls(x)})),key:x=>x.id,empty:'No variables yet. Add one to share a value between stacks.',columns:[
+        {title:'Name',get:x=>{const n=el('div');n.append(el('strong',x.name),el('small',x.note));return n}},
+        {title:'Value',get:x=>x.secret?'Secret set':el('code',x.value||'(empty)')},
+        {title:'Changed',get:x=>date(x.changed)},
+        {title:'Stacks',get:x=>x.controls.scope},
+        {title:'',get:actions}]});
+      list.classList.add('vars-list');root.append(list);
+    }catch(e){if(root&&id===generation)root.replaceChildren(el('p',e.message,'card hot'))}
+  }
+  HD.addView({id:'variables',render(node){root=node;refresh()},leave(){generation++;root=null;clearTimeout(timer)}});
+})();
+</script>"##

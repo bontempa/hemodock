@@ -1,0 +1,341 @@
+/// Compose catalog and reviewed file actions. Native handlers still authorize and recheck writes.
+namespace hemodock_client.stack_files
+
+@derive(std.Json)
+struct Stack { name: str, state: str = "" }
+
+@derive(std.Json)
+struct Catalog { saved: Vec<str>, running: Vec<Stack> }
+
+priv fn catalog(c: Catalog) -> Vec<Stack> {
+    let seen: Map<str, bool> = Map.new()
+    let rows: Vec<Stack> = []
+    for row in c.running {
+        if seen.lookup_str(row.name).is_some() { continue }
+        seen.insert(row.name.clone(), true)
+        rows.push(Stack { name: row.name.clone(), state: if row.state.is_empty() { "Down" } else { row.state.clone() } })
+    }
+    for name in c.saved {
+        if seen.lookup_str(name).is_some() { continue }
+        seen.insert(name.clone(), true)
+        rows.push(Stack { name: name.clone(), state: "Down" })
+    }
+    std.sort.sort_by_key(mut rows, |row: Stack| { row.name.clone() })
+    rows
+}
+
+@derive(std.Json)
+struct Selection {
+    expected: u64, current: u64, live: bool, dirty: bool, busy: bool, manage: bool, active: bool,
+}
+
+priv fn down_guard(s: Selection) -> str {
+    if !s.live || !s.manage || !s.active || s.expected != s.current || s.busy {
+        return "Selection changed. Open Take down again to review it."
+    }
+    if s.dirty { return "Save your changes first." }
+    ""
+}
+
+@derive(std.Json)
+struct Field { name: str, label: str, type: str, required: bool = false }
+
+@derive(std.Json)
+struct Preview { stack: str, invalid: bool, names: Vec<str>, selection: Selection }
+
+@derive(std.Json)
+struct Dialog { title: str = "", note: str = "", fields: Vec<Field> = [], accept: str = "", danger: bool = true, error: str = "" }
+
+priv fn preview(p: Preview) -> Dialog {
+    let error = down_guard(p.selection)
+    if !error.is_empty() { return Dialog { error: move error } }
+    let fields: Vec<Field> = []
+    if !p.names.is_empty() {
+        let label = "Also delete volumes: "
+        for i in 0..p.names.len() {
+            if i > 0 { label.push(", ") }
+            label.push(p.names[i])
+        }
+        fields.push(Field { name: "remove", label: move label, type: "checkbox" })
+        fields.push(Field { name: "confirm", label: "To delete volumes, type delete", type: "text" })
+    }
+    Dialog {
+        title: "Take down ${p.stack}?", fields: move fields,
+        note: if p.invalid { "The files did not pass validation. Remove every container with this project label using Docker instead? The files will be kept." }
+            else { "Remove containers and the stack network. Keep the files." },
+        accept: if p.invalid { "Take down anyway" } else { "Take down" },
+    }
+}
+
+@derive(std.Json)
+struct Confirm { preview: Preview, remove: bool = false, confirm: str = "" }
+
+priv fn confirm(c: Confirm) -> str {
+    let error = down_guard(c.preview.selection)
+    if !error.is_empty() { return std.json.encode(DecisionError { error: move error }) }
+    let fallback = if c.preview.invalid { c.preview.stack.clone() } else { "" }
+    if !c.remove { return "{\"body\":${std.json.encode(Keep { confirm_invalid: move fallback })}}" }
+    if c.preview.names.is_empty() {
+        return std.json.encode(DecisionError { error: "No volumes were offered. Open Take down again to review it." })
+    }
+    if c.confirm != "delete" { return std.json.encode(DecisionError { error: "Type delete to confirm." }) }
+    "{\"body\":${std.json.encode(Remove { volumes: c.preview.names.clone(), confirm: "delete", confirm_invalid: move fallback })}}"
+}
+
+@derive(std.Json)
+struct DecisionError { error: str }
+
+@derive(std.Json)
+struct Keep { confirm_invalid: str }
+
+@derive(std.Json)
+struct Remove { volumes: Vec<str>, confirm: str, confirm_invalid: str }
+
+@derive(std.Json)
+struct Availability { active: bool, managed: bool, recover: bool }
+
+@derive(std.Json)
+struct Control { op: str, label: str, trailing: bool = false }
+
+priv fn controls(a: Availability) -> Vec<Control> {
+    let out: Vec<Control> = [Control { op: "restore", label: "Versions" }]
+    if a.recover { out.push(Control { op: "recover", label: "Recover rename" }) }
+    else {
+        out.push(Control { op: "duplicate", label: "Duplicate" })
+        if a.active { out.push(Control { op: "rename", label: "Rename" }) }
+    }
+    if a.active { out.push(Control { op: "down", label: "Take down", trailing: true }) }
+    else if a.managed { out.push(Control { op: "delete", label: "Delete folder", trailing: true }) }
+    out
+}
+
+@derive(std.Json)
+struct Review {
+    op: str, stack: str, id: str, file: str, sha: str, files: Vec<str>,
+    state: Availability, selection: Selection, open: bool = true,
+    loaded: bool = false, values: Vec<str> = [],
+}
+
+priv fn review_guard(r: Review) -> str {
+    let s = r.selection
+    if !r.open || !s.live || !s.manage || s.expected != s.current || s.busy {
+        return "Selection changed. Open the action again to review it."
+    }
+    let allowed = match r.op {
+        "restore" => true,
+        "duplicate" => !r.state.recover,
+        "rename" => r.state.active && !r.state.recover,
+        "recover" => r.state.recover,
+        "delete" => r.state.managed && !r.state.active,
+        _ => false,
+    }
+    if !allowed || !hemodock_client.editor.stack_name(r.stack) {
+        return "This action is no longer available for this stack."
+    }
+    if s.dirty {
+        return if r.op == "restore" { "Save or discard your changes before restoring a version." } else { "Save your changes first." }
+    }
+    if r.op == "restore" || r.op == "duplicate" || r.op == "rename" {
+        if r.sha.is_empty() || !file_id(r.id) { return "Reload the file before continuing." }
+    }
+    ""
+}
+
+priv fn file_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let n = id.byte(i)
+        if !(n >= 48 && n <= 57 || n >= 97 && n <= 102) { return false }
+    }
+    true
+}
+
+priv fn version_stamp(id: str) -> Option<u64> {
+    if id.len() != 19 { return .None }
+    for i in 0..id.len() { if id.byte(i) < 48 || id.byte(i) > 57 { return .None } }
+    .Some(std.num.parse_u64(id) ?? return .None)
+}
+
+@derive(std.Json)
+struct VersionOption { id: str, millis: u64 }
+
+@derive(std.Json)
+struct ReviewPlan {
+    path: str = "", title: str = "", note: str = "", accept: str = "", wide: bool = false, danger: bool = false,
+    fields: Vec<Field> = [], notes: Vec<str> = [], versions: Vec<VersionOption> = [], message: str = "", error: str = "",
+}
+
+priv fn review_plan(r: Review) -> ReviewPlan {
+    let error = review_guard(r)
+    if !error.is_empty() { return ReviewPlan { error: move error } }
+    let prefix = "/api/files/${r.stack}"
+    match r.op {
+        "restore" => {
+            if !r.loaded { return ReviewPlan { path: "$prefix/versions?id=${r.id}" } }
+            let versions: Vec<VersionOption> = []
+            for id in r.values {
+                let stamp = version_stamp(id) ?? continue
+                versions.push(VersionOption { id: id.clone(), millis: stamp / 1000000 })
+            }
+            if versions.is_empty() { return ReviewPlan { message: "No previous versions yet." } }
+            ReviewPlan { title: "Versions · ${r.file}", accept: "Restore version", wide: true, versions: move versions,
+                fields: [Field { name: "version", label: "Saved before", type: "select" }] }
+        },
+        "duplicate" | "rename" => {
+            if !r.loaded { return ReviewPlan { path: "$prefix/preview" } }
+            let rename = r.op == "rename"
+            let label = if rename { "Rename" } else { "Duplicate" }
+            ReviewPlan { title: "$label ${r.stack}", accept: label, danger: rename, notes: r.values.clone(),
+                fields: [Field { name: "target", label: "New stack name", type: "text", required: true }],
+                note: if rename { "Shared variables follow the stack. Secrets require an administrator. Stop this stack and start the copy with the original volumes. If startup fails the original will be restarted. Bind data stays in the old folder. You must keep that folder." }
+                    else { "Only project files will be copied. Assign each shared variable name to the copy first. Its values can differ. Data folders and volumes are not copied. The copy stays down. Resolve name and port conflicts before deploying." } }
+        },
+        "recover" => ReviewPlan { title: "Restore ${r.stack}?", accept: "Restore stack", danger: true,
+            note: "Take down any unfinished replacement and restore the original. Both folders and all volumes are kept. Recovery respects later variable edits. Secrets require an administrator." },
+        "delete" => {
+            let note = "Remove the managed folder and its files: "
+            for i in 0..r.files.len() {
+                if i > 0 { note.push(", ") }
+                note.push(r.files[i])
+            }
+            note.push(". Saved versions are kept.")
+            ReviewPlan { title: "Delete ${r.stack}?", accept: "Delete folder", danger: true, note: move note }
+        },
+        _ => ReviewPlan {},
+    }
+}
+
+@derive(std.Json)
+struct ReviewChoice { review: Review, version: str = "", compared: str = "", target: str = "" }
+
+priv fn version_error(c: ReviewChoice) -> str {
+    let error = review_guard(c.review)
+    if !error.is_empty() { return error }
+    if c.review.op != "restore" || !c.review.loaded || version_stamp(c.version).is_none() || !c.review.values.contains(c.version) {
+        return "Choose a saved version from this file."
+    }
+    ""
+}
+
+priv fn version_read(c: ReviewChoice) -> ReviewPlan {
+    let error = version_error(c)
+    if !error.is_empty() { return ReviewPlan { error: move error } }
+    ReviewPlan { path: "/api/files/${c.review.stack}/show?id=${c.review.id}&version=${c.version}" }
+}
+
+@derive(std.Json)
+struct ReviewBody { confirm: str }
+
+@derive(std.Json)
+struct CopyBody { target: str, sha: str }
+
+@derive(std.Json)
+struct VersionBody { sha: str }
+
+priv fn review_error(error: str) -> str { std.json.encode(DecisionError { error: error.clone() }) }
+
+priv fn approve(c: ReviewChoice) -> str {
+    let r = c.review
+    let error = review_guard(r)
+    if !error.is_empty() { return review_error(error) }
+    match r.op {
+        "restore" => {
+            let error = version_error(c)
+            if !error.is_empty() { return review_error(error) }
+            if c.version != c.compared { return review_error("Review this version before restoring it.") }
+            "{\"version\":${std.json.encode(c.version.clone())},\"body\":${std.json.encode(VersionBody { sha: r.sha.clone() })}}"
+        },
+        "duplicate" | "rename" => {
+            if !r.loaded { return review_error("Open the preview before continuing.") }
+            let target = hemodock_client.editor.trim_space(c.target)
+            if !hemodock_client.editor.stack_name(target) {
+                return review_error("Use lowercase letters, numbers, underscores or dashes. Start with a letter or number.")
+            }
+            if target == r.stack { return review_error("Choose a different stack name.") }
+            "{\"body\":${std.json.encode(CopyBody { target: move target, sha: r.sha.clone() })}}"
+        },
+        _ => "{\"body\":${std.json.encode(ReviewBody { confirm: r.stack.clone() })}}",
+    }
+}
+
+@derive(std.Json)
+struct DraftContext {
+    kind: str, fresh: bool, id: str, first: str, selection: Selection, open: bool = true,
+}
+
+priv fn conversion_visible(c: DraftContext) -> bool { c.fresh || (!c.id.is_empty() && c.id == c.first) }
+
+priv fn draft_guard(c: DraftContext) -> str {
+    let s = c.selection
+    if !c.open || !s.live || !s.manage || s.busy || s.expected != s.current {
+        return "Selection changed. Open the action again to review it."
+    }
+    if c.kind == "convert" && !conversion_visible(c) { return "Select the main Compose file before converting a command." }
+    if c.kind != "convert" && c.kind != "deploy" { return "Invalid editor action." }
+    ""
+}
+
+@derive(std.Json)
+struct DraftDialog {
+    visible: bool = true, title: str = "", note: str = "", fields: Vec<Field> = [], accept: str = "", error: str = "",
+}
+
+priv fn draft_dialog(c: DraftContext) -> DraftDialog {
+    let visible = c.kind != "convert" || conversion_visible(c)
+    let error = draft_guard(c)
+    if !error.is_empty() { return DraftDialog { visible, error: move error } }
+    if c.kind == "convert" {
+        return DraftDialog { title: "Convert a docker run command", note: "This replaces the editor text. It does not run the command.",
+            fields: [Field { name: "line", label: "Command", type: "textarea", required: true }], accept: "Convert" }
+    }
+    DraftDialog { title: "Save and deploy?", note: "Docker will start or replace containers using these files.", accept: "Deploy" }
+}
+
+@derive(std.Json)
+struct DraftChoice { context: DraftContext, line: str = "", text: str = "", sha: str = "", name: str = "" }
+
+@derive(std.Json)
+struct ReplaceDraft { text: str, warning: str = "" }
+
+@derive(std.Json)
+struct DeployDraft { text: str, sha: str }
+
+priv fn draft_choice(c: DraftChoice) -> str {
+    let error = draft_guard(c.context)
+    if !error.is_empty() { return review_error(error) }
+    if c.context.kind == "deploy" {
+        if c.context.fresh && !hemodock_client.editor.stack_name(hemodock_client.editor.trim_space(c.name)) {
+            return review_error("Use lowercase letters, numbers, underscores or dashes. Start with a letter or number.")
+        }
+        if !c.context.fresh && (c.sha.is_empty() || !file_id(c.context.id)) { return review_error("Reload the file before continuing.") }
+        return "{\"op\":\"deploy\",\"body\":${std.json.encode(DeployDraft { text: c.text.clone(), sha: c.sha.clone() })}}"
+    }
+    let converted = hemodock_client.editor.conversion(c.line)
+    if !converted.error.is_empty() { return review_error(converted.error) }
+    let warning = ""
+    if !converted.unknown.is_empty() {
+        warning.push("Not converted: ")
+        for i in 0..converted.unknown.len() {
+            if i > 0 { warning.push(", ") }
+            warning.push(converted.unknown[i])
+        }
+        warning.push(". Review the image and options.")
+    }
+    std.json.encode(ReplaceDraft { text: converted.text.clone(), warning: move warning })
+}
+
+pub fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        150u32 => std.json.encode(catalog(std.json.decode<Catalog>(text)?)),
+        151u32 => std.json.encode(preview(std.json.decode<Preview>(text)?)),
+        152u32 => confirm(std.json.decode<Confirm>(text)?),
+        153u32 => std.json.encode(down_guard(std.json.decode<Selection>(text)?)),
+        154u32 => std.json.encode(controls(std.json.decode<Availability>(text)?)),
+        155u32 => std.json.encode(review_plan(std.json.decode<Review>(text)?)),
+        156u32 => std.json.encode(version_read(std.json.decode<ReviewChoice>(text)?)),
+        157u32 => approve(std.json.decode<ReviewChoice>(text)?),
+        158u32 => std.json.encode(draft_dialog(std.json.decode<DraftContext>(text)?)),
+        159u32 => draft_choice(std.json.decode<DraftChoice>(text)?),
+        _ => "",
+    }
+}

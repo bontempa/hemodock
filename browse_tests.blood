@@ -1,0 +1,32 @@
+namespace hemodock
+
+test "browser translates only whole writable mounts" {
+    let q=Browse { target:"container:app",path:browse_id("/data/file") }
+    let json=r#"{"mounts":[{"Name":"store","Destination":"/data","Type":"volume","RW":true}],"specs":null}"#
+    assert (browse_mounted(q,json)? ?? fail browse_bad()).path==browse_id("/file")
+    q.path=browse_id("/database/file")
+    assert !browse_mounted(q,json)?.is_some()
+}
+
+test "browser path ids retain bytes but never accept a traversal" {
+    for path in ["/", "/--", "/a\nb", "/a/b", "/<tag>", "/'\""] {
+        assert (try browse_bytes(browse_id(path))).is_ok()
+    }
+    for path in ["", "a", "/.", "/..", "/a/../b", "//bad", "/bad/"] {
+        assert !(try browse_bytes(browse_id(path))).is_ok()
+    }
+    assert (try browse_bytes("L/8=")).is_ok()
+    assert !(try browse_bytes("LwA=")).is_ok()
+}
+
+test "browser refuses the root, untrusted selectors and unrecognized operations" {
+    let q=Browse { target:"volume:test",path:browse_id("/") }
+    assert (try browse_validate("ls",q)).is_ok()
+    for op in ["rm","put","mv","mkdir","run"] { assert !(try browse_validate(op,q)).is_ok() }
+    q.path=browse_id("/a\nb")
+    assert browse_label(q)=="volume:test:/a?b"
+    for name in ["volume:-bad","volume:a,b","host:data","container:a:b","container:.."] {
+        q.target=name.clone()
+        assert !(try browse_validate("ls",q)).is_ok()
+    }
+}

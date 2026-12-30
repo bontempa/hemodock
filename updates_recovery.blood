@@ -9,7 +9,7 @@ pub struct UpdateBackup {
     pub id: str
 }
 
-priv fn update_tag_id(s: Settings, tag: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn update_tag_id(s: Settings, tag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let id = update_run(s,["image","ls","--quiet","--no-trunc",tag.clone()],15)?
     id.trim().clone()
 }

@@ -1,0 +1,103 @@
+namespace hemodock
+
+// TransferIO.meta returns permission bits and facts from one fstat, not admission.
+const X_DIR: i32 = 512
+const X_FILE: i32 = 1024
+const X_OWNER: i32 = 2048
+const X_ONE_LINK: i32 = 4096
+const X_SHARED_WRITE: i32 = 18
+
+priv fn transfer_leaf(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/")
+}
+
+priv fn transfer_checked(fd: i32, required: i32, forbidden: i32 = 0) -> i32 needs { TransferIO } {
+    if fd < 0 { return -1 }
+    let meta = TransferIO.meta(fd)
+    if meta >= 0 && (meta & required) == required && (meta & forbidden) == 0 { return fd }
+    TransferIO.close(fd)
+    -1
+}
+
+priv fn transfer_dir(path: str) -> i32 needs { TransferIO } {
+    transfer_checked(TransferIO.dir(std.bytes.of_str(path)),X_DIR | X_OWNER,X_SHARED_WRITE)
+}
+
+priv fn transfer_subdir(dir: i32, name: str, create: bool, private_dir: bool = true) -> i32 needs { TransferIO } {
+    if dir < 0 || !transfer_leaf(name) { return -1 }
+    let leaf = std.bytes.of_str(name)
+    if create && TransferIO.mkdir(dir,leaf) < 0 { return -1 }
+    let fd = TransferIO.open(dir,leaf,1)
+    if !private_dir { return fd }
+    transfer_checked(fd,X_DIR | X_OWNER,X_SHARED_WRITE)
+}
+
+priv fn transfer_regular(dir: i32, name: str) -> i32 needs { TransferIO } {
+    if dir < 0 || !transfer_leaf(name) { return -1 }
+    transfer_checked(TransferIO.open(dir,std.bytes.of_str(name),0),X_FILE | X_OWNER | X_ONE_LINK)
+}
+
+priv fn transfer_local(path: str, mode: i32) -> i32 needs { TransferIO } {
+    transfer_checked(TransferIO.open(TransferIO.cwd(),std.bytes.of_str(path),mode),if mode == 0 { X_FILE } else { X_DIR })
+}
+
+priv fn transfer_temp(dir: i32) -> i32 needs { TransferIO } {
+    let fd = TransferIO.temp(dir)
+    if fd < 0 { return -1 }
+    if TransferIO.private_mode(fd) == 0 { return fd }
+    TransferIO.close(fd)
+    -1
+}
+
+// Only complete, synced anonymous files may acquire a name. Never overwrite.
+priv fn transfer_publish(file: i32, dir: i32, name: str) -> i32 needs { TransferIO } {
+    if !transfer_leaf(name) || TransferIO.sync(file) != 0 { return -1 }
+    let linked = TransferIO.link(file,dir,std.bytes.of_str(name))
+    if linked != 0 { return linked }
+    TransferIO.sync(dir)
+}
+
+priv fn transfer_adopt(fd: i32, parent: i32) -> bool needs { TransferIO } {
+    // Arm the death signal before checking parent identity to cover either ordering.
+    fd >= 3 && TransferIO.pdeath() == 0 && TransferIO.ppid() == parent &&
+        TransferIO.cloexec(fd) == 0 && TransferIO.block(fd) == 0 &&
+        TransferIO.timeout(fd,0,30) == 0 && TransferIO.timeout(fd,1,30) == 0
+}
+
+// One exact gzip member; the short-read loop never moves the archive's file position.
+// -2 distinguishes the expansion budget from malformed/truncated input (-1).
+priv fn transfer_inflated(file: i32, offset: u64, length: u64, limit: u64) -> i64 needs { TransferIO } {
+    let ctx = TransferIO.zopen()
+    if ctx == 0 { return -1 }
+    defer TransferIO.zclose(ctx)
+    let buf: [u8;32768] = [0;32768]
+    let left = length
+    let off = offset
+    let used: u64 = 0
+    let got: u64 = 0
+    let expanded: u64 = 0
+    while true {
+        if used == got && left > 0 {
+            let n = TransferIO.at(file,off,mut buf[0..std.num.min(left,32768)])
+            if n <= 0 { return -1 }
+            got = n.to_u64()
+            left -= got
+            off += got
+            used = 0
+        }
+        let step = TransferIO.zstep(ctx,buf[used..got])
+        if step < 0 { return -1 }
+        let took = (step % 65536).to_u64()
+        let made = ((step / 65536) % 65536).to_u64()
+        if made > limit - expanded { return -2 }
+        expanded += made
+        used += took
+        let status = step / 4294967296
+        if status == 1 {
+            if left == 0 && used == got { return expanded.to_i64() }
+            return -1
+        }
+        if status != 0 || (took == 0 && made == 0) { return -1 }
+    }
+    -1
+}

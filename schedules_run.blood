@@ -1,14 +1,14 @@
 namespace hemodock
 
-priv fn timed_step(s: Settings, x: TimedStep) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+priv fn timed_step(s: Settings, x: TimedStep) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Problem } {
     if x.action == "wait" { std.sys.Clock.sleep(std.time.Duration { ns: x.seconds.to_i64()*1000000000 }); return }
-    if is_action(x.action,x.stack) { perform(s.socket,x.action,x.stack,x.target)?; return }
+    if is_action(x.action,x.stack) { perform(s.state,s.socket,x.action,x.stack,x.target)?; return }
     let bad = Problem { message: "Step failed. Check the command and target." }
     let cmd = if x.action == "exec" {
         let id = resolve(records(s.socket)?,x.target)?
         let args: Vec<str> = ["exec","--",id]
         for arg in x.args { args.push(arg.clone()) }
-        command("docker",args,s.socket,1800000000000,"")
+        docker_command(s.state,s.socket,args,1800000000000)?
     } else {
         let args: Vec<str> = ["--socket",s.socket.clone(),"--state",s.state.clone()]
         if x.action == "backup" { args.push("volume"); args.push("backup"); args.push(x.target.clone()) }
@@ -74,7 +74,7 @@ priv fn command_schedules(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sy
     let reply = timed_job(mut server,plans[timed_at(plans,s.rest[1])?],"terminal")?
     if reply.status != "202 Accepted" { fail Problem { message: "Run refused." } }
     let spec = server.wants[0].clone()
-    let output = try automation_pipe(task_command(spec)?,spec.input)
+    let output = try automation_pipe(task_command(s.state,spec)?,spec.input)
     if output is .Ok(text) { emit(clean(text,true)); return }
     let _ = try complete(s.state,spec.env[0][16..],false,0)
     fail Problem { message: "Schedule failed. Check recent runs." }

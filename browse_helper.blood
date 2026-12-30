@@ -1,0 +1,5 @@
+namespace hemodock
+
+const BROWSE_IMAGE: str = "hemodock-helper:1"
+const BROWSE_ENTRY: str = "/usr/local/bin/hd-browse"
+const BROWSE_WORKDIR: str = "--workdir=/data"

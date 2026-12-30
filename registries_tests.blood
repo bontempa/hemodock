@@ -1,0 +1,72 @@
+namespace hemodock
+
+test "image comparison recognizes both verified identities but not a different tag" {
+    let archive = ImageIdentities { descriptors:Map.new(), configs:Map.new() }
+    archive.descriptors.insert("repo:tag","verified-manifest")
+    archive.configs.insert("repo:tag","verified-config")
+    let before: Map<str,str> = Map.new()
+    before.insert("repo:tag","verified-config")
+    assert image_comparable(before,archive).lookup_str("repo:tag") == .Some("verified-config")
+    before.insert("repo:tag","verified-manifest")
+    assert image_comparable(before,archive).lookup_str("repo:tag") == .Some("verified-manifest")
+    before.insert("repo:tag","different-engine-id")
+    assert image_comparable(before,archive).lookup_str("repo:tag") == .Some("verified-manifest")
+}
+
+test "only a completed image check reclassifies an upload" {
+    assert image_check_done("image-import",true,IMAGE_REVIEWED)
+    assert !image_check_done("image-import",false,IMAGE_REVIEWED)
+    assert !image_check_done("image-import",true,"")
+    assert !image_check_done("image-import",true,"$IMAGE_REVIEWED extra")
+    assert !image_check_done("volume-backup",true,IMAGE_REVIEWED)
+}
+
+test "image confirmation binds bytes, target, tags and both image identities" {
+    let before: Map<str,str> = Map.new()
+    let tags: Map<str,str> = Map.new()
+    before.insert("app:one","old")
+    tags.insert("app:one","incoming")
+    let p = image_review(before,tags,"archive","local","")
+    assert p.moves.len() == 1 && p.moves[0].old == "old" && p.moves[0].incoming == "incoming"
+    assert p.confirmation == image_review(before,tags,"archive","local",p.confirmation).confirmation
+    assert p.confirmation != image_review(before,tags,"changed","local","").confirmation
+    assert p.confirmation != image_review(before,tags,"archive","other","").confirmation
+    before.insert("app:one","changed")
+    assert p.confirmation != image_review(before,tags,"archive","local","").confirmation
+    before.insert("app:one","old")
+    tags.insert("app:one","changed")
+    assert p.confirmation != image_review(before,tags,"archive","local","").confirmation
+    tags.insert("app:one","incoming")
+    tags.insert("app:two","another")
+    assert p.confirmation != image_review(before,tags,"archive","local","").confirmation
+}
+
+test "registry addresses are hosts, not arbitrary URLs or CLI options" {
+    for address in ["docker.io","index.docker.io",HUB_AUTH,"https://registry-1.docker.io/"] {
+        assert registry_key(registry_address(address)) == HUB_AUTH
+    }
+    assert registry_address("HTTPS://GHCR.IO/") == "ghcr.io"
+    for host in ["lscr.io","quay.io","localhost:5000","127.0.0.1:12345"] { assert registry_address(host) == host }
+    for host in ["","http://registry","registry:0","host:65536","--help","r@host","host/path","a..b","a:b:c","a b"] { assert registry_address(host).is_empty() }
+    assert !registry_password("line\nbreak")
+    assert !registry_user("user:pass")
+}
+
+test "file credential parsing splits only the first colon" {
+    let entries: Map<str,str> = Map.new()
+    let encoded = std.enc.base64_str(std.bytes.of_str("name:key:part"),.Standard)
+    entries.insert("host","{\"auth\":\"$encoded\"}")
+    let pair = registry_pair(entries,"host")?
+    assert pair[0] == "name" && pair[1] == "key:part"
+}
+
+test "tar sizes and canonical image tags" {
+    assert image_octal(std.bytes.of_str("0001000 "))? == 512
+    assert !(try image_octal(std.bytes.of_str("-1"))).is_ok()
+    assert !(try image_octal(std.bytes.of_str("008"))).is_ok()
+    assert image_tag("postgres:18")? == "docker.io/library/postgres:18"
+    assert image_tag("docker.io/postgres:18")? == image_tag("postgres:18")?
+    assert image_tag("127.0.0.1:5000/repo:tag")? == "127.0.0.1:5000/repo:tag"
+    assert !(try image_tag("../escape:latest")).is_ok()
+    assert image_step("abc123abc123: Pushed private output",false) == "abc123abc123: Pushed\n"
+}

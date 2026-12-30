@@ -1,0 +1,360 @@
+/// Headers stay in the server. A short-lived copy of this binary owns each admitted
+/// socket, so neither back-pressure nor file I/O can stall another connection.
+namespace hemodock
+
+pub extern service TransferIO {
+    fn lock(fd: i32) -> i32 = "hd_x_lock";
+    fn pipe(input: i32, args: [u8], env: [u8]) -> i64 = "hd_x_pipe";
+    fn poll(fd: i32, ms: i32) -> i32 = "hd_x_poll";
+    fn wait(pid: i32, block: i32) -> i32 = "hd_x_wait";
+    fn kill(pid: i32) -> i32 = "hd_x_kill";
+    fn rewind(fd: i32) -> i32 = "hd_x_rewind";
+    fn peek(fd: i32, mut buf: [u8]) -> i32 = "hd_x_peek";
+    fn copy(fd: i32) -> i32 = "hd_x_copy";
+    fn inherit(fd: i32) -> i32 = "hd_x_inherit";
+    fn close(fd: i32) = "hd_x_close";
+    fn parent() -> i32 = "hd_x_parent";
+    fn ppid() -> i32 = "hd_x_ppid";
+    fn pdeath() -> i32 = "hd_x_pdeath";
+    fn cloexec(fd: i32) -> i32 = "hd_x_cloexec";
+    fn block(fd: i32) -> i32 = "hd_x_block";
+    fn timeout(fd: i32, send: i32, idle: i32) -> i32 = "hd_x_timeout";
+    fn read(fd: i32, mut buf: [u8]) -> i32 = "hd_x_read";
+    fn write(fd: i32, buf: [u8]) -> i32 = "hd_x_write";
+    fn dir(path: [u8]) -> i32 = "hd_x_dir";
+    fn mkdir(dir: i32, name: [u8]) -> i32 = "hd_x_mkdir";
+    fn space(dir: i32, available: i32) -> u64 = "hd_x_space";
+    fn temp(dir: i32) -> i32 = "hd_x_temp";
+    fn private_mode(fd: i32) -> i32 = "hd_x_private";
+    fn sync(fd: i32) -> i32 = "hd_x_sync";
+    fn link(fd: i32, dir: i32, name: [u8]) -> i32 = "hd_x_link";
+    fn open(dir: i32, name: [u8], mode: i32) -> i32 = "hd_x_open";
+    fn meta(fd: i32) -> i32 = "hd_x_meta";
+    fn cwd() -> i32 = "hd_x_cwd";
+    fn size(fd: i32) -> i64 = "hd_x_size";
+    fn at(fd: i32, off: u64, mut buf: [u8]) -> i32 = "hd_x_at";
+    fn zopen() -> u64 = "hd_x_zopen";
+    fn zclose(handle: u64) = "hd_x_zclose";
+    fn zstep(handle: u64, input: [u8]) -> i64 = "hd_x_zstep";
+}
+
+pub struct Transfer {
+    pub who: str
+    pub server: str
+    pub kind: str
+    pub key: str
+    pub length: u64
+}
+
+priv fn transfer_path(path: str) -> bool { path == "/api/transfer/volume-backup" || path == "/api/transfer/image" || path == "/api/transfer/browse" }
+
+priv fn upload_size(text: str) -> Option<u64> {
+    let lower = std.text.lower(text)
+    let scale: u64 = 1
+    let digits = lower.clone()
+    for unit in ["k","m","g","t"] {
+        scale *= 1024
+        for suffix in [unit.clone(),"${unit}b","${unit}ib"] {
+            if lower.ends_with(suffix) {
+                digits = lower[0..lower.len()-suffix.len()].trim().clone()
+                let n = number(digits)
+                if n == 0 || n > 9223372036854775807 / scale { return .None }
+                return .Some(n*scale)
+            }
+        }
+    }
+    let n = number(digits)
+    if n == 0 || n > 9223372036854775807 { return .None }
+    .Some(n)
+}
+
+priv fn room(total: u64, free: u64, held: u64, length: u64) -> bool {
+    let floor = std.num.min(1073741824,total/20)
+    total > 0 && free >= floor && free-floor >= held && free-floor-held >= length
+}
+
+priv fn attachment_name(name: str) -> str {
+    if valid_name(name,false) && !name.contains("..") { name.clone() } else { "download.bin" }
+}
+
+/// Peek to delimit the header even when its last CRLF straddles two reads. Never
+/// consume a body byte until its route and permissions are known.
+priv fn read_limit(fd: i32, prior: [u8]) -> u64 needs { TransferIO } {
+    if header_end(prior).is_some() { return HEAD_LIMIT + BODY_LIMIT - prior.len() }
+    let buf: [u8; 8192] = [0; 8192]
+    let got = TransferIO.peek(fd,mut buf)
+    if got <= 0 { return 1 }
+    let tail = std.num.min(3,prior.len())
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(prior[prior.len()-tail..])
+    b.push_bytes(buf[0..got.to_u64()])
+    std.num.min(HEAD_LIMIT-prior.len(),(header_end(b.view_of()) ?? b.len())-tail)
+}
+
+priv fn transfer_inherit(fd: i32) -> bool needs { TransferIO } { TransferIO.inherit(fd) == 0 }
+priv fn transfer_close(fd: i32) needs { TransferIO } { if fd >= 0 { TransferIO.close(fd) } }
+
+priv fn transfer_done(mut s: Server, spec: TaskSpec) {
+    for i in 0..s.transfers.len() {
+        if s.transfers[i].kind == spec.kind && s.transfers[i].key == spec.key { let _ = s.transfers.try_remove(i); return }
+    }
+}
+
+priv fn transfer_error() -> Problem { Problem { message: "Transfer failed." } }
+
+priv fn route_transfer(mut s: Server, req: Request) -> Reply needs { TransferIO, std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    if req.path == "/api/transfer/image" {
+        for key in req.query.keys() {
+            if key != "server" && key != (if req.post { "replace" } else { "ref" }) { return refuse(400,"Unexpected image option.") }
+        }
+        if req.post {
+            let option = req.query.lookup_str("replace") ?? ""
+            if req.query.contains_str("replace") && !is_container_id(option) { return refuse(400,"Review the image archive before confirming replacement.") }
+            return transfer_start(mut s,req,"image-import","archive")?
+        }
+        let image = req.query.lookup_str("ref") ?? ""
+        if !image_ref(image) { return refuse(400,"Choose an image to download.") }
+        return transfer_start(mut s,req,"image-export",image)?
+    }
+    if req.path == "/api/transfer/browse" { return browse_transfer(mut s,req)? }
+    if !req.server.is_empty() { return refuse(409,"Volume backups are local only.") }
+    let name = req.query.lookup_str("file") ?? ""
+    if !archive_name(name) || req.query.len() != 1 { return refuse(400,"Invalid archive name.") }
+    transfer_start(mut s,req,"volume-backup",name)?
+}
+
+/// Call only after the area has authorized this method and validated its target.
+priv fn transfer_start(mut s: Server, req: Request, kind: str, name: str) -> Reply needs { TransferIO, std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if req.post {
+        if req.length == 0 { return refuse(400,"A positive Content-Length is required.") }
+        if req.length > s.settings.upload_limit { return refuse(413,"Upload too large.") }
+    } else if req.length != 0 { return refuse(400,"Unexpected request body.") }
+    let active: u64 = 0
+    let held: u64 = 0
+    for t in s.transfers {
+        if t.who == req.who.name { return refuse(429,"Finish your other transfer first.") }
+        if t.server == req.server { active += 1 }
+        held += t.length
+    }
+    if active >= 2 { return refuse(429,"Two transfers are already running.") }
+    let fd = TransferIO.copy(req.client_fd)
+    if fd < 0 { fail transfer_error() }
+    let parent = TransferIO.parent()
+    let expect = std.text.lower(req.headers.lookup_str("expect") ?? "") == "100-continue"
+    let args: Vec<str> = ["transfer",kind.clone(),name.clone(),"${req.length}","$held",if expect { "continue" } else { "plain" }]
+    let target = name.clone()
+    if kind == "browse" {
+        let q = browse_query(req)
+        args.push(std.json.encode(q))
+        target = browse_label(q)
+    }
+    if req.post {
+        if kind == "image-import" && req.query.contains_str("replace") { args.push(req.query.lookup_str("replace") ?? "") }
+        // The worker must durably admit the upload before reading the body;
+        // an fsync here would stall every socket in the HTTP poll loop.
+        let reply = start_job(mut s,JobSpec { kind: kind.clone(), target, action: "upload", args: args.clone(), server: req.server.clone(), by: req.who.name.clone(), peer: req.peer.clone() },true) catch {
+            Problem { code,message } => { transfer_close(fd); return refuse(code,message) }
+        }
+        if reply.status != "202 Accepted" { transfer_close(fd); return reply }
+    } else {
+        let command_args: Vec<str> = ["--state",s.settings.state.clone(),"--socket",socket_for(s,req) catch {
+            Problem { code,message } => { transfer_close(fd); return refuse(code,message) }
+        }]
+        for arg in args { command_args.push(arg.clone()) }
+        want(mut s,TaskSpec { kind: "transfer", key: req.who.name.clone(), args: command_args, seconds: 0, env: ["HEMODOCK_REMOTE=${req.server}"] })
+    }
+    let i = s.wants.len()-1
+    s.wants[i].handoff = fd
+    s.wants[i].env.push("HEMODOCK_TRANSFER=$parent:$fd")
+    s.transfers.push(Transfer { who: req.who.name.clone(), server: req.server.clone(), kind: s.wants[i].kind.clone(), key: s.wants[i].key.clone(), length: req.length })
+    Reply { handed: true, body: "" }
+}
+
+priv fn transfer_write(fd: i32, data: [u8]) needs { TransferIO } fails { Problem } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = TransferIO.write(fd,data[off..])
+        if n <= 0 { fail transfer_error() }
+        off += n.to_u64()
+    }
+}
+
+priv fn transfer_upload(fd: i32, file: i32, length: u64, expect: bool) needs { TransferIO } fails { Problem } {
+    let bad = Problem { code: 400, message: "Incomplete or incorrect upload length." }
+    if expect { transfer_write(fd,std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
+    let left = length
+    let buf: [u8; 65536] = [0; 65536]
+    while left > 0 {
+        let n = TransferIO.read(fd,mut buf)
+        if n <= 0 || n.to_u64() > left { fail bad }
+        transfer_write(file,buf[0..n.to_u64()])?
+        left -= n.to_u64()
+    }
+    if TransferIO.peek(fd,mut buf) > 0 { fail bad }
+}
+
+priv fn transfer_head(fd: i32, name: str, length: Option<u64>) needs { TransferIO } fails { Problem } {
+    let r = Reply { kind: "application/octet-stream", download: attachment_name(name), file_length: length, chunked: !length.is_some(), body: "" }
+    transfer_write(fd,reply_bytes(r).view_of())?
+}
+
+/// An unknown-length source must call transfer_finish only after a successful child exit.
+priv fn transfer_chunk(fd: i32, data: [u8]) needs { TransferIO } fails { Problem } {
+    if data.len() == 0 { return }
+    let size = data.len()
+    let hex = "0123456789abcdef"
+    let line = ""
+    while size > 0 {
+        let digit = size%16
+        line = "${hex[digit..digit+1]}$line"
+        size /= 16
+    }
+    transfer_write(fd,std.bytes.of_str("$line\r\n"))?
+    transfer_write(fd,data)?
+    transfer_write(fd,std.bytes.of_str("\r\n"))?
+}
+
+priv fn transfer_finish(fd: i32) needs { TransferIO } fails { Problem } {
+    transfer_write(fd,std.bytes.of_str("0\r\n\r\n"))?
+}
+
+priv fn transfer_download(fd: i32, file: i32, name: str, mut started: bool) needs { TransferIO } fails { Problem } {
+    let size = TransferIO.size(file)
+    if size < 0 { fail transfer_error() }
+    started = true
+    let left = size.to_u64()
+    transfer_head(fd,name,.Some(left))?
+    let buf: [u8; 65536] = [0; 65536]
+    while left > 0 {
+        let n = TransferIO.read(file,mut buf)
+        if n <= 0 || n.to_u64() > left { fail transfer_error() }
+        transfer_write(fd,buf[0..n.to_u64()])?
+        left -= n.to_u64()
+    }
+}
+
+priv fn transfer_archive(s: Settings, fd: i32, mut started: bool) needs { TransferIO } fails { Problem } {
+    let length = number(s.rest[2])
+    let root = transfer_dir(s.state)
+    if root < 0 { fail Problem { code: 404, message: "Backup folder unavailable." } }
+    defer TransferIO.close(root)
+    if length == 0 {
+        let backups = transfer_subdir(root,"backups",false,false)
+        defer TransferIO.close(backups)
+        let dir = transfer_subdir(backups,"volumes",false)
+        defer TransferIO.close(dir)
+        let file = transfer_regular(dir,s.rest[1])
+        if file < 0 { fail Problem { code: 404, message: "Backup not found." } }
+        defer TransferIO.close(file)
+        transfer_download(fd,file,s.rest[1],mut started)?
+        return
+    }
+    let temp = transfer_subdir(root,"transfer",true)
+    if temp < 0 { fail transfer_error() }
+    defer TransferIO.close(temp)
+    if !room(TransferIO.space(temp,0),TransferIO.space(temp,1),number(s.rest[3]),length) {
+        fail Problem { code: 507, message: "Not enough free space." }
+    }
+    let backups = transfer_subdir(root,"backups",true)
+    defer TransferIO.close(backups)
+    let dir = transfer_subdir(backups,"volumes",true)
+    if dir < 0 { fail transfer_error() }
+    defer TransferIO.close(dir)
+    let file = transfer_temp(temp)
+    if file < 0 { fail transfer_error() }
+    defer TransferIO.close(file)
+    transfer_upload(fd,file,length,s.rest[4] == "continue")?
+    let result = transfer_publish(file,dir,s.rest[1])
+    if result == 1 { fail Problem { code: 409, message: "That backup already exists." } }
+    if result != 0 { fail transfer_error() }
+}
+
+// Fixed child receipt: archive contents and the review token only go to the client.
+const IMAGE_REVIEWED: str = "Archive checked. No images imported.\n"
+const IMAGE_UNCERTAIN: str = "Image import outcome uncertain. Check Images and reconcile the action history before retrying."
+
+priv fn image_check_done(kind: str, ok: bool, output: str) -> bool {
+    ok && kind == "image-import" && output == IMAGE_REVIEWED
+}
+
+priv fn transfer_reserve(s: Settings) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Journal } fails { Problem } {
+    let ticket = std.sys.Env.var_non_empty("HEMODOCK_TICKET") ?? fail transfer_error()
+    let kind = s.rest[0].clone()
+    let target = if kind == "browse" {
+        let q = std.json.decode<Browse>(s.rest[5]) ?? fail browse_bad()
+        if q.target != s.rest[1] { fail browse_bad() }
+        browse_validate("put",q)?
+        browse_label(q)
+    } else if (kind == "volume-backup" && archive_name(s.rest[1])) || (kind == "image-import" && s.rest[1] == "archive") { s.rest[1].clone() }
+    else { fail transfer_error() }
+    let remote = !(std.sys.Env.var("HEMODOCK_REMOTE") ?? "").is_empty()
+    reserve(s.state,ticket,attempt("upload",if remote { remote_kind(kind) } else { kind.clone() },target,"web"),false)?
+    ticket
+}
+
+priv fn transfer_worker(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, Journal } fails { Problem } {
+    let bad = transfer_error()
+    let pair = (std.sys.Env.var("HEMODOCK_TRANSFER") ?? fail bad).split(":")
+    if pair.len() != 2 || (s.rest.len() != 5 && s.rest.len() != 6) { fail bad }
+    let choice = ""
+    if s.rest[0] == "browse" {
+        if s.rest.len() != 6 { fail bad }
+    } else if s.rest.len() == 6 {
+        if s.rest[0] != "image-import" || !is_container_id(s.rest[5]) { fail bad }
+        choice = s.rest[5].clone()
+    }
+    let parent = std.num.parse_i32(pair[0]) ?? fail bad
+    let fd = std.num.parse_i32(pair[1]) ?? fail bad
+    if !transfer_adopt(fd,parent) { fail bad }
+    defer TransferIO.close(fd)
+    let started = false
+    let ticket = ""
+    let result = try {
+        if number(s.rest[2]) > 0 { ticket = transfer_reserve(s)? }
+        if s.rest[0]=="browse" { browse_socket(s,fd,mut started)? }
+        else if s.rest[0] == "image-export" && number(s.rest[2]) == 0 && image_ref(s.rest[1]) {
+            image_save(s,[s.rest[1].clone()],fd,true,mut started)?
+        } else if s.rest[0] == "image-import" && number(s.rest[2]) > 0 && s.rest[1] == "archive" {
+            let turn = begin_turn(s.state,"image-import",s.rest[1],"upload")?
+            let review = ""
+            let loaded = false
+            let saved = try image_receive(s,fd,number(s.rest[2]),number(s.rest[3]),s.rest[4] == "continue",true,choice,mut review,mut loaded)
+            let checked = !review.is_empty()
+            // Delivery is not the outcome of Docker's action. Close history
+            // first, and retain the claim if a completed load cannot be verified.
+            let settled = if loaded && !saved.is_ok() { Journal.release(turn.lease); false }
+                          else { (try end_turn(s.state,turn,saved.is_ok() || checked,checked)).is_ok() }
+            if !settled {
+                emit("$IMAGE_UNCERTAIN\n")
+                started = true
+                let body = "{\"outcome\":\"uncertain\",\"error\":${std.json.encode(IMAGE_UNCERTAIN)}}"
+                let _ = try transfer_write(fd,reply_bytes(Reply { status:"503 Service Unavailable",body }).view_of())
+                fail transfer_error()
+            }
+            if checked { emit(IMAGE_REVIEWED) }
+            let reply = if checked { Reply { status:"409 Conflict",body:review } } else {
+                let .Ok(body) = saved else { if saved is .Err(e) { fail e.clone() }; fail transfer_error() }
+                Reply { body:body.clone() }
+            }
+            started = true
+            // A disconnected client is not a failed import or a retry signal.
+            let _ = try transfer_write(fd,reply_bytes(reply).view_of())
+        } else if s.rest[0] != "volume-backup" || !archive_name(s.rest[1]) { fail transfer_error() }
+        else if number(s.rest[2]) > 0 {
+            let turn = begin_turn(s.state,"volume-backup",s.rest[1],"upload")?
+            let saved = try transfer_archive(s,fd,mut started)
+            end_turn(s.state,turn,saved.is_ok())?
+            if saved is .Err(e) { fail e.clone() }
+            started = true
+            transfer_write(fd,reply_bytes(Reply { body: "{}" }).view_of())?
+        } else { transfer_archive(s,fd,mut started)? }
+    }
+    if result is .Err(e) {
+        // After headers, never append a second response or a chunk terminator.
+        if !started { let _ = try transfer_write(fd,reply_bytes(refuse(e.code,e.message)).view_of()) }
+        // Close a handled pre-claim failure, never a claimed/uncertain action.
+        if !ticket.is_empty() { let _ = try complete(s.state,ticket,false,0) }
+        fail bad
+    }
+}

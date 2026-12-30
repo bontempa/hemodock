@@ -1,0 +1,178 @@
+namespace hemodock
+
+@derive(std.Json)
+pub struct Browse {
+    pub target: str
+    pub path: str
+    pub version: str = ""
+    pub dest: str = ""
+    pub confirm: str = ""
+    pub page: u64 = 0
+    pub lease: str = ""
+}
+
+priv fn browse_bad() -> Problem { Problem { code:400,message:"Invalid browser target, path or version." } }
+priv fn browse_conflict(reason: str) -> Problem { Problem { code:409,message: reason.clone() } }
+priv fn browse_id(path: str) -> str { std.enc.base64_str(std.bytes.of_str(path),.Standard) }
+
+priv fn browse_bytes(id: str) -> Vec<u8> fails { Problem } {
+    let bad = browse_bad()
+    if id.len() > 5464 { fail bad }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(id),.Standard) ?? fail bad
+    if raw.len() == 0 || raw.len() > 4095 || raw[0] != '/' { fail bad }
+    if raw.len() == 1 { return raw }
+    let start:u64 = 1
+    for i in 1..raw.len()+1 {
+        if i < raw.len() && raw[i] == 0 { fail bad }
+        if i == raw.len() || raw[i] == '/' {
+            if i == start || i-start > 255 || (raw[start] == '.' && (i-start == 1 || (i-start == 2 && raw[start+1] == '.'))) { fail bad }
+            start = i+1
+        }
+    }
+    raw
+}
+
+priv fn browse_validate(op: str, q: Browse) fails { Problem } {
+    let bad = browse_bad()
+    let parts = q.target.split(":")
+    if parts.len()!=2 || (parts[0]!="volume" && parts[0]!="container") || !valid_name(parts[1],false) { fail bad }
+    let raw = browse_bytes(q.path)?
+    if raw.len()==1 && op!="ls" && op!="get" && op!="close" { fail bad }
+    if op=="mv" { let _ = browse_bytes(q.dest)? } else if !q.dest.is_empty() { fail bad }
+    if !q.version.is_empty() && !is_container_id(q.version) { fail bad }
+    if !q.lease.is_empty() && !is_container_id(q.lease) { fail bad }
+    if q.page>1000000 || (!q.confirm.is_empty() && q.confirm!="delete") { fail bad }
+    let allowed:Vec<str> = ["ls","cat","get","put","mkdir","mv","count","rm","close"]
+    if !allowed.contains(op) { fail bad }
+}
+
+priv fn browse_label(q: Browse) -> str {
+    let raw = browse_bytes(q.path) ?? return q.target.clone()
+    let label = "${q.target}:${clean(std.text.from_utf8_lossy(raw),false)}"
+    if valid_target(label) { return label }
+    "${q.target}:path-${file_digest(q.path)}"
+}
+
+priv fn browse_query(req: Request) -> Browse {
+    Browse { target:req.query.lookup_str("target") ?? "", path:req.query.lookup_str("id") ?? "", version:req.query.lookup_str("version") ?? "", page:number(req.query.lookup_str("page") ?? "0") }
+}
+
+priv fn browse_write(op: str) -> bool { op=="put" || op=="mkdir" || op=="mv" || op=="rm" }
+
+priv fn route_browse(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    if parts.len()!=4 { return refuse(404,"not found") }
+    let op = parts[3].clone()
+    if op=="get" || req.post!=(browse_write(op) || op=="close") { return refuse(405,"method not allowed") }
+    let q = if req.post { std.json.decode<Browse>(body)? } else { browse_query(req) }
+    q.lease = ""
+    browse_validate(op,q)?
+    if op=="close" { browse_leave(mut s,req.server,q.target); return Reply { body:"{}" } }
+    if browse_write(op) {
+        if (op=="mv" || op=="rm") && q.version.is_empty() { fail browse_bad() }
+        return start_job(mut s,JobSpec { kind:"browse",target:browse_label(q),action:op.clone(),args:["browse","apply",op,std.json.encode(q)],server:req.server.clone(),by:req.who.name.clone(),peer:req.peer.clone() })?
+    }
+    q.lease = browse_lease(mut s,req,q)?
+    park_read(mut s,req,"browse",op,std.json.encode(q),"",.None)?
+}
+
+priv fn browse_transfer(mut s: Server, req: Request) -> Reply needs { TransferIO, std.sys.Clock, std.sys.Fs, std.sys.Random, Journal } fails { Problem } {
+    if gate(s,req,MANAGE) is .Some(no) { return no.clone() }
+    let q = browse_query(req)
+    browse_validate(if req.post { "put" } else { "get" },q)?
+    for key in req.query.keys() {
+        if key!="target" && key!="server" && key!="id" && key!="version" { fail browse_bad() }
+    }
+    transfer_start(mut s,req,"browse",q.target)?
+}
+
+priv fn browse_read(s: Settings, op: str, value: str) -> ReadResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO } fails { Problem } {
+    let q = std.json.decode<Browse>(value) ?? fail browse_bad()
+    if op!="ls" && op!="cat" && op!="count" { fail browse_bad() }
+    let started = false
+    ReadResult { body:browse_run(s,op,q,-1,0,-1,mut started)? }
+}
+
+priv fn browse_change(s: Settings, op: str, q: Browse, file: i32, length: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO, Journal } fails { Problem } {
+    if !browse_write(op) { fail browse_bad() }
+    browse_validate(op,q)?
+    let action = if file>=0 && (std.sys.Env.var("HEMODOCK_TRANSFER") ?? "")!="" { "upload" } else { op.clone() }
+    let kind=if s.server.is_empty() { "browse" } else { "remote-browse" }
+    let turn = begin_turn(s.state,kind,browse_label(q),action)?
+    let started = false
+    let saved = try browse_run(s,op,q,file,length,-1,mut started)
+    end_turn(s.state,turn,saved.is_ok())?
+    if saved is .Err(e) { fail e.clone() }
+}
+
+priv fn browse_temp(s: Settings, length: u64, held: u64) -> i32 needs { TransferIO, std.sys.Fs } fails { Problem } {
+    private_dir(s.state)?
+    let root = transfer_dir(s.state)
+    defer TransferIO.close(root)
+    let dir = transfer_subdir(root,"transfer",true)
+    defer TransferIO.close(dir)
+    if dir<0 || !room(TransferIO.space(dir,0),TransferIO.space(dir,1),held,length) { fail Problem { code:507,message:"Not enough staging space." } }
+    let file = transfer_temp(dir)
+    if file<0 { fail transfer_error() }
+    file
+}
+
+priv fn browse_socket(s: Settings, fd: i32, mut started: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO, Journal } fails { Problem } {
+    let q = std.json.decode<Browse>(s.rest[5]) ?? fail browse_bad()
+    if q.target!=s.rest[1] { fail browse_bad() }
+    let length = number(s.rest[2])
+    if length==0 { let _ = browse_run(s,"get",q,-1,0,fd,mut started)?; return }
+    browse_validate("put",q)?
+    let file = browse_temp(s,length,number(s.rest[3]))?
+    defer TransferIO.close(file)
+    transfer_upload(fd,file,length,s.rest[4]=="continue")?
+    browse_change(s,"put",q,file,length)?
+    started = true
+    transfer_write(fd,reply_bytes(Reply { body:"{}" }).view_of())?
+}
+
+priv fn browse_arg(path: str) -> str {
+    if path.starts_with("id:") { return path[3..].clone() }
+    if path.starts_with("/") { browse_id(path) } else { browse_id("/$path") }
+}
+
+priv fn command_browse(s: Settings) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, TransferIO, Journal, std.sys.Stdio } fails { Problem, Usage, std.json.Bad } {
+    let a = s.rest.clone()
+    let bad = Usage { message:"browse ls|cat|get|put|mkdir|mv|rm volume:NAME|container:NAME PATH ..." }
+    if a.len()==3 && a[0]=="hold" { browse_hold(s,a[1],a[2])?;return }
+    if a.len()==3 && a[0]=="apply" { browse_change(s,a[1],std.json.decode<Browse>(a[2])?,-1,0)?;return }
+    if a.len()<3 || a.len()>5 { fail bad }
+    let op = a[0].clone()
+    let q = Browse { target:a[1].clone(),path:browse_arg(a[2]) }
+    if op=="mv" {
+        if a.len()<4 { fail bad }
+        q.dest=browse_arg(a[3])
+        if a.len()==5 { q.version=a[4].clone() }
+    } else if op=="rm" {
+        for x in a[3..] { if x=="delete" { q.confirm=x.clone() } else { q.version=x.clone() } }
+    } else if a.len()==4 && op=="ls" { q.page=std.num.parse_u64(a[3]) ?? fail bad }
+    else if a.len()==4 && op=="put" { q.version=a[3].clone() }
+    else if a.len()!=3 { fail bad }
+    browse_validate(op,q)?
+    if op=="put" {
+        let file=browse_temp(s,0,0)?
+        defer TransferIO.close(file)
+        let length:u64=0
+        let buf:[u8;65536]=[0;65536]
+        while true {
+            let n=TransferIO.read(0,mut buf)
+            if n<0 { fail transfer_error() }
+            if n==0 { break }
+            length+=n.to_u64()
+            if length>s.upload_limit || !room(TransferIO.space(file,0),TransferIO.space(file,1),0,n.to_u64()) { fail transfer_error() }
+            transfer_write(file,buf[0..n.to_u64()])?
+        }
+        browse_change(s,op,q,file,length)?
+    } else if browse_write(op) { browse_change(s,op,q,-1,0)? }
+    else {
+        let started=false
+        let result=browse_run(s,op,q,-1,0,-1,mut started)?
+        if op=="cat" { emit(std.json.Cursor.new(std.bytes.of_str(result)).field("text")?.as_str()?) }
+        else if op!="get" { emit("$result\n") }
+    }
+}

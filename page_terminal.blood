@@ -1,0 +1,32 @@
+/// Host-independent key encodings for the terminal's DOM key handler.
+namespace hemodock
+
+@derive(std.Json)
+pub struct PageTerminalKeys {
+    pub cursor: Map<str,str>
+    pub sequences: Map<str,str>
+}
+
+priv fn page_terminal_keys() -> PageTerminalKeys {
+    let cursor: Map<str,str> = Map.new()
+    let cursor_names = ["ArrowUp","ArrowDown","ArrowRight","ArrowLeft","Home","End"]
+    let cursor_codes = ["A","B","C","D","H","F"]
+    for i in 0..cursor_names.len() { cursor.insert(cursor_names[i].clone(),cursor_codes[i].clone()) }
+    let sequences: Map<str,str> = Map.new()
+    let escape = std.text.from_utf8_lossy([27u8])
+    sequences.insert("Escape",escape.clone())
+    sequences.insert("Tab","\t")
+    sequences.insert("Backspace",std.text.from_utf8_lossy([127u8]))
+    sequences.insert("Enter","\r")
+    sequences.insert("Delete","${escape}[3~")
+    sequences.insert("PageUp","${escape}[5~")
+    sequences.insert("PageDown","${escape}[6~")
+    sequences.insert("Insert","${escape}[2~")
+    let function_codes = ["OP","OQ","OR","OS","[15~","[17~","[18~","[19~","[20~","[21~","[23~","[24~"]
+    for i in 0..function_codes.len() { sequences.insert("F${i+1}","$escape${function_codes[i]}") }
+    PageTerminalKeys { cursor, sequences }
+}
+
+priv fn page_terminal_key_data() -> str {
+    "<script id=\"dock-terminal-keys\" type=\"application/json\">${std.json.encode(page_terminal_keys())}</script>"
+}

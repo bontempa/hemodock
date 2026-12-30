@@ -5,6 +5,7 @@ const ui = require('./ui.cjs');
 
 ui.run(async ({page, dir, fits, shot}) => {
   const click = name => page.getByRole('button',{name,exact:true}).first().click();
+  const jobDone = label => page.locator('#job.done #result').getByText(label+' · done',{exact:true}).waitFor();
   const child=spawn('python3',['-B',path.join(__dirname,'updates.py'),path.resolve(process.argv[2])],{
     env:{...process.env,HEMODOCK_UPDATES_UI_STATE:path.join(dir,'state'),HEMODOCK_UPDATES_UI_PIPE:'1'},stdio:['pipe','pipe','inherit'],timeout:180000
   });
@@ -50,10 +51,16 @@ ui.run(async ({page, dir, fits, shot}) => {
     await page.fill('[name=timeout]','60');
     await click('Save');
     await page.getByText(/60 s health check/).waitFor();
-    await click('Policy: Off');
-    await page.selectOption('[name=mode]','notify');
-    await click('Save');
+    // The book can show the saved schedule before the job tray sees completion.
+    // The browser correctly rejects a second submission while that job is busy.
+    await jobDone('Schedule update “settings”');
+    const app = page.locator('.u-row').filter({has:page.getByText('hemodock-e2e-updates-app',{exact:true})});
+    await app.getByRole('button',{name:'Policy: Off',exact:true}).click();
+    const policy = page.getByRole('dialog',{name:'Updates for hemodock-e2e-updates',exact:true});
+    await policy.locator('[name=mode]').selectOption('notify');
+    await policy.getByRole('button',{name:'Save',exact:true}).click();
     await page.locator('.u-row').first().getByText('Policy: Notify').waitFor();
+    await jobDone('Policy update “hemodock-e2e-updates”');
     child.stdin.write('interrupt\n');
     await until('INTERRUPTED');
     await click('Resolve interrupted update');

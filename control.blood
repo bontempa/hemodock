@@ -55,6 +55,9 @@ priv fn control_config(socket: str, name: str) -> str needs { std.sys.Unix, std.
 priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
     let action = if parts.len() >= 4 { parts[3].clone() } else { "" }
     if gate(s,req,control_level(action)) is .Some(no) { return no.clone() }
+    if !req.post && action == "gpu" && parts.len() == 4 {
+        return park_read(mut s,req,"gpu","","","",.None)?
+    }
     if !req.post && action == "pending" && parts.len() == 4 {
         return Reply { body:std.json.encode(pending_swaps(s.settings.state,socket_for(s,req)?)?) }
     }
@@ -101,9 +104,9 @@ priv fn route_control(mut s: Server, req: Request, parts: Vec<str>, body: str) -
     park_read(mut s,req,"container",job.target,job.action,"",.Some(job.clone()))?
 }
 
-priv fn docker_quiet(socket: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn docker_quiet(state: str, socket: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let bad = Problem { message:"Docker refused the action. Check the name and whether the resource is in use." }
-    let result = std.sys.Process.run_status(command("docker",args,socket,1800000000000,"")) ?? fail bad
+    let result = std.sys.Process.run_status(docker_command(state,socket,args,1800000000000)?) ?? fail bad
     if result.timed_out || result.status != .Code(0) { fail bad }
 }
 
@@ -114,7 +117,7 @@ priv fn resource_id(rows: Vec<Record>, name: str) -> str needs { std.sys.Env } f
     id
 }
 
-priv fn control_target(s: Settings, a: Vec<str>, name: str, rows: Vec<Record>) needs { std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn control_target(s: Settings, a: Vec<str>, name: str, rows: Vec<Record>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let id = resource_id(rows,name)?
     let action = a[0].clone()
     let args: Vec<str> = ["container",action.clone()]
@@ -126,7 +129,7 @@ priv fn control_target(s: Settings, a: Vec<str>, name: str, rows: Vec<Record>) n
     args.push("--")
     args.push(id)
     if action == "rename" { args.push(a[2].clone()) }
-    docker_quiet(s.socket,args)?
+    docker_quiet(s.state,s.socket,args)?
 }
 
 priv fn control_names(a: Vec<str>) -> Vec<str> {

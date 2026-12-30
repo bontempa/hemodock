@@ -13,6 +13,7 @@ pub struct TaskSpec {
     pub key: str = ""
     /// Empty runs this binary.
     pub program: str = ""
+    pub handoff: i32 = -1
     pub args: Vec<str> = []
     /// Extra `NAME=value` pairs. Put secrets here or in `input`, never in `args`.
     pub env: Vec<str> = []
@@ -29,6 +30,8 @@ pub struct TaskSpec {
     pub ephemeral: bool = false
     /// Docker socket passed to the child as DOCKER_HOST.
     pub socket: str = ""
+    pub server: str = ""
+    pub stack: str = ""
 }
 
 pub linear struct Task {
@@ -121,27 +124,23 @@ priv fn readable_pipes() -> Vec<i32> needs { std.sys.Fs } {
     out
 }
 
-priv fn task_command(spec: TaskSpec) -> std.sys.Command needs { std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn task_command(state: str, spec: TaskSpec) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let bad = Problem { message: "could not start a background task" }
     let program = if spec.program.is_empty() { std.sys.Process.self_path() ?? fail bad } else { spec.program.clone() }
-    let env: Vec<str> = ["COMPOSE_ANSI=never"]
-    if !spec.socket.is_empty() { env.push("DOCKER_HOST=unix://${spec.socket}") }
-    let names: Vec<str> = ["DOCKER_HOST", "DOCKER_CONTEXT", "HEMODOCK_SOURCE", "HEMODOCK_TICKET", "COMPOSE_ANSI"]
-    for pair in spec.env {
-        names.push(pair[0..pair.find("=") ?? pair.len()].clone())
-        env.push(pair.clone())
-    }
-    for (k, v) in std.sys.Env.vars() { if !names.contains(k) { env.push("$k=$v") } }
+    let env = if program == "docker" {
+        docker_env(state,spec.server,spec.socket,spec.stack,spec.env)?
+    } else { child_env(spec.socket,spec.env) }
     std.sys.Command { program, args: spec.args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
 }
 
-priv fn start_task(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>, spec: TaskSpec) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll } fails { Problem } {
+priv fn start_task(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>, spec: TaskSpec) needs { TransferIO, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll } fails { Problem } {
     let bad = Problem { message: "could not start a background task" }
     if tasks.len() >= TASK_LIMIT { fail Problem { message: "too many background tasks" } }
-    let cmd = task_command(spec)?
+    let cmd = task_command(s.settings.state,spec)?
     let piped = spec.interactive || !spec.input.is_empty()
     let options = std.sys.SpawnOptions { stdin: if piped { .Pipe } else { .Null }, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: spec.kind == "job" }
     let before = readable_pipes()
+    if spec.handoff >= 0 && !transfer_inherit(spec.handoff) { fail bad }
     let .Ok(child) = try std.sys.spawn_io(cmd, options) else { fail bad }
     let task = Task { spec: spec.clone(), child: move child, fd: -1, out: std.bytes.Bytes.new(), feed: std.bytes.Bytes.from_vec(std.bytes.of_str(spec.input)), closed: !piped
         until: if spec.seconds == 0 { std.u64.MAX } else { std.sys.Clock.now() + spec.seconds * 1000000000 } }
@@ -159,14 +158,16 @@ priv fn start_task(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>
 }
 
 /// Starts what the areas asked for. A refusal is reported like any other failed task.
-priv fn start_wants(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+priv fn start_wants(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
     let wants = std.mem.replace(mut s.wants, [])
     for spec in wants {
+        defer transfer_close(spec.handoff)
         if (try start_task(mut s, mut poll, mut tasks, spec)) is .Err(e) { finish_task(mut s, spec, -1, e.message) }
     }
 }
 
 priv fn finish_task(mut s: Server, spec: TaskSpec, code: i64, output: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+    if spec.handoff >= 0 { transfer_done(mut s,spec) }
     let id = "${spec.kind}:${spec.key}"
     for i in 0..s.running.len() { if s.running[i] == id { let _ = s.running.try_remove(i); break } }
     if !spec.topic.is_empty() {
@@ -256,6 +257,6 @@ priv fn step_tasks(mut s: Server, mut poll: std.sys.Poller, mut tasks: Vec<Task>
 priv fn close_tasks(move tasks: Vec<Task>) needs { std.sys.Process } {
     for t in move tasks {
         let Task { spec, child, .. } = move t
-        if spec.kind == "job" || spec.topic.starts_with("term-") { detach(.Some(move child)) } else { std.sys.IoChild.abort(move child) }
+        if spec.kind == "job" || (spec.kind == "browse" && spec.interactive) || spec.topic.starts_with("term-") { detach(.Some(move child)) } else { std.sys.IoChild.abort(move child) }
     }
 }

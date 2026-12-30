@@ -64,8 +64,8 @@ priv fn create_container(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys
     let input = resource_input()?
     let body = config_text(std.json.Cursor.new(std.bytes.of_str(input)))?
     let id = new_container(s.socket,s.rest[1],body)?
-    if (try docker_quiet(s.socket,["start","--",id.clone()])) is .Err(e) {
-        docker_quiet(s.socket,["rm","--force","--",id.clone()])?
+    if (try docker_quiet(s.state,s.socket,["start","--",id.clone()])) is .Err(e) {
+        docker_quiet(s.state,s.socket,["rm","--force","--",id.clone()])?
         fail e.clone()
     }
     emit("${s.rest[1]} started: $id\n")

@@ -6,11 +6,7 @@ priv fn is_action(action: str, stack: bool) -> bool {
 }
 
 priv fn command(program: str, args: Vec<str>, socket: str, timeout: u64, ticket: str) -> std.sys.Command needs { std.sys.Env } {
-    let env: Vec<str> = ["DOCKER_HOST=unix://$socket", "COMPOSE_ANSI=never"]
-    if program != "docker" { env.push("HEMODOCK_TICKET=$ticket") }
-    for (k, v) in std.sys.Env.vars() {
-        if k != "DOCKER_HOST" && k != "DOCKER_CONTEXT" && k != "HEMODOCK_SOURCE" && k != "HEMODOCK_TICKET" && k != "COMPOSE_ANSI" { env.push("$k=$v") }
-    }
+    let env = child_env(socket,["HEMODOCK_TICKET=$ticket"])
     std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: timeout }
 }
 
@@ -18,16 +14,27 @@ priv fn emit(text: str) needs { std.sys.Stdio } {
     let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false
 }
 
-priv fn compose(socket: str, args: Vec<str>, until: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn compose(state: str, socket: str, args: Vec<str>, until: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem } {
     let now = std.sys.Clock.now()
     if now >= until { fail Problem { message: "Compose timed out" } }
-    let result = std.sys.Process.run_status(command("docker", args, socket, until-now, "")) ?? fail Problem { message: "could not run docker compose" }
-    emit(clean(result.stdout, true))
+    let before = try variable_read(state)
+    let cmd = docker_command(state,socket,args,until-now)?
+    let result = std.sys.Process.run_status(cmd) ?? fail Problem { message: "could not run docker compose" }
+    let stack = if args.len() >= 3 && args[1] == "-p" { args[2].clone() } else { "" }
+    let server = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+    let text = stack_mask(state,server,stack,registry_output(state,result.stdout))?
+    // Rotation while Compose runs must not expose the value the child received.
+    if before is .Ok(snapshot) {
+        for v in snapshot.items {
+            if v.secret && v.stacks.contains(variable_target(server,stack)) { text = variable_mask(text,v.value) }
+        }
+        emit(clean(text,true))
+    }
     if result.timed_out { fail Problem { message: "Compose timed out" } }
     if result.status != .Code(0) { fail Problem { message: "docker compose failed" } }
 }
 
-priv fn perform(socket: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+priv fn perform(state: str, socket: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Problem } {
     let rows = records(socket)?
     if !stack {
         let id = resolve(rows, name)?
@@ -51,23 +58,28 @@ priv fn perform(socket: str, action: str, stack: bool, name: str) needs { std.sy
                 break
             }
         }
+        variable_check(state,socket,args,true)?
         let pull = args.clone()
         pull.push("pull")
         pull.push("--ignore-buildable")
         emit("Pulling images\n")
-        compose(socket, pull, until)?
+        compose(state,socket, pull, until)?
         emit("Starting containers\n")
         args.push("up")
         args.push("-d")
         args.push("--no-build")
     } else { args.push(action.clone()) }
-    compose(socket, args, until)?
+    if action == "deploy" {
+        let before = variable_read(state)?
+        compose(state,socket,args,until)?
+        variable_record(state,name,before)
+    } else { compose(state,socket,args,until)? }
 }
 
 priv fn take_action(socket: str, state: str, action: str, stack: bool, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, Journal } fails { Problem } {
     let kind = if stack { "stack" } else { "container" }
     let turn = begin_turn(state, kind, name, action)?
-    let result = try perform(socket, action, stack, name)
+    let result = try perform(state,socket, action, stack, name)
     end_turn(state, turn, result.is_ok())?
     if result is .Err(e) { fail e.clone() }
 }

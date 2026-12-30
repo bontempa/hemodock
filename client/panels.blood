@@ -1,0 +1,298 @@
+/// Pure dashboard row, ordering, layout, published-port and app-health decisions.
+namespace hemodock_client
+
+@derive(std.Json)
+struct HistoryRow {
+    pub action: str
+    pub action_case: str
+    pub target: str
+    pub source: str
+    pub source_case: str
+    pub kind: Option<str> = .None
+    pub result: Option<str> = .None
+    pub result_case: str = ""
+    pub seconds: Option<str> = .None
+    pub ok: bool = false
+}
+
+@derive(std.Json)
+struct HistoryPresentation { pub title: str, pub source: str, pub duration: str, pub status: str, pub label: str }
+
+priv fn display_verb(value: str, capitalized: str) -> str {
+    if value == "rm" { "Remove" } else { capitalized.clone() }
+}
+
+priv fn history_row(row: HistoryRow) -> HistoryPresentation {
+    let raw = row.kind ?? ""
+    let kind = if raw.is_empty() { "container" } else { raw.clone() }
+    let skipped = kind.ends_with("-skipped")
+    let base = if skipped { kind[..kind.len()-8].clone() } else { kind.clone() }
+    let noun = std.text.join(base.split("-"), " ")
+    let action = display_verb(row.action, row.action_case)
+    let result = row.result ?? ""
+    let status = if skipped { "skipped" } else if !result.is_empty() { result.clone() } else if row.ok { "ok" } else { "failed" }
+    let label = if skipped { "Skipped" } else if !result.is_empty() { display_verb(result, row.result_case) } else if row.ok { "Done" } else { "Failed" }
+    let duration = match row.seconds { .Some(s) => "$s s", .None => "—" }
+    HistoryPresentation { title: "$action $noun “${row.target}”", source: display_verb(row.source, row.source_case), duration, status, label }
+}
+
+@derive(std.Json)
+struct PortList { pub hostname: str, pub ports: Vec<str>, pub mode: str }
+
+@derive(std.Json)
+struct PublishedPort { pub href: str, pub outer: str, pub binding: str, pub rank: u64 }
+
+@derive(std.Json)
+struct PortLinks { pub items: Vec<PublishedPort>, pub extra: u64 = 0, pub fallback: str = "", pub icon_only: bool = false }
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn address(text: str) -> bool {
+    let bracketed = text.starts_with("[") && text.ends_with("]")
+    let start = if bracketed { 1u64 } else { 0u64 }
+    let end = if bracketed { text.len() - 1 } else { text.len() }
+    if start >= end { return false }
+    for i in start..end {
+        let c = text.byte(i)
+        if !(digit(c) || c == 46 || (bracketed && (c == 58 || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))) { return false }
+    }
+    true
+}
+
+priv fn loopback(host: str) -> bool {
+    host.starts_with("127.") || host == "[::1]" || std.text.ascii_lower_str(host) == "localhost"
+}
+
+priv fn port_binding(binding: str, hostname: str) -> Option<PublishedPort> {
+    if !std.text.ascii_lower_str(binding).ends_with("/tcp") { return .None }
+    let arrow = binding.find("->") ?? return .None
+    let left = binding[..arrow].clone()
+    let colon = 0u64
+    for i in 0..left.len() { if left.byte(i) == 58 { colon = i } }
+    if colon == 0 { return .None }
+    let ip = left[..colon].clone()
+    let outer = left[colon+1..].clone()
+    let inner = binding[arrow+2..binding.len()-4].clone()
+    if !address(ip) || !digits(outer) || !digits(inner) { return .None }
+    let host = if ip == "0.0.0.0" || ip == "[::]" { hostname.clone() } else { move ip }
+    let first = 0u64
+    while first < inner.len() && inner.byte(first) == 48 { first = first + 1 }
+    let service = inner[first..]
+    let other = match service {
+        "21" | "22" | "25" | "53" | "110" | "143" | "465" | "587" | "993" | "995" |
+        "1433" | "1883" | "1900" | "3306" | "5432" | "5672" | "6379" | "27017" => true,
+        _ => false,
+    }
+    let usual = inner == "80" || inner == "443" || inner == "3000" || inner == "5000" ||
+        (inner.len() == 4 && (inner.byte(0) == 56 || inner.byte(0) == 57))
+    let scheme = if outer.ends_with("443") || inner.ends_with("443") { "https" } else { "http" }
+    let href = if other || (loopback(host) && !loopback(hostname)) { "" } else { "$scheme://$host:$outer" }
+    .Some(PublishedPort { href, outer, binding: binding.clone(), rank: if other { 2 } else if usual { 0 } else { 1 } })
+}
+
+priv fn published_ports(ports: Vec<str>, hostname: str) -> Vec<PublishedPort> {
+    let out: Vec<PublishedPort> = []
+    let positions: Map<str,u64> = Map.new()
+    for binding in ports {
+        let port = port_binding(binding, hostname) ?? continue
+        // Suppressed ports still deduplicate on effective host and outer port.
+        let at = binding.find("->") ?? continue
+        let end = at - port.outer.len() - 1
+        let ip = binding[..end]
+        let key = if ip == "0.0.0.0" || ip == "[::]" { "$hostname:${port.outer}" } else { "$ip:${port.outer}" }
+        if positions.lookup_str(key) is .Some(i) { out[i] = move port }
+        else { positions.insert(key, out.len()); out.push(move port) }
+    }
+    std.sort.sort_by_key(mut out, |p: PublishedPort| { p.rank })
+    out
+}
+
+priv fn port_links(d: PortList) -> PortLinks {
+    let all = published_ports(d.ports, d.hostname)
+    if d.mode == "panel" { return PortLinks { items: move all } }
+    if d.mode == "table" {
+        if all.is_empty() {
+            let raw = if d.ports.is_empty() || d.ports[0].is_empty() { "—" } else { d.ports[0].clone() }
+            return PortLinks { items: [], fallback: raw }
+        }
+        return PortLinks { items: [all[0].clone()], extra: all.len() - 1 }
+    }
+    for p in all { if !p.href.is_empty() { return PortLinks { items: [p.clone()], icon_only: true } } }
+    PortLinks { items: [], icon_only: true }
+}
+
+@derive(std.Json)
+struct SortContainer {
+    pub name: str
+    pub stack: Option<str> = .None
+    pub state: str
+    pub health: Option<str> = .None
+    pub status: str = ""
+    pub ports: Vec<str>
+    pub cpu: Option<f64> = .None
+    pub memory: Option<f64> = .None
+}
+
+@derive(std.Json)
+struct ContainerKeys { pub column: u64, pub hostname: str, pub rows: Vec<SortContainer> }
+
+@derive(std.Json)
+struct SortKey { pub text: Option<str> = .None, pub number: Option<f64> = .None }
+
+priv fn uptime(status: str) -> Option<f64> {
+    let lower = std.text.ascii_lower_str(status)
+    if !lower.starts_with("up ") { return .None }
+    let rest = if lower.starts_with("up about ") { lower[9..].clone() } else { lower[3..].clone() }
+    let end = if rest.starts_with("less than a ") { 11u64 } else { rest.find(" ") ?? return .None }
+    let count = rest[..end].clone()
+    let unit = rest[end+1..]
+    let n: f64 = 0.0
+    if count == "a" || count == "an" || count == "less than a" { n = 1.0 }
+    else {
+        if !digits(count) { return .None }
+        for i in 0..count.len() { n = n * 10.0 + (count.byte(i) - 48).to_f64() }
+        if n == 0.0 { n = 1.0 }
+    }
+    let seconds: f64 = if unit.starts_with("second") { 1.0 } else if unit.starts_with("minute") { 60.0 }
+        else if unit.starts_with("hour") { 3600.0 } else if unit.starts_with("day") { 86400.0 }
+        else if unit.starts_with("week") { 604800.0 } else if unit.starts_with("month") { 2592000.0 }
+        else if unit.starts_with("year") { 31536000.0 } else { return .None }
+    .Some(n * seconds)
+}
+
+priv fn container_keys(d: ContainerKeys) -> Vec<SortKey> {
+    let keys: Vec<SortKey> = []
+    for row in d.rows {
+        let k = match d.column {
+            0 => SortKey { text: .Some(row.name.clone()) },
+            1 => SortKey { text: .Some(match row.stack { .Some(stack) => stack.clone(), .None => "" }) },
+            2 => {
+                let health = row.health ?? ""
+                SortKey { text: .Some(if row.state == "running" && !health.is_empty() { health.clone() } else { row.state.clone() }) }
+            },
+            3 => SortKey { number: row.cpu },
+            4 => SortKey { number: row.memory },
+            5 => {
+                let ports = published_ports(row.ports, d.hostname)
+                SortKey { text: if !ports.is_empty() { .Some(ports[0].outer.clone()) } else if !row.ports.is_empty() { .Some(row.ports[0].clone()) } else { .None } }
+            },
+            6 => SortKey { number: uptime(row.status) },
+            _ => SortKey {},
+        }
+        keys.push(move k)
+    }
+    keys
+}
+
+@derive(std.Json)
+struct ContainerOrder { pub direction: i64, pub values: Vec<Option<f64>> }
+
+struct OrderedContainer { pub index: u64, pub value: f64 }
+
+priv fn container_order(d: ContainerOrder) -> Vec<u64> {
+    let valid: Vec<OrderedContainer> = []
+    let missing: Vec<u64> = []
+    for i in 0..d.values.len() {
+        match d.values[i] {
+            .None => missing.push(i),
+            .Some(v) => valid.push(OrderedContainer { index: i, value: if d.direction < 0 { -v } else { v } }),
+        }
+    }
+    std.sort.sort_by_key(mut valid, |r: OrderedContainer| { r.value })
+    let indices: Vec<u64> = []
+    for r in valid { indices.push(r.index) }
+    for i in missing { indices.push(i) }
+    indices
+}
+
+@derive(std.Json)
+struct StackCard { pub weight: u64, pub column: Option<u64> = .None }
+
+@derive(std.Json)
+struct StackPlacement { pub phone: bool, pub rows: Vec<StackCard> }
+
+priv fn stack_layout(d: StackPlacement) -> Vec<Vec<u64>> {
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let a = 0u64
+    let b = 0u64
+    for row in d.rows {
+        match row.column { .Some(0) => a = a + 2 + row.weight, .Some(1) => b = b + 2 + row.weight, _ => {} }
+    }
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        match row.column {
+            .Some(0) => left.push(i),
+            .Some(1) => right.push(i),
+            _ => {
+                if d.phone || a <= b { left.push(i); a = a + 2 + row.weight }
+                else { right.push(i); b = b + 2 + row.weight }
+            },
+        }
+    }
+    [move left, move right]
+}
+
+@derive(std.Json)
+struct AppCheck { pub name: str, pub ok: Option<bool> = .None, pub failure_seconds: Option<i64> = .None, pub last_ok: Option<str> = .None }
+
+@derive(std.Json)
+struct AppFeed { pub state: str, pub checked: Option<str> = .None, pub apps: Vec<AppCheck> }
+
+@derive(std.Json)
+struct AppStatus { pub name: Option<str> = .None, pub online: bool, pub feed: Option<AppFeed> = .None }
+
+@derive(std.Json)
+struct AppPresentation { pub text: str = "", pub hot: bool = false }
+
+priv fn app_status(d: AppStatus) -> AppPresentation {
+    let name = d.name ?? return AppPresentation {}
+    let feed = d.feed ?? return AppPresentation {}
+    if feed.state == "disabled" { return AppPresentation {} }
+    let fresh = d.online && feed.state == "fresh"
+    let first: Option<AppCheck> = .None
+    let hot = false
+    if fresh {
+        for app in feed.apps {
+            if app.name != name { continue }
+            if app.ok == .Some(false) { hot = true }
+            if first.is_none() { first = .Some(app.clone()) }
+        }
+    }
+    // The failed tone and supported text are separate in the original display.
+    match name {
+        "plex" | "jellyfin" | "sonarr" | "radarr" | "prowlarr" | "nzbget" => {},
+        _ => return AppPresentation { hot },
+    }
+    let checked = match feed.checked { .Some(at) => " · Checked $at", .None => "" }
+    if !fresh {
+        let state = if d.online { feed.state.clone() } else { "offline" }
+        return AppPresentation { text: "App: $state$checked" }
+    }
+    let app = first ?? return AppPresentation { text: "App: missing$checked" }
+    let status = match app.ok { .Some(true) => "healthy", .Some(false) => "failed", .None => "unknown" }
+    if app.ok == .Some(false) {
+        if app.failure_seconds is .Some(s) {
+            if s < 60 { status.push(" for $s s") }
+            else { status.push(" for ${s / 60} min") }
+        }
+    }
+    let last = app.last_ok ?? "unknown"
+    AppPresentation { text: "App: $status$checked · Last success $last", hot }
+}
+
+@derive(std.Json)
+struct SortClick { pub column: u64, pub direction: i64, pub clicked: u64 }
+
+@derive(std.Json)
+struct SortState { pub column: u64, pub direction: i64 }
+
+priv fn sort_click(d: SortClick) -> SortState {
+    SortState { column: d.clicked, direction: if d.column == d.clicked { -d.direction } else { 1 } }
+}

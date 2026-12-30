@@ -89,3 +89,26 @@ int32_t hemodock_lan(int32_t fd, const uint8_t *addr, size_t n,
     return usable(remote, mask) && remote != ntohl(ip.s_addr) &&
            (remote & mask) == (ntohl(ip.s_addr) & mask);
 }
+// Called only in the short-lived verifier child. Anonymous private files
+// disappear on exit, including timeout, exec failure and abrupt termination.
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int verify_file(const uint8_t *bytes, size_t len, int target) {
+    int fd = memfd_create("verify", MFD_CLOEXEC);
+    if (fd < 0 || fd == target || fchmod(fd, 0600) ||
+        write(fd, bytes, len) != (ssize_t)len || lseek(fd, 0, SEEK_SET) ||
+        dup2(fd, target) < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+int32_t hemodock_verify(const uint8_t *key, size_t nk, const uint8_t *sig,
+                        size_t ns, const uint8_t *data, size_t nd) {
+    if (!verify_file(key, nk, 100) || !verify_file(sig, ns, 101) ||
+        !verify_file(data, nd, 102)) return -1;
+    execlp("openssl", "openssl", "dgst", "-sha256", "-keyform", "DER",
+           "-verify", "/proc/self/fd/100", "-signature", "/proc/self/fd/101",
+           "/proc/self/fd/102", (char *)NULL);
+    return -1;
+}

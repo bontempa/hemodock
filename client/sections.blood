@@ -1,0 +1,59 @@
+/// Pure section opcodes; no host effects run here and every reply can be retried.
+namespace hemodock_client
+
+priv fn section_dispatch(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        30u32 => std.json.encode(section_updates(std.json.decode<SectionUpdates>(text)?)),
+        31u32 => std.json.encode(section_update_confirm(std.json.decode<SectionUpdateAction>(text)?)),
+        32u32 => std.json.encode(section_recurrence(std.json.decode<SectionRepeat>(text)?)),
+        33u32 => std.json.encode(section_step_fields(std.json.decode<str>(text)?)),
+        34u32 => std.json.encode(section_schedule_submit(std.json.decode<SectionScheduleDraft>(text)?)),
+        35u32 => std.json.encode(section_step_options(std.json.decode<bool>(text)?)),
+        36u32 => std.json.encode(section_schedule_controls(std.json.decode<SectionScheduleAccess>(text)?)),
+        37u32 => section_inventory_create(std.json.decode<SectionInventoryDraft>(text)?),
+        38u32 => std.json.encode(section_network_options(std.json.decode<SectionNetworkUsers>(text)?)),
+        39u32 => std.json.encode(section_push_destination(std.json.decode<str>(text)?)),
+        40u32 => std.json.encode(section_disk_groups(std.json.decode<Vec<SectionDiskRow>>(text)?)),
+        41u32 => std.json.encode(section_disk_selection(std.json.decode<Vec<SectionDiskRow>>(text)?)),
+        42u32 => section_delete(std.json.decode<SectionDelete>(text)?),
+        43u32 => std.json.encode(section_server_names(std.json.decode<SectionServerNames>(text)?)),
+        44u32 => std.json.encode(section_server_review(std.json.decode<SectionTrust>(text)?)),
+        45u32 => std.json.encode(section_server_leave(std.json.decode<SectionServerLeave>(text)?)),
+        46u32 => std.json.encode(section_local_card(std.json.decode<SectionLocal>(text)?)),
+        47u32 => std.json.encode(section_server_controls(std.json.decode<SectionServerStatus>(text)?)),
+        48u32 => std.json.encode(std.json.decode<SectionPolicy>(text)?),
+        49u32 => section_aux(std.json.decode<SectionAux>(text)?)?,
+        80u32 => std.json.encode(section_update_form(std.json.decode<SectionUpdateFormInput>(text)?)),
+        81u32 => std.json.encode(std.json.decode<SectionUpdateClock>(text)?),
+        82u32 => std.json.encode(section_update_detail(std.json.decode<SectionUpdateDetailInput>(text)?)),
+        83u32 => std.json.encode(section_update_badges(std.json.decode<SectionBadges>(text)?)),
+        84u32 => std.json.encode(section_schedule_editor(std.json.decode<SectionScheduleEditorInput>(text)?)),
+        85u32 => std.json.encode(section_schedule_event(std.json.decode<SectionScheduleEvent>(text)?)),
+        86u32 => std.json.encode(section_schedule_card(std.json.decode<SectionScheduleCardInput>(text)?)),
+        87u32 => section_server_editor(std.json.decode<SectionServerEditorInput>(text)?),
+        88u32 => std.json.encode(section_server_command(std.json.decode<SectionServerCommandInput>(text)?)),
+        89u32 => std.json.encode(section_server_refresh(std.json.decode<SectionServerPoll>(text)?)),
+        _ => "",
+    }
+}
+
+@derive(std.Json)
+struct SectionField {
+    pub name: str
+    pub label: str
+    pub value: str = ""
+    pub type: str = "text"
+    pub help: str = ""
+    pub placeholder: str = ""
+    pub required: bool = false
+    pub checked: bool = false
+    pub options: Vec<Vec<str>> = []
+}
+
+@derive(std.Json)
+struct SectionForm {
+    pub title: str
+    pub note: str = ""
+    pub fields: Vec<SectionField>
+    pub read_only: bool = false
+}

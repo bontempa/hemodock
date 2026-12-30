@@ -1,0 +1,104 @@
+/// One environment boundary for Docker CLI children, including Compose plugins.
+namespace hemodock
+
+priv fn docker_config_error() -> Problem { Problem { message: "Cannot read Docker configuration." } }
+
+/// Missing is normal. A dangling link, invalid JSON or an inaccessible file is not.
+priv fn docker_fields(path: str, private: bool) -> Map<str,str> needs { std.sys.Fs } fails { Problem } {
+    let bad = docker_config_error()
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Map.new()
+        std.sys.IoError { .. } => fail bad
+    }
+    if private && st.kind != .File { fail bad }
+    let data = std.sys.Fs.read_regular_bounded(path,8388608) ?? fail bad
+    if !std.bytes.is_valid_utf8(data.view_of()) { fail bad }
+    resource_fields(std.json.Cursor.new(data.view_of())) ?? fail bad
+}
+
+/// Values are encoded JSON, not decoded strings. Keep unknown Docker settings intact.
+priv fn docker_plugins(mut fields: Map<str,str>, dir: str) fails { Problem } {
+    let paths = std.json.decode<Vec<str>>(fields.lookup_str("cliPluginsExtraDirs") ?? "[]") ?? fail docker_config_error()
+    if !paths.contains(dir) { paths.push(dir.clone()) }
+    fields.insert("cliPluginsExtraDirs",std.json.encode(paths))
+}
+
+/// Seed a new registry config from the user's actual Docker CLI directory, never from a worker override.
+priv fn docker_config() -> Map<str,str> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let dir = std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? "$home/.docker"
+    if home.is_empty() && dir == "/.docker" { fail docker_config_error() }
+    let fields = docker_fields("$dir/config.json",false)?
+    docker_plugins(mut fields,"$dir/cli-plugins")?
+    if !home.is_empty() { docker_plugins(mut fields,"$home/.docker/cli-plugins")? }
+    fields
+}
+
+/// Shared variables override only the stack child environment. Missing values are omitted, not required for stop/down.
+priv fn stack_env(state: str, server: str, stack: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    variable_pairs(variable_read(state)?,variable_target(server,stack))
+}
+
+/// Hides shared secret values in output that a person will read or that is stored.
+priv fn stack_mask(state: str, server: str, stack: str, text: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let book = variable_read(state) ?? return "[Compose output hidden: variables unavailable]\n"
+    let out = text.clone()
+    for v in book.items {
+        if v.secret && v.stacks.contains(variable_target(server,stack)) { out = variable_mask(out,v.value) }
+    }
+    out
+}
+
+priv fn child_env(socket: str, extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["COMPOSE_ANSI=never"]
+    if !socket.is_empty() { env.push("DOCKER_HOST=unix://$socket") }
+    let names: Vec<str> = ["DOCKER_HOST","DOCKER_CONTEXT","HEMODOCK_SOURCE","HEMODOCK_TICKET","COMPOSE_ANSI"]
+    for pair in extra {
+        names.push(pair[0..pair.find("=") ?? pair.len()].clone())
+        env.push(pair.clone())
+    }
+    for (k,v) in std.sys.Env.vars() { if !names.contains(k) { env.push("$k=$v") } }
+    env
+}
+
+priv fn docker_env(state: str, server: str, socket: str, stack: str, extra: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let overrides = extra.clone()
+    if !stack.is_empty() {
+        for pair in stack_env(state,server,stack)? { overrides.push(pair.clone()) }
+    }
+    for pair in overrides {
+        let key = pair[0..pair.find("=") ?? 0].clone()
+        if key.is_empty() || key.starts_with("DOCKER_") || key.starts_with("COMPOSE_") || key.starts_with("HEMODOCK_") || key.starts_with("LD_") || key == "PATH" || key == "HOME" {
+            fail Problem { message: "Reserved Docker environment name." }
+        }
+    }
+    let bad = docker_config_error()
+    let dir = "$state/docker"
+    if std.sys.Fs.exists(dir) ?? fail bad {
+        if (std.sys.Fs.lstat(dir) ?? fail bad).kind != .Dir { fail bad }
+        if std.sys.Fs.exists("$dir/config.json") ?? fail bad {
+            let _ = docker_fields("$dir/config.json",true)?
+            overrides.push("DOCKER_CONFIG=${std.sys.Fs.resolve(dir) ?? fail bad}")
+        }
+    }
+    child_env(socket,overrides)
+}
+
+/// All stack commands use the explicit `compose -p STACK` prefix. The isolated digest probe has no stack.
+priv fn docker_command(state: str, socket: str, args: Vec<str>, timeout: u64, taking_down: bool = false) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let stack = if args.len() >= 3 && args[0] == "compose" && args[1] == "-p" && !args.contains("--resolve-image-digests") { args[2].clone() } else { "" }
+    let remote = std.sys.Env.var("HEMODOCK_REMOTE") ?? ""
+    let optional = false
+    if !stack.is_empty() {
+        let i: u64 = 3
+        while i < args.len() && (args[i] == "--project-directory" || args[i] == "--env-file" || args[i] == "-f") { i += 2 }
+        optional = i < args.len() && (args[i] == "stop" || args[i] == "restart" || args[i] == "down")
+    }
+    let env = docker_env(state,remote,socket,stack,[]) catch {
+        Problem { message, code } => {
+            if !optional && !taking_down { fail Problem { message, code } }
+            docker_env(state,remote,socket,"",[])?
+        }
+    }
+    std.sys.Command { program: "docker", args: args.clone(), cwd: "", env: .Some(env), stdout: .Capture, stderr: .MergeStdout, timeout_ns: timeout }
+}

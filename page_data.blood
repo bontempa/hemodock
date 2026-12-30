@@ -1,0 +1,63 @@
+/// Browser projections are optional, computed from exactly the already-authorized API rows.
+namespace hemodock
+
+priv fn page_client(req: Request) -> bool {
+    (req.headers.lookup_str("x-hemodock-view") ?? "") == "1"
+}
+
+priv fn page_json_field(json: str, key: str, value: str) -> str {
+    "${json[..json.len()-1]},${std.json.encode(key)}:$value}"
+}
+
+@derive(std.Json)
+pub struct PageOverview {
+    pub children: Vec<Vec<u64>>
+    pub loose: Vec<u64> = []
+    pub loose_running: u64 = 0
+    pub running: Vec<u64> = []
+    pub stopped: Vec<u64> = []
+    pub attention: Vec<u64> = []
+    pub engine_attention: Vec<u64> = []
+    pub unhealthy: u64 = 0
+    pub engine_unhealthy: u64 = 0
+    pub restarting: u64 = 0
+    pub blocked: u64 = 0
+}
+
+priv fn page_overview(containers: Vec<Summary>, stacks: Vec<Stack>, feed: Feed) -> PageOverview {
+    let p = PageOverview { children: [] }
+    let slots: Map<str,u64> = Map.new()
+    for i in 0..stacks.len() {
+        let stack = stacks[i]
+        slots.insert(stack.name.clone(), i)
+        p.children.push([])
+        if stack.deploy_blocked is .Some(reason) && !reason.is_empty() { p.blocked += 1 }
+    }
+    let failed: Map<str,bool> = Map.new()
+    if feed.state == "fresh" {
+        for app in feed.apps { if app.ok == .Some(false) { failed.insert(app.name.clone(), true) } }
+    }
+    for i in 0..containers.len() {
+        let c = containers[i]
+        let group = c.stack ?? ""
+        if group.is_empty() {
+            p.loose.push(i)
+            if c.state == "running" { p.loose_running += 1 }
+        } else if slots.lookup_str(group) is .Some(j) {
+            p.children[j].push(i)
+        }
+        let running = c.state == "running"
+        let restarting = c.state == "restarting"
+        let stopped = !running && !restarting
+        let unhealthy = (c.health ?? "") == "unhealthy"
+        let app_failed = failed.contains_str(c.name)
+        if running { p.running.push(i) }
+        if stopped { p.stopped.push(i) }
+        if restarting { p.restarting += 1 }
+        if unhealthy { p.engine_unhealthy += 1 }
+        if unhealthy || app_failed { p.unhealthy += 1 }
+        if stopped || restarting || unhealthy { p.engine_attention.push(i) }
+        if stopped || restarting || unhealthy || app_failed { p.attention.push(i) }
+    }
+    p
+}

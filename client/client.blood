@@ -1,0 +1,274 @@
+/// Browser-local projections. The host provides bytes and renders results; no imports.
+namespace hemodock_client
+
+@derive(std.Json)
+pub struct FindRow {
+    pub key: str
+    pub fields: str
+    pub at: u64 = 0
+    pub result: str = ""
+    pub kind: str = ""
+    pub ok: bool = false
+    pub used: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct Find {
+    pub scope: str
+    pub query: str
+    pub rows: Vec<FindRow>
+    pub keys: Vec<str>
+    pub remote: Option<Vec<u64>> = .None
+}
+
+@derive(std.Json)
+pub struct Rank {
+    pub index: u64
+    pub order: u64
+}
+
+pub fn refine(input: Find) -> Vec<u64> {
+    let ranked: Map<str, u64> = Map.new()
+    for i in 0..input.keys.len() { ranked.insert(input.keys[i].clone(), i) }
+    let rows: Vec<Rank> = []
+    let history = input.scope == "history"
+    let remote = history && input.remote.is_some() && !input.query.is_empty()
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        let rank = ranked.lookup_str(row.key) ?? input.keys.len()
+        if remote && row.result.is_empty() { continue }
+        let status = if history {
+            if !row.result.is_empty() { row.result.clone() }
+            else if row.kind.ends_with("-skipped") { "skipped" }
+            else if row.ok { "ok done" } else { "failed" }
+        } else { match row.used { .None => "", .Some(true) => "in use", .Some(false) => "unused" } }
+        if input.query.is_empty() || rank < input.keys.len() || row.fields.contains(input.query) || status.contains(input.query) {
+            rows.push(Rank { index: i, order: rank })
+        }
+    }
+    if remote {
+        // A single stable sort: server actions precede observations on ties.
+        let at = (input.remote ?? []).clone()
+        let combined = at.clone()
+        let ids: Vec<u64> = []
+        for i in 0..at.len() { ids.push(input.rows.len() + i) }
+        for r in rows {
+            ids.push(r.index)
+            combined.push(input.rows[r.index].at)
+        }
+        let refs: Vec<Rank> = []
+        for i in 0..ids.len() { refs.push(Rank { index: ids[i], order: combined[i] }) }
+        sort_newest(mut refs)
+        return indices(refs)
+    }
+    if input.scope != "containers" && !input.keys.is_empty() && !input.query.is_empty() {
+        std.sort.sort_by_key(mut rows, |r: Rank| { r.order })
+    }
+    indices(rows)
+}
+
+priv fn indices(rows: Vec<Rank>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in rows { out.push(row.index) }
+    out
+}
+
+priv fn sort_newest(mut rows: Vec<Rank>) {
+    std.sort.sort_by_key(mut rows, |r: Rank| { 18446744073709551615u64 - r.order })
+}
+
+pub fn timeline(at: Vec<u64>) -> Vec<u64> {
+    let rows: Vec<Rank> = []
+    for i in 0..at.len() { rows.push(Rank { index: i, order: at[i] }) }
+    sort_newest(mut rows)
+    indices(rows)
+}
+
+@derive(std.Json)
+pub struct LogRow {
+    pub stream: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Logs {
+    pub channel: str
+    pub query: str
+    pub needle: str
+    pub rows: Vec<LogRow>
+}
+
+@derive(std.Json)
+pub struct Marks {
+    pub index: u64
+    pub spans: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct LogResult {
+    pub count: u64
+    pub rows: Vec<Marks>
+}
+
+/// Translate canonical UTF-8 byte offsets to DOM/JS UTF-16 offsets, including emoji.
+priv fn units(text: str) -> u64 {
+    let n = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 128 || c >= 192 { n = n + (if c >= 240 { 2u64 } else { 1u64 }) }
+    }
+    n
+}
+
+priv fn spans(text: str, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if query.is_empty() { return out }
+    let offset = 0u64
+    let position = 0u64
+    let width = units(query)
+    while offset < text.len() {
+        let found = text[offset..].find(query) ?? break
+        position = position + units(text[offset..offset+found])
+        out.push(position)
+        position = position + width
+        out.push(position)
+        offset = offset + found + query.len()
+    }
+    out
+}
+
+pub fn select_logs(input: Logs) -> LogResult {
+    let count = 0u64
+    let rows: Vec<Marks> = []
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        if !input.channel.is_empty() && row.stream != input.channel { continue }
+        let filter = spans(row.text, input.query)
+        if !input.query.is_empty() && filter.is_empty() { continue }
+        count = count + filter.len() / 2
+        let marks = if input.needle.is_empty() { move filter } else { spans(row.text, input.needle) }
+        rows.push(Marks { index: i, spans: move marks })
+    }
+    LogResult { count, rows: move rows }
+}
+
+@derive(std.Json)
+pub struct Totals {
+    pub series: Vec<Vec<f64>>
+    pub divisor: f64
+}
+
+pub fn totals(input: Totals) -> Vec<f64> {
+    let sums: Vec<f64> = []
+    for series in input.series {
+        while sums.len() < series.len() { sums.push(0.0) }
+        for i in 0..series.len() { sums[i] = sums[i] + series[series.len() - i - 1] }
+    }
+    let result: Vec<f64> = []
+    for i in 0..sums.len() { result.push(sums[sums.len() - i - 1] / input.divisor) }
+    result
+}
+
+@derive(std.Json)
+pub struct Plot {
+    pub series: Vec<f64>
+    pub large: bool
+}
+
+@derive(std.Json)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn plot(input: Plot) -> Vec<Point> {
+    let series = input.series.clone()
+    let step = if !input.large && series.len() > 32 { 4u64 } else { 1u64 }
+    let values: Vec<f64> = []
+    let end = series.len()
+    let peak = 10.0
+    while end > 0 {
+        let begin = end - (if end < step { end } else { step })
+        let n = 0.0
+        for i in begin..end { n = n + series[i] }
+        let avg = n / (end - begin).to_f64()
+        if avg > peak { peak = avg }
+        values.push(avg)
+        end = begin
+    }
+    let points: Vec<Point> = []
+    if values.len() == 1 { points.push(Point { x: 237.0, y: 57.0 - values[0] * 53.0 / peak }) }
+    for i in 0..values.len() {
+        let age = values.len() - i - 1
+        points.push(Point { x: 240.0 - (age * step * 240).to_f64() / 119.0, y: 57.0 - values[age] * 53.0 / peak })
+    }
+    points
+}
+
+priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
+    if op >= 30u32 && op <= 49u32 { return section_dispatch(op, text)? }
+    if op >= 80u32 && op <= 89u32 { return section_dispatch(op, text)? }
+    if op >= 90u32 && op <= 99u32 { return template_git_dispatch(op, text)? }
+    if op >= 100u32 && op <= 119u32 { return section_accounts_dispatch(op, text)? }
+    if op >= 120u32 && op <= 124u32 { return browse_dispatch(op, text)? }
+    if op >= 130u32 && op <= 149u32 { return dock_inventory_dispatch(op, text)? }
+    if op >= 150u32 && op <= 159u32 { return hemodock_client.stack_files.dispatch_json(op, text)? }
+    if op == 170u32 || op == 171u32 { return hemodock_client.stack_files.workspace_json(op, text)? }
+    match op {
+        20u32 | 21u32 | 22u32 | 23u32 | 24u32 | 25u32 | 26u32 => hemodock_client.editor.dispatch_json(op, text)?,
+        1u32 => std.json.encode(refine(std.json.decode<Find>(text)?)),
+        2u32 => std.json.encode(timeline(std.json.decode<Vec<u64>>(text)?)),
+        3u32 => std.json.encode(select_logs(std.json.decode<Logs>(text)?)),
+        4u32 => std.json.encode(totals(std.json.decode<Totals>(text)?)),
+        5u32 => std.json.encode(plot(std.json.decode<Plot>(text)?)),
+        10u32 => std.json.encode(vt.init(std.json.decode<vt.Size>(text)?)),
+        11u32 => std.json.encode(vt.feed(move std.json.decode<vt.Feed>(text)?)),
+        12u32 => std.json.encode(vt.resize(move std.json.decode<vt.Change>(text)?)),
+        13u32 => std.json.encode(vt.input_event(std.json.decode<vt.InputEvent>(text)?)),
+        14u32 => std.json.encode(vt.enqueue(move std.json.decode<vt.Enqueue>(text)?)),
+        15u32 => std.json.encode(vt.next_send(move std.json.decode<vt.Next>(text)?)),
+        16u32 => std.json.encode(vt.frame_records(move std.json.decode<vt.StreamFeed>(text)?)),
+        17u32 => std.json.encode(vt.live_retention(std.json.decode<vt.Retention>(text)?)),
+        18u32 => std.json.encode(vt.live_select(std.json.decode<vt.LiveQuery>(text)?)),
+        19u32 => std.json.encode(vt.process_rates(std.json.decode<vt.Rates>(text)?)),
+        50u32 => std.json.encode(identity(std.json.decode<Identity>(text)?)),
+        51u32 => std.json.encode(response(std.json.decode<Response>(text)?)),
+        52u32 => std.json.encode(request(std.json.decode<RequestContext>(text)?)),
+        53u32 => std.json.encode(refresh(std.json.decode<Refresh>(text)?)),
+        54u32 => std.json.encode(inventory(std.json.decode<Inventory>(text)?)),
+        55u32 => std.json.encode(connection(std.json.decode<Connection>(text)?)),
+        56u32 => std.json.encode(Cadence {}),
+        57u32 => std.json.encode(log_refresh(std.json.decode<LogRefresh>(text)?)),
+        58u32 => std.json.encode(overview_refresh(std.json.decode<OverviewRefresh>(text)?)),
+        59u32 => std.json.encode(log_reply(std.json.decode<LogReply>(text)?)),
+        60u32 => std.json.encode(history_days(std.json.decode<Vec<str>>(text)?)),
+        61u32 => std.json.encode(comparison(std.json.decode<Comparison>(text)?)),
+        62u32 => std.json.encode(chart(std.json.decode<Chart>(text)?)),
+        64u32 => std.json.encode(inspect_logs(std.json.decode<InspectLogs>(text)?)),
+        65u32 => std.json.encode(log_hit(std.json.decode<Hit>(text)?)),
+        66u32 => std.json.encode(log_scroll(std.json.decode<LogScroll>(text)?)),
+        67u32 => std.json.encode(log_export(std.json.decode<LogExport>(text)?)),
+        68u32 => std.json.encode(log_key(std.json.decode<LogKey>(text)?)),
+        70u32 => std.json.encode(history_row(std.json.decode<HistoryRow>(text)?)),
+        71u32 => std.json.encode(container_keys(std.json.decode<ContainerKeys>(text)?)),
+        72u32 => std.json.encode(container_order(std.json.decode<ContainerOrder>(text)?)),
+        73u32 => std.json.encode(stack_layout(std.json.decode<StackPlacement>(text)?)),
+        74u32 => std.json.encode(port_links(std.json.decode<PortList>(text)?)),
+        75u32 => std.json.encode(app_status(std.json.decode<AppStatus>(text)?)),
+        76u32 => std.json.encode(sort_click(std.json.decode<SortClick>(text)?)),
+        _ => "",
+    }
+}
+
+/// Required output size, or zero for unknown opcode / malformed JSON.
+/// All ops are pure projections. Stateful callers replace their input state
+/// and act on returned effects only after the entire response is copied.
+@export("hd_client_v1")
+pub fn dispatch(op: u32, input: [u8], mut output: [u8]) -> u64 {
+    let response = dispatch_json(op, std.text.from_utf8_lossy(input)) ?? return 0u64
+    let bytes = std.bytes.of_str(response)
+    if bytes.len() <= output.len() {
+        for i in 0..bytes.len() { output[i] = bytes[i] }
+    }
+    bytes.len()
+}

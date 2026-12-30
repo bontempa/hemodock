@@ -147,6 +147,8 @@ def request(path, status=200, method='GET', auth=True, body=b'', extra=(), omit=
     require(code in (status if isinstance(status, tuple) else (status,)), f'expected HTTP {status}, got {code}')
     h = {k.lower():v.strip() for k,v in (line.split(':',1) for line in fields[1:])}
     for k,v in security.items():
+        if k == 'content-security-policy' and path.split('?', 1)[0] == '/' and code == 200:
+            v = v.replace("script-src 'unsafe-inline'", "script-src 'unsafe-inline' 'wasm-unsafe-eval'", 1)
         require(h.get(k) == v, 'missing or wrong '+k)
     require(h.get('content-length','').isdigit(), 'missing or invalid Content-Length')
     if method == 'HEAD':

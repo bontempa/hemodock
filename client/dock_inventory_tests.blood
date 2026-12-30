@@ -1,0 +1,80 @@
+namespace hemodock_client
+
+test "image terminal outcomes have no replacement action" {
+    let loaded = dock_image_result(DockImageReport {status:409,already_loaded:true,confirmation:"stale",tags:["fixture:one"]})
+    assert loaded.phase == "already-loaded" && loaded.confirmation.is_empty() && loaded.form.accept == "Done"
+    let uncertain = dock_image_result(DockImageReport {status:503,outcome:"uncertain",confirmation:"stale"})
+    assert uncertain.phase == "uncertain" && uncertain.confirmation.is_empty() && uncertain.form.accept == "Done"
+    assert dock_image_result(DockImageReport {status:0}).phase == "uncertain"
+}
+
+test "inventory edit submits only changed config and binds replacement identity" {
+    let reply = dock_inventory_dispatch(131u32,r##"{"name":"web","id":"fixture","gpu":true,"config":{"Image":"app:v1","Env":["MODE=fixture"],"HostConfig":{"Memory":1048576,"Privileged":true}},"draft":{"Image":"app:v1","Env":"MODE=fixture","Memory":"1.5","Privileged":false,"gpu":"keep","PortBindings":"{\"80/tcp\":[]}"}}"##)?
+    let bytes = std.bytes.of_str(reply)
+    let out = std.json.Cursor.new(bytes)
+    assert out.field("path")?.as_str()? == "/api/control/recreate"
+    let request = out.field("request")?
+    assert request.field("id")?.as_str()? == "fixture" && !request.field("start")?.as_bool()?
+    let config = request.field("config")?
+    assert config.opt_field("Image")?.is_none() && config.opt_field("Env")?.is_none()
+    assert config.field("ExposedPorts")?.opt_field("80/tcp")?.is_some()
+    let host = config.field("HostConfig")?
+    assert host.field("Memory")?.as_u64()? == 1572864 && !host.field("Privileged")?.as_bool()?
+    assert host.opt_field("DeviceRequests")?.is_none()
+}
+
+test "inventory rejects stale or invalid replacement drafts before submission" {
+    let stale = dock_inventory_dispatch(131u32,r##"{"name":"web","id":"fixture","current":false,"draft":{"Image":"app:v2"}}"##)?
+    assert stale == section_error("This Docker target has changed. Open the editor again.")
+    let missing = dock_inventory_dispatch(131u32,r##"{"name":"web","id":"fixture","missing":true,"draft":{"Image":"app:v2"}}"##)?
+    assert missing.contains("Confirm that you want to keep")
+    let gpu = dock_inventory_dispatch(131u32,r##"{"name":"web","id":"fixture","gpu":true,"draft":{"gpu":"ids","gpuValue":"x, x"}}"##)?
+    assert gpu == section_error("Enter distinct GPU IDs.")
+    let limit = dock_inventory_dispatch(131u32,r##"{"name":"web","id":"fixture","draft":{"Memory":"1e30"}}"##)?
+    assert limit == section_error("Check Memory limit (MiB)")
+    assert dock_number(" 0x8 ") == .Some(8.0)
+    assert dock_number("+.5") == .Some(0.5)
+}
+
+test "inventory requires an archive approval token on conflict and preserves it in the next request" {
+    let no = dock_image_result(DockImageReport {status:409,error:"conflict"})
+    assert no.phase == "failure" && no.confirmation.is_empty()
+    let review = dock_image_result(DockImageReport {status:409,confirmation:"second",tags:["app:v2"],moves:[DockImageMove {tag:"app:v2",old:"first",incoming:"new"}]})
+    assert review.phase == "review" && review.form.danger && review.form.accept == "Replace tags"
+    assert review.lines[2].text == "Current: first"
+    let out = dock_transfer(DockTransfer {action:"image-upload",server:"fixture",confirmation:review.confirmation.clone()})
+    assert out.path == "/api/transfer/image" && out.query.lookup_str("server") == .Some("fixture")
+    assert out.query.lookup_str("replace") == .Some("second")
+}
+
+test "inventory remote backup and in-use removal are not offered" {
+    let cards = dock_create_view(DockCreateAccess {manage:true,act:true,server:"fixture"})
+    assert cards.cards.len() == 6
+    let out = dock_transfer(DockTransfer {action:"backup-upload",name:"fixture.tar.gz",server:"fixture"})
+    assert out.path.is_empty() && !out.error.is_empty()
+    let volume = dock_resource_view(DockResource {kind:"volume",name:"fixture",users:["web"],manage:true,server:"remote"})
+    assert volume.actions.len() == 1 && volume.actions[0].id == "files"
+    assert dock_inventory_request(DockInventoryAction {kind:"volume",action:"rm",name:"fixture",confirm:"Delete"}) == section_error("Type delete to confirm.")
+}
+
+test "inventory cleanup follows only the submitted job without replay" {
+    let j = dock_cleanup_job(DockJobs {phase:"follow",id:20,jobs:[DockJob {id:22,state:"ok",output:"wrong"},DockJob {id:20,state:"running"}]})
+    assert j.next == "read" && j.delay == 600 && j.path == "/api/jobs"
+    let done = dock_cleanup_job(DockJobs {phase:"follow",id:20,jobs:[DockJob {id:22,state:"ok",output:"wrong"},DockJob {id:20,state:"failed",output:"fixture refusal"}]})
+    assert done.next == "refresh" && done.message == "Clean up failed. fixture refusal"
+    assert dock_cleanup_job(DockJobs {phase:"follow",id:20}).message == "Job no longer listed."
+    assert dock_cleanup_job(DockJobs {phase:"follow",id:20,current:false}).next == "stop"
+    assert dock_cleanup_job(DockJobs {phase:"measure",attempt:130}).next == "error"
+    assert dock_cleanup_job(DockJobs {phase:"measure",refreshed:true}).path.ends_with("?refresh=1")
+}
+
+test "inventory recovery and controls keep action and management distinct" {
+    let stack = dock_control_buttons(DockControls {name:"web",act:true,manage:true,state:"paused",stack:"apps"})
+    assert stack.actions.len() == 3 && stack.actions[0].id == "unpause"
+    assert stack.note == "Use the stack editor for apps."
+    let viewer = dock_control_buttons(DockControls {name:"web",state:"running"})
+    assert viewer.actions.is_empty()
+    let recover = dock_recoveries(["web"])
+    assert recover[0].form.danger && recover[0].target == "web"
+    assert dock_control_action(DockControlAction {action:"recover",name:"web",current:false}).contains("target has changed")
+}

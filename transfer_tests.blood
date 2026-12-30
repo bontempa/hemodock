@@ -1,0 +1,41 @@
+namespace hemodock
+
+test "transfer limits reject overflow, zero and ambiguous units" {
+    assert upload_size("2GiB") == .Some(2147483648)
+    assert upload_size("3m") == .Some(3145728)
+    assert upload_size("123") == .Some(123)
+    for text in ["0","2.5G","1GiBB","18446744073709551615G","-1"] { assert upload_size(text) == .None }
+    assert room(1000,150,50,50)
+    assert !room(1000,149,50,50)
+    assert room(50000000000,1073741825,0,1)
+    assert !room(50000000000,1073741824,0,1)
+}
+
+test "only the exact archive endpoint admits a large binary upload" {
+    let headers = " HTTP/1.1\r\nHost: localhost\r\nX-Hemodock: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: 314572800"
+    assert check_head("POST /api/transfer/volume-backup?file=a.tar.gz$headers") == 200
+    assert check_head("POST /api/transfer/other$headers") == 413
+    assert check_head("GET /api/transfer/volume-backup$headers") == 413
+    assert attachment_name("a\"\r\nX-Evil: yes") == "download.bin"
+    assert attachment_name("a.tar.gz") == "a.tar.gz"
+    let bytes = reply_bytes(Reply { body: "", download: "bad\"\n", chunked: true })
+    let head = std.text.from_utf8_lossy(bytes.view_of())
+    assert head.contains("Transfer-Encoding: chunked") && !head.contains("Content-Length") && !head.contains("bad")
+}
+
+test "chunk terminator follows successful completion only" {
+    provide { std.sys.Host, TransferIO } {
+        let path = "${std.sys.temp_dir()}/hemodock-chunk-${random_hex()?}"
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+        defer std.sys.Fs.close_quiet(move file)
+        let fd = file.borrow().raw_fd()
+        // Keep the test file anonymous as well, including on assertion failure.
+        std.sys.Fs.remove(path)?
+        transfer_chunk(fd,std.bytes.of_str("abcdefghijklmnop"))?
+        transfer_chunk(fd,std.bytes.of_str(""))?
+        let data = "10\r\nabcdefghijklmnop\r\n"
+        assert std.sys.Fs.read_text("/proc/self/fd/$fd")? == data
+        transfer_finish(fd)?
+        assert std.sys.Fs.read_text("/proc/self/fd/$fd")? == "${data}0\r\n\r\n"
+    }
+}

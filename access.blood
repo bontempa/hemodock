@@ -17,7 +17,8 @@ pub struct Who {
 
 /// The person behind a request. The users area extends this with accounts and API keys.
 priv fn identify(s: Server, req: Request, now: u64) -> Who needs { std.sys.Fs } {
-    if !s.settings.lan.is_empty() { return Who { name: "lan", level: ADMIN } }
+    if req.passkey { return pk_who(s,req,now) }
+    if !s.settings.lan.is_empty() { return Who { name: "lan", level: if s.settings.origin.is_empty() { ADMIN } else { ACT } } }
     if same(req.bearer, s.token) || (req.bearer.is_empty() && known(s.sessions, req.cookie, now)) { return Who { name: "admin", level: ADMIN } }
     account(s, req, now)
 }
@@ -36,6 +37,7 @@ priv fn may(s: Server, req: Request, level: u64) -> bool { req.who.level >= leve
 /// The refusal to send, or none when the request may go ahead.
 priv fn gate(s: Server, req: Request, level: u64) -> Option<Reply> {
     if may(s, req, level) { return .None }
+    if lan_visitor(s,req) && !s.settings.origin.is_empty() && level > ACT { return .Some(refuse(403,"Sign in at ${s.settings.origin} to do this.")) }
     if req.who.level < level { return .Some(refuse(403, "your account may not do this")) }
     let option = if level == ACT || !s.settings.actions { "--allow-actions" } else if level == CONSOLE { "--allow-shell" } else { "--allow-manage" }
     .Some(refuse(403, "this server was started without $option"))

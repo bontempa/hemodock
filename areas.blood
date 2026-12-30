@@ -12,8 +12,12 @@ pub struct Areas {
     pub alerts: AlertsState = AlertsState {}
     pub schedules: SchedulesState = SchedulesState {}
     pub servers: ServersState = ServersState {}
+    pub pk: Passkeys = Passkeys {}
     pub users: UsersState = UsersState {}
     pub templates: TemplatesState = TemplatesState {}
+    pub registries: RegistriesState = RegistriesState {}
+    pub browse: BrowseState = BrowseState {}
+    pub variables: VariablesState = VariablesState {}
 }
 
 priv fn area_route(mut s: Server, req: Request, parts: Vec<str>, body: str) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { Problem, std.json.Bad } {
@@ -29,6 +33,9 @@ priv fn area_route(mut s: Server, req: Request, parts: Vec<str>, body: str) -> R
         "servers" => route_servers(mut s, req, parts, body)?
         "users" => route_users(mut s, req, parts, body)?
         "templates" => route_templates(mut s, req, parts, body)?
+        "registries" => route_registries(mut s, req, parts, body)?
+        "browse" => route_browse(mut s, req, parts, body)?
+        "variables" => route_variables(mut s, req, parts, body)?
         _ => refuse(404, "not found")
     }
 }
@@ -46,6 +53,9 @@ priv fn area_tick(mut s: Server, now: u64) needs { std.sys.Unix, std.sys.Net, st
     tick_servers(mut s, now)
     tick_users(mut s, now)
     tick_templates(mut s, now)
+    tick_registries(mut s, now)
+    tick_browse(mut s, now)
+    tick_variables(mut s, now)
 }
 
 /// `kind` is the area name, or `job`.
@@ -61,22 +71,27 @@ priv fn task_done(mut s: Server, spec: TaskSpec, ok: bool, output: str) needs { 
         "alerts" => done_alerts(mut s, spec, ok, output)
         "schedules" => done_schedules(mut s, spec, ok, output)
         "servers" => done_servers(mut s, spec, ok, output)
+        "passkey" => pk_done(mut s.areas.pk,spec.key,ok,output)
         "users" => done_users(mut s, spec, ok, output)
         "templates" => done_templates(mut s, spec, ok, output)
+        "registries" => done_registries(mut s, spec, ok, output)
+        "browse" => done_browse(mut s, spec, ok, output)
+        "variables" => done_variables(mut s, spec, ok, output)
         _ => ()
     }
 }
 
 priv fn is_area(word: str) -> bool {
     match word {
-        "file" | "git" | "container" | "image" | "volume" | "network" | "system" | "exec" | "follow" | "update" | "alert" | "schedule" | "server" | "user" | "template" => true
+        "transfer" | "file" | "git" | "container" | "image" | "volume" | "network" | "system" | "exec" | "follow" | "update" | "alert" | "schedule" | "server" | "passkey" | "user" | "template" | "registry" | "browse" | "variable" => true
         _ => false
     }
 }
 
 /// `s.cmd` is the first word and `s.rest` everything after it.
-priv fn area_command(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem, Usage, std.json.Bad } {
+priv fn area_command(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem, Usage, std.json.Bad } {
     match s.cmd {
+        "transfer" => transfer_worker(s)?
         "file" => command_files(s)?
         "git" => command_git(s)?
         "container" => command_control(s)?
@@ -88,13 +103,16 @@ priv fn area_command(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Pol
         "server" => command_servers(s)?
         "user" => command_users(s)?
         "template" => command_templates(s)?
+        "registry" => command_registries(s)?
+        "browse" => command_browse(s)?
+        "variable" => command_variables(s)?
         _ => fail Usage { message: "invalid arguments (try --help)" }
     }
 }
 
 priv fn is_area_path(word: str) -> bool {
     match word {
-        "files" | "git" | "control" | "inventory" | "terminal" | "updates" | "alerts" | "schedules" | "servers" | "users" | "templates" => true
+        "files" | "git" | "control" | "inventory" | "terminal" | "updates" | "alerts" | "schedules" | "servers" | "users" | "templates" | "registries" | "browse" | "variables" => true
         _ => false
     }
 }

@@ -1,0 +1,176 @@
+/// Settings presentation and metadata only. Delivery and variable values never enter these opcodes.
+namespace hemodock_client
+
+@derive(std.Json)
+struct SectionAlertIncident { pub ended: u64 = 0, pub sent: u64 = 0 }
+
+@derive(std.Json)
+struct SectionAlertView {
+    pub level: u32 = 0
+    pub manage: bool = false
+    pub muted: u64 = 0
+    pub now: f64
+    pub incidents: Vec<SectionAlertIncident>
+}
+
+@derive(std.Json)
+struct SectionAlertControls { pub edit: bool, pub admin: bool, pub muted: bool, pub open: Vec<u64>, pub recent: Vec<u64> }
+
+priv fn section_alert_controls(d: SectionAlertView) -> SectionAlertControls {
+    let open: Vec<u64> = []
+    let recent: Vec<u64> = []
+    for j in 0..d.incidents.len() {
+        let i = d.incidents.len() - 1 - j
+        if d.incidents[i].sent == 0 { continue }
+        if d.incidents[i].ended == 0 { open.push(i) } else { recent.push(i) }
+    }
+    SectionAlertControls { edit: d.manage, admin: d.manage && d.level >= 5, muted: d.muted.to_f64() > d.now, open: move open, recent: move recent }
+}
+
+@derive(std.Json)
+struct SectionAlertScope { pub containers: Vec<str>, pub stacks: Vec<str> }
+
+priv fn section_alert_scope(d: SectionAlertScope) -> str {
+    let containers = std.text.join(d.containers, ", ")
+    let stacks = std.text.join(d.stacks, ", ")
+    if d.containers.is_empty() { if d.stacks.is_empty() { "Everything" } else { stacks } }
+    else if d.stacks.is_empty() { containers }
+    else { "$containers, $stacks" }
+}
+
+@derive(std.Json)
+struct SectionChannelStatus { pub kind: str, pub url: bool, pub token: bool, pub recipient: bool, pub waiting: u64, pub outcome: str }
+
+@derive(std.Json)
+struct SectionChannelLabels { pub saved: str, pub delivery: str }
+
+priv fn section_channel_labels(d: SectionChannelStatus) -> SectionChannelLabels {
+    let saved: Vec<str> = []
+    if d.url { saved.push("URL") }
+    if d.token { saved.push(if d.kind == "email" { "Password" } else { "Token" }) }
+    if d.recipient { saved.push("Recipient") }
+    SectionChannelLabels { saved: std.text.join(saved, ", "), delivery: if d.waiting != 0 { "${d.waiting} waiting to deliver" }
+        else if d.outcome.is_empty() { "Not tested" } else { d.outcome.clone() } }
+}
+
+@derive(std.Json)
+struct SectionMute { pub minutes: f64 }
+
+priv fn section_mute(d: SectionMute) -> str {
+    if d.minutes < 1.0 { return section_error("Choose at least one minute.") }
+    std.json.encode(d)
+}
+
+@derive(std.Json)
+struct SectionSettingsJob { pub feature: str, pub state: str = "" }
+
+@derive(std.Json)
+struct SectionSettingsOutcome { pub state: str, pub error: str }
+
+priv fn section_settings_outcome(d: SectionSettingsJob) -> SectionSettingsOutcome {
+    let alerts = d.feature == "alerts"
+    if d.state == "ok" { return SectionSettingsOutcome { state: "ok", error: "" } }
+    if d.state == "failed" || (!alerts && d.state != "" && d.state != "running") {
+        return SectionSettingsOutcome { state: "failed", error: if alerts { "Could not save." } else { "Could not save. Refresh and try again." } }
+    }
+    SectionSettingsOutcome { state: "pending", error: "" }
+}
+
+@derive(std.Json)
+struct SectionAlertRuleDraft {
+    pub name: str = ""
+    pub enabled: bool = true
+    pub kind: str = "crash"
+    pub threshold: u64 = 90
+    pub count: u64 = 3
+    pub minutes: u64 = 5
+    pub containers: Vec<str> = []
+    pub stacks: Vec<str> = []
+    pub wait: u64 = 0
+    pub reminder: u64 = 0
+    pub clear: bool = true
+}
+
+@derive(std.Json)
+struct SectionAlertRuleForm {
+    pub rule: SectionAlertRuleDraft
+    pub editing: bool
+    pub containers: str
+    pub stacks: str
+}
+
+priv fn section_alert_rule_form(d: SectionAlertRuleDraft) -> SectionAlertRuleForm {
+    SectionAlertRuleForm { editing: !d.name.is_empty(), containers: std.text.join(d.containers, ", "), stacks: std.text.join(d.stacks, ", "), rule: d.clone() }
+}
+
+@derive(std.Json)
+struct SectionVariableAccess { pub edit: bool, pub secrets: bool }
+
+priv fn section_variable_access(d: SectionAccountAccess) -> SectionVariableAccess {
+    let edit = d.manage && !d.limited && !d.remote
+    SectionVariableAccess { edit, secrets: edit && d.level >= 5 }
+}
+
+@derive(std.Json)
+struct SectionVariableDraft {
+    pub secret: bool = false
+    pub all: bool
+    pub stacks: str
+    pub id: str = ""
+    pub revision: str = ""
+}
+
+@derive(std.Json)
+struct SectionVariableCreate { pub secret: bool, pub all: bool, pub stacks: Vec<str> }
+
+@derive(std.Json)
+struct SectionVariableRequest { pub secret: bool, pub all: bool, pub stacks: Vec<str>, pub id: str, pub revision: str }
+
+priv fn section_variable_request(d: SectionVariableDraft) -> str {
+    let all = section_variable_scope(SectionVariableScope { secret: d.secret, all: d.all }).all
+    let stacks = if all { [] } else { section_variable_names(SectionVariableSelection { text: d.stacks.clone(), name: "" }) }
+    if d.secret && stacks.is_empty() { return section_error("Choose at least one stack for the secret.") }
+    if d.id.is_empty() && d.revision.is_empty() { return std.json.encode(SectionVariableCreate { secret: d.secret, all, stacks: move stacks }) }
+    std.json.encode(SectionVariableRequest { secret: d.secret, all, stacks: move stacks, id: d.id.clone(), revision: d.revision.clone() })
+}
+
+@derive(std.Json)
+struct SectionVariableRow { pub secret: bool, pub all: bool, pub stacks: Vec<str>, pub id: str = "", pub level: u32 = 0 }
+
+@derive(std.Json)
+struct SectionVariableControls { pub actions: bool, pub existing: bool, pub scope: str }
+
+priv fn section_variable_controls(d: SectionVariableRow) -> SectionVariableControls {
+    SectionVariableControls { actions: !d.secret || d.level >= 5, existing: !d.id.is_empty(),
+        scope: if d.all { "All stacks" } else if d.stacks.is_empty() { "None" } else { std.text.join(d.stacks, ", ") } }
+}
+
+priv fn section_variable_deploy(name: str) -> str {
+    if name.contains("/") { "" } else { "/api/stacks/$name/deploy" }
+}
+
+priv fn section_accounts_dispatch(op: u32, text: str) -> str fails { std.json.Bad } {
+    match op {
+        100u32 => std.json.encode(section_account_menu(std.json.decode<SectionAccountAccess>(text)?)),
+        101u32 => std.json.encode(section_account_controls(std.json.decode<SectionAccountProfile>(text)?)),
+        102u32 => std.json.encode(section_person_request(std.json.decode<SectionPersonDraft>(text)?)),
+        103u32 => std.json.encode(section_person_controls(std.json.decode<SectionPersonRow>(text)?)),
+        104u32 => std.json.encode(section_account_audit(std.json.decode<SectionAccountAudit>(text)?)),
+        105u32 => std.json.encode(section_registry_access(std.json.decode<SectionAccountAccess>(text)?)),
+        106u32 => std.json.encode(section_registry_identity(std.json.decode<SectionRegistryDraft>(text)?)),
+        107u32 => std.json.encode(section_registry_status(std.json.decode<SectionRegistryRow>(text)?)),
+        108u32 => std.json.encode(section_registry_event(std.json.decode<SectionRegistryEvent>(text)?)),
+        109u32 => std.json.encode(section_account_guide()),
+        110u32 => std.json.encode(section_alert_controls(std.json.decode<SectionAlertView>(text)?)),
+        111u32 => section_mute(std.json.decode<SectionMute>(text)?),
+        112u32 => std.json.encode(section_settings_outcome(std.json.decode<SectionSettingsJob>(text)?)),
+        113u32 => std.json.encode(section_alert_scope(std.json.decode<SectionAlertScope>(text)?)),
+        114u32 => std.json.encode(section_channel_labels(std.json.decode<SectionChannelStatus>(text)?)),
+        115u32 => std.json.encode(section_alert_rule_form(std.json.decode<SectionAlertRuleDraft>(text)?)),
+        116u32 => std.json.encode(section_variable_access(std.json.decode<SectionAccountAccess>(text)?)),
+        117u32 => section_variable_request(std.json.decode<SectionVariableDraft>(text)?),
+        118u32 => std.json.encode(section_variable_controls(std.json.decode<SectionVariableRow>(text)?)),
+        119u32 => std.json.encode(section_variable_deploy(std.json.decode<str>(text)?)),
+        _ => "",
+    }
+}

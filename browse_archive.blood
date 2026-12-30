@@ -1,0 +1,84 @@
+namespace hemodock
+
+priv fn browse_tar_prefix(path:str) -> str {
+    let end=path.len()
+    while end>=2 && path[end-2..end]=="2f" { end-=2 }
+    "${path[0..end]}2f"
+}
+
+// Archive names come from the Engine, not from the filesystem walk. Never
+// extract them, and do not forward traversal or absolute member names.
+priv fn browse_archive_member(hex:str) -> Vec<u8> fails { Problem } {
+    let raw=std.enc.hex_decode_vec(hex) ?? fail browse_reason("path")
+    if raw.is_empty() || raw[0]=='/' || raw.contains(0) { fail browse_reason("path") }
+    let start:u64=0
+    for i in 0..raw.len()+1 {
+        if i==raw.len() || raw[i]=='/' {
+            if i-start==2 && raw[start]=='.' && raw[start+1]=='.' { fail browse_reason("path") }
+            start=i+1
+        }
+    }
+    raw
+}
+
+@derive(std.Json)
+priv struct BrowseArchiveBatch {
+    rows:Vec<BrowseFacts>
+    done:bool
+}
+
+priv fn browse_archive(mut b:BrowseBridge,op:str,page:u64,download:str,batch:bool,mut started:bool) -> str needs { std.sys.Clock,TransferIO } fails { Problem } {
+    browse_call(mut b,"\"tar-in\"")?
+    let first=browse_fact<Option<BrowseFacts>>(mut b,"\"tar-next\"")? ?? fail browse_reason("missing")
+    if first.kind=="file" {
+        if op!="cat" && op!="get" { fail browse_reason("path") }
+        browse_call(mut b,"\"tar-file\"")?
+        return browse_file_data(mut b,-1,op,"",download,mut started)?
+    }
+    if first.kind!="folder" || (op!="get" && op!="ls") { fail browse_reason("special") }
+    let prefix=browse_tar_prefix(first.path)
+    if op=="get" {
+        browse_download(mut b,"folder.tar.gz",mut started)?
+        browse_call(mut b,"\"tar-out\"")?
+        while true {
+            let entry=browse_fact<Option<BrowseFacts>>(mut b,"\"tar-next\"")? ?? break
+            if !entry.path.starts_with(prefix) || entry.path.len()==prefix.len() { continue }
+            let raw=browse_archive_member(entry.path[prefix.len()..])?
+            if entry.kind=="file" || entry.kind=="link" || entry.kind=="folder" {
+                browse_call(mut b,"\"tar-copy\",\"${std.enc.hex_str(raw)}\"")?
+            }
+        }
+        browse_call(mut b,"\"tar-end\"")?
+        return ""
+    }
+    let rows:Vec<BrowseEntry>=[]
+    let retained:u64=0
+    let done=false
+    let command="\"tar-list\",\"$prefix\""
+    while !done {
+        let entries:Vec<BrowseFacts>=if batch {
+            let result=browse_fact<BrowseArchiveBatch>(mut b,command)?
+            if result.rows.len()>32 { fail transfer_error() }
+            done=result.done
+            move result.rows
+        } else {
+            let next=browse_fact<Option<BrowseFacts>>(mut b,"\"tar-next\"")? ?? break
+            [move next]
+        }
+        for entry in entries {
+            if !entry.path.starts_with(prefix) || entry.path.len()==prefix.len() { continue }
+            let trim=browse_tar_prefix(entry.path[prefix.len()..])
+            let leaf=trim[0..trim.len()-2].clone()
+            let raw=std.enc.hex_decode_vec(leaf) ?? fail transfer_error()
+            if raw.is_empty() || raw.contains('/') || raw.contains(0) || leaf=="2e" || leaf=="2e2e" { continue }
+            retained+=leaf.len()+entry.name.len()+entry.link.len()+256
+            if retained>16*1024*1024 { fail transfer_error() }
+            rows.push(browse_entry(leaf,entry,entry.kind,entry.link)?)
+        }
+    }
+    std.sort.sort_by_key(mut rows,|r:BrowseEntry| { r.name.clone() })
+    let slice:Vec<BrowseEntry>=[]
+    let from=std.num.min(page*100,rows.len())
+    for i in from..std.num.min(rows.len(),from+100) { slice.push(rows[i].clone()) }
+    browse_listing(slice,rows.len())
+}

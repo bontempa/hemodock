@@ -1,0 +1,351 @@
+namespace hd_browse
+
+priv extern service Os {
+    fn root() -> i32 = "hb_root";
+    fn dir(fd:i32,p:[u8]) -> i32 = "hb_dir";
+    fn pin(fd:i32,p:[u8]) -> i32 = "hb_pin";
+    fn reopen(fd:i32) -> i32 = "hb_reopen";
+    fn stat(fd:i32,p:[u8],mut out:[u8]) -> i32 = "hb_stat";
+    fn mkdir(fd:i32,p:[u8],mode:u32) -> i32 = "hb_mkdir";
+    fn rmdir(fd:i32,p:[u8],pin:i32) -> i32 = "hb_rmdir";
+    fn unlink(fd:i32,p:[u8],expected:[u8]) -> i32 = "hb_unlink";
+    fn rename(fd:i32,p:[u8],dest:[u8],expected:[u8]) -> i32 = "hb_rename";
+    fn link(f:i32,d:i32,p:[u8]) -> i32 = "hb_link";
+    fn cleanup(d:i32,p:[u8],f:i32) -> i32 = "hb_cleanup";
+    fn publish(f:i32,d:i32,p:[u8],dest:[u8],expected:[u8]) -> i32 = "hb_publish";
+    fn space(fd:i32,mut out:[u8]) -> i32 = "hb_space";
+    fn temp(fd:i32,mode:u32) -> i32 = "hb_temp";
+    fn attrs(fd:i32,mut out:[u8]) -> i32 = "hb_attrs";
+    fn xcopy(src:i32,dst:i32,key:[u8]) -> i32 = "hb_xcopy";
+    fn chown(fd:i32,uid:u32,gid:u32) -> i32 = "hb_chown";
+    fn chmod(fd:i32,mode:u32) -> i32 = "hb_chmod";
+    fn sync(fd:i32) -> i32 = "hb_sync";
+    fn readlink(fd:i32,p:[u8],mut out:[u8]) -> i32 = "hb_readlink";
+    fn names_open(fd:i32) -> u64 = "hb_names_open";
+    fn names_next(dir:u64,mut out:[u8]) -> i32 = "hb_names_next";
+    fn names_close(dir:u64) = "hb_names_close";
+    fn read(fd:i32,mut out:[u8]) -> i32 = "hb_read";
+    fn write_all(fd:i32,data:[u8]) -> i32 = "hb_write_all";
+    fn close(fd:i32) = "hb_close";
+    fn alarm() = "hb_alarm";
+}
+
+priv struct Fault { code:str }
+priv fn bad(code:str) -> Fault { Fault { code:code.clone() } }
+
+priv const METADATA_CAP:u64 = 16 * 1024 * 1024
+priv const BLOCK:u64 = 65536
+
+priv fn frame(tag:u8,data:[u8]) needs { Os } fails { Fault } {
+    if data.len()>METADATA_CAP || ((tag=='B' || tag=='I') && data.len()>BLOCK) { fail bad("failed") }
+    let head=std.bytes.Bytes.new()
+    head.push_bytes([tag]); head.push_u32_be(data.len().to_u32())
+    if Os.write_all(1,head.view_of())!=0 || Os.write_all(1,data)!=0 { fail bad("failed") }
+}
+
+priv fn field<T:std.Json>(args:[std.json.Value],i:u64) -> T fails { Fault } {
+    if i>=args.len() { fail bad("failed") }
+    std.json.decode<T>(std.json.encode(args[i])) ?? fail bad("failed")
+}
+
+priv fn must(rc:i32) -> i32 fails { Fault } {
+    if rc<0 {
+        fail bad(match rc { -2 => "missing", -3 => "exists", -4 => "path", -5 => "changed", _ => "failed" })
+    }
+    rc
+}
+
+priv fn hexvalue(text:str,limit:u64) -> Vec<u8> fails { Fault } {
+    if text.len()>2*limit { fail bad("path") }
+    std.enc.hex_decode_vec(text) ?? fail bad("path")
+}
+
+priv fn name(text:str) -> Vec<u8> fails { Fault } {
+    let raw=hexvalue(text,255)?
+    if raw.is_empty() || raw.contains(0) || raw.contains('/') || (raw[0]=='.' && (raw.len()==1 || (raw.len()==2 && raw[1]=='.'))) { fail bad("path") }
+    raw
+}
+
+@derive(Copy)
+priv struct Handle { id:i32, fd:i32, kind:u8 }
+priv struct Handles { entries:Vec<Handle> = [], next:i32 = 3, archive:ArchiveState = ArchiveState {} }
+
+// The worker sees only process-local opaque IDs. Reuse the bounded storage,
+// not IDs: late commands cannot address a different inode via a recycled fd.
+priv fn acquire(mut h:Handles,fd:i32,kind:u8) -> str needs { Os } fails { Fault } {
+    let _=must(fd)?
+    if h.entries.len()>=520 || h.next>=2147483647 { Os.close(fd); fail bad("failed") }
+    let id=h.next
+    h.next+=1
+    h.entries.push(Handle {id,fd,kind})
+    "$id"
+}
+
+priv fn handle(h:Handles,id:i32,kind:u8) -> i32 fails { Fault } {
+    for v in h.entries {
+        if v.id==id && (kind==0 || v.kind==kind) { return v.fd }
+    }
+    fail bad("path")
+}
+
+priv fn descriptor(h:Handles,args:[std.json.Value],i:u64,kind:u8) -> i32 fails { Fault } {
+    handle(h,field<i32>(args,i)?,kind)?
+}
+
+priv fn word(b:[u8],offset:u64) -> u64 {
+    let value:u64=0
+    for i in 0..8 { value|=b[offset+i].to_u64() << (8*i) }
+    value
+}
+
+priv fn signed(v:u64) -> i64 {
+    if v<=9223372036854775807 { return v.to_i64() }
+    -1-(~v).to_i64()
+}
+
+priv fn nanos(b:[u8],offset:u64) -> str {
+    let sec=signed(word(b,offset))
+    let sub=word(b,offset+8)
+    if sec==0 { return "$sub" }
+    let negative=sec<0
+    let whole=if negative { if sub==0 { (-(sec+1)).to_u64()+1 } else { (-(sec+1)).to_u64() } } else { sec.to_u64() }
+    let part=if negative && sub!=0 { 1000000000-sub } else { sub }
+    let sign=if negative { "-" } else { "" }
+    if whole==0 { return "$sign$part" }
+    let padded="${1000000000+part}"
+    "$sign$whole${padded[1..]}"
+}
+
+priv fn version(b:[u8]) -> str {
+    let tuple="(${word(b,0)}, ${word(b,8)}, ${signed(word(b,16))}, ${nanos(b,24)}, ${nanos(b,40)}, ${word(b,56)}, ${word(b,64)}, ${word(b,72)})"
+    std.enc.hex_str_in(std.crypto.sha256(std.bytes.of_str(tuple)),.Lower)
+}
+
+priv fn checked(fd:i32,p:[u8],tag:str,mut out:[u8]) needs { Os } fails { Fault } {
+    let rc=Os.stat(fd,p,mut out)
+    if rc== -2 { fail bad("changed") }
+    let _=must(rc)?
+    if version(out)!=tag { fail bad("changed") }
+}
+
+@derive(std.Json)
+priv struct Facts {
+    mode:u64
+    uid:u64
+    gid:u64
+    size:i64
+    changed:i64
+    tag:str
+    name:str
+}
+
+priv fn facts(d:i32,p:[u8]) -> Option<Facts> needs { Os } fails { Fault } {
+    let raw:[u8;80]=[0;80]
+    let rc=Os.stat(d,p,mut raw)
+    if rc== -2 { return .None }
+    let _=must(rc)?
+    let sec=signed(word(raw,24))
+    // The old adapter projected int(stat.st_mtime), not the exact ns stamp.
+    // Preserve its truncation and float rounding; version() uses exact totals.
+    let projected=(sec.to_f64()+word(raw,32).to_f64()*0.000000001).to_i64()
+    .Some(Facts {mode:word(raw,56),uid:word(raw,64),gid:word(raw,72),size:signed(word(raw,16)),
+        changed:projected,tag:version(raw),name:quote(p)})
+}
+
+priv fn names(d:i32) -> str needs { Os } fails { Fault } {
+    let dir=Os.names_open(d)
+    if dir==0 { fail bad("failed") }
+    defer Os.names_close(dir)
+    let response=std.bytes.Bytes.new()
+    response.push_bytes([91])
+    let raw:[u8;255]=[0;255]
+    while true {
+        let count=must(Os.names_next(dir,mut raw))?.to_u64()
+        if count==0 { break }
+        if response.len()+2*count+4>METADATA_CAP { fail bad("failed") }
+        if response.len()>1 { response.push_bytes([44]) }
+        response.push_bytes([34]); response.push_str(std.enc.hex_str_in(raw[0..count],.Lower)); response.push_bytes([34])
+    }
+    response.push_bytes([93])
+    response.to_str() ?? fail bad("failed")
+}
+
+priv fn attrs(fd:i32) -> str needs { Os } fails { Fault } {
+    let raw:[u8;65536]=[0;65536]
+    let n=Os.attrs(fd,mut raw)
+    if n<0 { fail bad("access") }
+    let keys:Vec<str>=[]
+    let start:u64=0
+    for i in 0..n.to_u64() {
+        if raw[i]==0 { keys.push(std.enc.hex_str_in(raw[start..i],.Lower)); start=i+1 }
+    }
+    if start!=n.to_u64() { fail bad("access") }
+    std.json.encode(keys)
+}
+
+priv fn output_file(fd:i32,limit:Option<u64>) needs { Os } fails { Fault } {
+    let raw:[u8;65536]=[0;65536]
+    let left=limit ?? 18446744073709551615
+    while left>0 {
+        let got=must(Os.read(fd,mut raw[0..std.num.min(left,BLOCK)]))?.to_u64()
+        if got==0 { break }
+        frame('B',raw[0..got])?
+        left-=got
+    }
+}
+
+priv fn input_file(fd:i32,length:u64) needs { Os } fails { Fault } {
+    let raw:[u8;65536]=[0;65536]
+    let left=length
+    while left>0 {
+        let got=Os.read(0,mut raw[0..std.num.min(left,BLOCK)])
+        if got<=0 { fail bad("short") }
+        let _=must(Os.write_all(fd,raw[0..got.to_u64()]))?
+        left-=got.to_u64()
+    }
+}
+
+priv fn volume(op:str,args:[std.json.Value],mut h:Handles) -> str needs { Os } fails { Fault } {
+    if op=="root" { return acquire(mut h,Os.root(),'d')? }
+    let id=field<i32>(args,1)?
+    let f=handle(h,id,0)?
+    if op=="close" {
+        Os.close(f)
+        for i in 0..h.entries.len() {
+            if h.entries[i].id==id { let _=h.entries.try_remove(i); break }
+        }
+        return "null"
+    }
+    if op=="stat-fd" {
+        let s=facts(f,[])? ?? fail bad("missing")
+        return "{\"mode\":${s.mode},\"uid\":${s.uid},\"gid\":${s.gid},\"size\":${s.size},\"changed\":${s.changed},\"tag\":\"${s.tag}\"}"
+    }
+    if op=="attrs" { return attrs(f)? }
+    if op=="read" || op=="stream" {
+        let limit:Option<u64>=if op=="read" { .Some(field<u64>(args,2)?) } else { .None }
+        output_file(handle(h,id,'f')?,limit)?; return "null"
+    }
+    if op=="write" { input_file(handle(h,id,'t')?,field<u64>(args,2)?)?; return "null" }
+    if op=="xcopy" {
+        let dst=descriptor(h,args,2,'t')?
+        let key=hexvalue(field<str>(args,3)?,255)?
+        if Os.xcopy(handle(h,id,'f')?,dst,key)!=0 { fail bad("metadata") }
+        return "null"
+    }
+    if op=="chown" { let _=must(Os.chown(handle(h,id,'t')?,field<u32>(args,2)?,field<u32>(args,3)?))?; return "null" }
+    if op=="chmod" { let _=must(Os.chmod(handle(h,id,'t')?,field<u32>(args,2)?))?; return "null" }
+    if op=="sync" { let _=must(Os.sync(f))?; return "null" }
+    if op=="publish-new" || op=="publish-replace" {
+        let tmp=handle(h,id,'t')?
+        let d=descriptor(h,args,2,'d')?
+        let swap=name(field<str>(args,3)?)?
+        let dest=name(field<str>(args,4)?)?
+        if swap==dest { fail bad("path") }
+        let raw:[u8;80]=[0;80]
+        if op=="publish-replace" { checked(d,dest,field<str>(args,5)?,mut raw)? }
+        if Os.link(tmp,d,swap)!=0 { fail bad("publish") }
+        let rc=Os.publish(tmp,d,swap,dest,if op=="publish-replace" { raw[..] } else { raw[0..0] })
+        // A successful rename removed our temporary name. If publication
+        // failed, only remove a name still referring to our staged inode.
+        if rc!=0 { let _=Os.cleanup(d,swap,tmp);let _=must(rc)? }
+        return "null"
+    }
+    let d=handle(h,id,'d')?
+    if op=="space" {
+        let raw:[u8;16]=[0;16]
+        let _=must(Os.space(d,mut raw))?
+        return "[${word(raw,0)},${word(raw,8)}]"
+    }
+    if op=="temp" { return acquire(mut h,Os.temp(d,field<u32>(args,2)?),'t')? }
+    if op=="names" { return names(d)? }
+    if op=="stats" {
+        let paths=field<Vec<str>>(args,2)?
+        let rows=std.bytes.Bytes.new()
+        rows.push_bytes([91])
+        for p in paths {
+            let row=std.json.encode(facts(d,name(p)?)?)
+            if rows.len()+row.len()+2>METADATA_CAP { fail bad("failed") }
+            if rows.len()>1 { rows.push_bytes([44]) }
+            rows.push_str(row)
+        }
+        rows.push_bytes([93])
+        return rows.to_str() ?? fail bad("failed")
+    }
+    let p=name(field<str>(args,2)?)?
+    if op=="dir" { return acquire(mut h,Os.dir(d,p),'d')? }
+    if op=="stat" { return std.json.encode(facts(d,p)?) }
+    if op=="readlink" {
+        let raw:[u8;4096]=[0;4096]
+        let got=must(Os.readlink(d,p,mut raw))?.to_u64()
+        let fields:Vec<str>=[std.enc.hex_str_in(raw[0..got],.Lower),quote(raw[0..got])]
+        return std.json.encode(fields)
+    }
+    if op=="file" || op=="dir-pin" {
+        let tag=field<str>(args,3)?
+        let pin=must(if op=="file" { Os.pin(d,p) } else { Os.dir(d,p) })?
+        let raw:[u8;80]=[0;80]
+        let rc=Os.stat(pin,[],mut raw)
+        let regular=(word(raw,56) & 61440)==32768
+        if rc!=0 || version(raw)!=tag || (op=="file" && !regular) { Os.close(pin); fail bad("changed") }
+        if op=="dir-pin" { return acquire(mut h,pin,'d')? }
+        defer Os.close(pin)
+        return acquire(mut h,Os.reopen(pin),'f')?
+    }
+    if op=="mkdir" { let _=must(Os.mkdir(d,p,field<u32>(args,3)?))?; return "null" }
+    if op=="rmdir" { let _=must(Os.rmdir(d,p,descriptor(h,args,3,'d')?))?; return "null" }
+    if op=="unlink" || op=="rename-new" {
+        let raw:[u8;80]=[0;80]
+        checked(d,p,field<str>(args,if op=="unlink" { 3 } else { 4 })?,mut raw)?
+        let _=must(if op=="unlink" { Os.unlink(d,p,raw) } else { Os.rename(d,p,name(field<str>(args,3)?)?,raw) })?
+        return "null"
+    }
+    fail bad("failed")
+}
+
+priv fn dispatch(args:[std.json.Value],mut h:Handles) -> str needs { Os, Archive } fails { Fault } {
+    let op=field<str>(args,0)?
+    if op=="version" {
+        if args.len()==2 && field<str>(args,1)?=="tar-list" { return "2" }
+        return "1"
+    }
+    if op.starts_with("tar-") || ((op=="read" || op=="stream") && field<i32>(args,1)?== -1) {
+        let file=if op=="tar-add" && field<str>(args,2)?=="file" { descriptor(h,args,9,'f')? } else { -1 }
+        return archive_dispatch(op,args,file,mut h.archive)?
+    }
+    volume(op,args,mut h)?
+}
+
+priv fn serve() needs { Os, Archive } fails { Fault } {
+    let byte:[u8;1]=[0]
+    let pending=std.bytes.Bytes.new()
+    let h=Handles {}
+    while true {
+        let n=must(Os.read(0,mut byte))?
+        if n==0 {
+            if !pending.is_empty() { fail bad("failed") }
+            return
+        }
+        if byte[0]==10 {
+            let line=pending.to_str() ?? fail bad("failed")
+            let args=std.json.decode<Vec<std.json.Value>>(line) ?? fail bad("failed")
+            let value=dispatch(args,mut h)?
+            frame('J',std.bytes.of_str(value))?
+            pending.consume(pending.len())
+        } else {
+            if pending.len()>=65535 { fail bad("failed") }
+            pending.push_bytes(byte)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Os, Archive } {
+        Os.alarm()
+        try { archive_ok(Archive.limit())?; serve()?; 0 } catch {
+            Fault { code } => {
+                let _=frame('E',std.bytes.of_str(code)) ?? ()
+                1
+            }
+        }
+    }
+}

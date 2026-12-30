@@ -9,7 +9,7 @@ priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
     for fd in move listeners { std.sys.Net.close_quiet(move fd) }
 }
 
-priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan, Journal } fails { std.sys.IoError, Usage, Problem } {
+priv fn run_server(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan, Journal } fails { std.sys.IoError, Usage, Problem } {
     if !s.lan.is_empty() && !lan_ok(s, -1, 2) {
         fail Usage { message: "--passwordless-lan needs an active private IPv4 interface matching --bind and prefix (16..30)" }
     }
@@ -18,19 +18,23 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
         let _ = std.sys.Fs.list(s.icons) ?? fail Problem { message: "--icons needs a readable directory" }
     }
     let state = Server { settings: s.clone(), token, host: std.sys.Env.hostname() ?? "" }
+    if !s.origin.is_empty() { pk_start(s,state.host)? }
     state.feed.url = std.sys.Env.var_non_empty("HEMODOCK_HEALTH_URL") ?? ""
     state.cores = core_count(std.sys.Fs.read_text("/proc/stat") ?? "")
     state.memory = total_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "--bind needs an IP address" }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer close_signals(move watcher)
-    // Listener 0 serves the application. Listener 1, when present, is health-only.
-    // Neither is polled until both are bound and registered successfully.
-    let listeners: Vec<std.os.Fd> = Vec.with_capacity(2)
+    // Listener 0 serves the application. Listener 1 is health-only.
+    // Listener 2 is the optional proxy. Poll only after every listener is ready.
+    let listeners: Vec<std.os.Fd> = Vec.with_capacity(3)
     defer close_listeners(move listeners)
     let addresses: Vec<std.sys.SocketAddr> = [addr]
     if !s.lan.is_empty() {
         addresses.push(std.sys.SocketAddr.parse_ip("127.0.0.1", s.port.to_u16()) ?? fail Problem { message: "invalid health address" })
+    }
+    if !s.lan.is_empty() && !s.origin.is_empty() {
+        addresses.push(std.sys.SocketAddr.parse_ip("127.0.0.1", s.proxy.to_u16()) ?? fail Problem { message: "invalid passkey address" })
     }
     let poll = std.sys.Poll.open()?
     defer close_poll(mut poll)
@@ -58,7 +62,7 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
     let events: Vec<std.sys.PollEvent> = []
     let clients: Vec<WebClient> = Vec.with_capacity(CLIENT_LIMIT)
     defer close_clients(mut poll, move clients)
-    let next_token: u64 = 5
+    let next_token: u64 = 6
     let due = std.sys.Clock.now()
     while true {
         let now = std.sys.Clock.now()
@@ -105,7 +109,7 @@ priv fn run_server(s: Settings) needs { std.sys.Unix, std.sys.Net, std.sys.Poll,
             if e.token.raw >= 4 && e.token.raw < 4+listeners.len() {
                 let index = e.token.raw-4
                 next_token += 1
-                if (try accept_client(mut poll, listeners[index], mut clients, next_token, s, index == 1)) is .Err(err) {
+                if (try accept_client(mut poll, listeners[index], mut clients, next_token, s, index == 1, index == 2 || (index == 0 && s.lan.is_empty() && !s.origin.is_empty()))) is .Err(err) {
                     // With no descriptors left the listener stays readable; pause instead of spinning.
                     if err.kind != .WouldBlock {
                         unregister(mut poll, listeners[index].borrow().raw_fd())

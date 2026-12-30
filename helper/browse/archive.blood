@@ -1,0 +1,188 @@
+namespace hd_browse
+
+priv extern service Archive {
+    fn limit() -> i32 = "hb_a_limit";
+    fn input() -> i32 = "hb_a_input";
+    fn next(mut out:[u8]) -> i32 = "hb_a_next";
+    fn text(which:i32,mut out:[u8]) -> i32 = "hb_a_text";
+    fn read(mut out:[u8]) -> i32 = "hb_a_read";
+    fn output() -> i32 = "hb_a_output";
+    fn header(path:[u8],kind:i32,copy:i32,size:u64,uid:u64,gid:u64,mode:u32,seconds:i64,link:[u8]) -> i32 = "hb_a_header";
+    fn write(data:[u8]) -> i32 = "hb_a_write";
+    fn finish() -> i32 = "hb_a_finish";
+    fn end() -> i32 = "hb_a_end";
+}
+
+priv const ARCHIVE_NAME_CAP:u64 = 16384
+
+@derive(std.Json)
+priv struct TarFacts {
+    path:str
+    name:str
+    kind:str
+    size:u64
+    changed:i64
+    uid:i64
+    gid:i64
+    mode:u32
+    link:str
+}
+
+@derive(Copy)
+priv struct TarMember {
+    kind:i32
+    size:u64
+    uid:u64
+    gid:u64
+    mode:u32
+    sec:i64
+    ns:u64
+}
+
+priv struct ArchiveState {
+    member:Option<TarMember> = .None
+    streaming:bool = false
+    remaining:u64 = 0
+}
+
+priv fn archive_ok(rc:i32) fails { Fault } {
+    if rc!=0 { fail bad("failed") }
+}
+
+priv fn archive_leaf(path:[u8]) -> str {
+    let end=path.len()
+    while end>0 && path[end-1]=='/' { end-=1 }
+    let start=end
+    while start>0 && path[start-1]!='/' { start-=1 }
+    quote(path[start..end])
+}
+
+// Match the listing projection before encoding names/metadata. Both text
+// fields are still bounds-checked for every input member, even skipped rows.
+priv fn archive_list_leaf(path:[u8],prefix:[u8]) -> bool {
+    let end=path.len()
+    while end>0 && path[end-1]=='/' { end-=1 }
+    if end<=prefix.len() { return false }
+    for i in 0..prefix.len() { if path[i]!=prefix[i] { return false } }
+    let leaf=path[prefix.len()..end]
+    for byte in leaf { if byte=='/' || byte==0 { return false } }
+    !(leaf[0]=='.' && (leaf.len()==1 || (leaf.len()==2 && leaf[1]=='.')))
+}
+
+priv fn archive_next(mut st:ArchiveState,prefix:[u8]) -> Option<TarFacts> needs { Archive } fails { Fault } {
+    st.member=.None; st.streaming=false; st.remaining=0
+    let words:[u8;56]=[0;56]
+    let rc=Archive.next(mut words)
+    if rc<0 { fail bad("failed") }
+    if rc==0 { return .None }
+    let item=TarMember {kind:word(words,0).to_i32(),size:word(words,8),uid:word(words,16),gid:word(words,24),
+        mode:word(words,32).to_u32(),sec:signed(word(words,40)),ns:word(words,48)}
+    let buf:[u8;16384]=[0;16384]
+    let path_len=Archive.text(0,mut buf)
+    if path_len<=0 { fail bad("path") }
+    let end=path_len.to_u64()
+    if item.kind==100 { while end>0 && buf[end-1]=='/' { end-=1 } }
+    st.member=.Some(item)
+    // Keep invalid signed identities visible to the parent's unsigned decoder,
+    // even when the name is outside the listing projection.
+    let uid=signed(item.uid)
+    let gid=signed(item.gid)
+    if !prefix.is_empty() && uid>=0 && gid>=0 && !archive_list_leaf(buf[0..end],prefix) {
+        if Archive.text(1,mut buf)<0 { fail bad("path") }
+        return .None
+    }
+    let path=std.enc.hex_str_in(buf[0..end],.Lower)
+    let name=archive_leaf(buf[0..end])
+    let link_len=Archive.text(1,mut buf)
+    if link_len<0 { fail bad("path") }
+    let link=quote(buf[0..link_len.to_u64()])
+    let kind=match item.kind { 102 => "file", 100 => "folder", 108 => "link", _ => "special" }
+    // The tar reader represents a PAX time as signed whole seconds and an
+    // unsigned decimal fraction (unlike a Linux stat timespec).
+    let fraction=item.ns.to_f64()*0.000000001
+    let changed=(item.sec.to_f64()+(if item.sec<0 { -fraction } else { fraction })).to_i64()
+    let row=TarFacts {path:move path,name:move name,kind,size:item.size,changed,
+        uid,gid,mode:item.mode,link:move link}
+    .Some(move row)
+}
+
+@derive(std.Json)
+priv struct TarListBatch {
+    rows:Vec<TarFacts>
+    done:bool
+}
+
+priv fn archive_list(mut st:ArchiveState,prefix:[u8]) -> str needs { Archive } fails { Fault } {
+    if prefix.is_empty() || prefix[prefix.len()-1]!='/' { fail bad("path") }
+    let rows:Vec<TarFacts>=[]
+    let done=false
+    // Bound work per command as well as the output (32 rows, each with
+    // a 16 KiB path and link). An empty batch does not imply end of input.
+    for _i in 0..32 {
+        let row=archive_next(mut st,prefix)?
+        if st.member.is_none() { done=true; break }
+        if row is .Some(value) { rows.push(move value) }
+    }
+    st.member=.None // listing never grants a copy/read cursor
+    std.json.encode(TarListBatch {rows:move rows,done})
+}
+
+priv fn archive_transfer(file:i32,count:u64,writing:bool) needs { Os, Archive } fails { Fault } {
+    let buf:[u8;65536]=[0;65536]
+    let left=count
+    while left>0 {
+        let span=std.num.min(left,BLOCK)
+        let got=if file>=0 { Os.read(file,mut buf[0..span]) } else { Archive.read(mut buf[0..span]) }
+        if got<=0 || got.to_u64()>span { fail bad("short") }
+        let data=buf[0..got.to_u64()]
+        if writing { archive_ok(Archive.write(data))? }
+        else { frame('B',data)? }
+        left-=got.to_u64()
+    }
+}
+
+priv fn archive_dispatch(op:str,args:[std.json.Value],file:i32,mut st:ArchiveState) -> str needs { Os, Archive } fails { Fault } {
+    if op=="tar-in" { archive_ok(Archive.input())?; return "null" }
+    if op=="tar-next" { return std.json.encode(archive_next(mut st,[])?) }
+    if op=="tar-list" { return archive_list(mut st,hexvalue(field<str>(args,1)?,ARCHIVE_NAME_CAP+1)?)? }
+    if op=="tar-out" { archive_ok(Archive.output())?; return "null" }
+    if op=="tar-end" { archive_ok(Archive.end())?; return "null" }
+    if op=="tar-file" {
+        let m=st.member ?? fail bad("failed")
+        if m.kind!=102 || st.streaming { fail bad("failed") }
+        st.streaming=true; st.remaining=m.size
+        return "null"
+    }
+    if op=="stream" || op=="read" {
+        if !st.streaming { fail bad("failed") }
+        let n=if op=="read" { std.num.min(field<u64>(args,2)?,st.remaining) } else { st.remaining }
+        archive_transfer(-1,n,false)?
+        st.remaining-=n
+        return "null"
+    }
+    let path=hexvalue(field<str>(args,1)?,ARCHIVE_NAME_CAP)?
+    if path.is_empty() || path.contains(0) { fail bad("path") }
+    if op=="tar-copy" {
+        let m=st.member ?? fail bad("failed")
+        if st.streaming || (m.kind!=102 && m.kind!=100 && m.kind!=108) { fail bad("special") }
+        let target:[u8;16384]=[0;16384]
+        let n=Archive.text(1,mut target)
+        if n<0 { fail bad("path") }
+        archive_ok(Archive.header(path,m.kind,1,m.size,m.uid,m.gid,m.mode,m.sec,target[0..n.to_u64()]))?
+        if m.kind==102 { archive_transfer(-1,m.size,true)? }
+        archive_ok(Archive.finish())?
+        return "null"
+    }
+    if op=="tar-add" {
+        let name=field<str>(args,2)?
+        let kind=match name { "file" => 102i32, "folder" => 100i32, "link" => 108i32, _ => fail bad("special") }
+        let link=hexvalue(field<str>(args,8)?,ARCHIVE_NAME_CAP)?
+        let size=field<u64>(args,3)?
+        if kind==102 && file<0 { fail bad("path") }
+        archive_ok(Archive.header(path,kind,0,size,field<u64>(args,4)?,field<u64>(args,5)?,field<u32>(args,6)?,field<i64>(args,7)?,link))?
+        if kind==102 { archive_transfer(file,size,true)? }
+        archive_ok(Archive.finish())?
+        return "null"
+    }
+    fail bad("failed")
+}

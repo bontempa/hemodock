@@ -1,0 +1,45 @@
+namespace hd_browse
+
+priv fn hex_digit(n:u32) -> str {
+    let hex="0123456789abcdef"
+    let i=n.to_u64() & 15
+    hex[i..i+1].clone()
+}
+
+priv fn quote_escape(mut out:str,n:u32) {
+    if n<256 { out.push("\\x"); out.push(hex_digit(n >> 4)); out.push(hex_digit(n)); return }
+    out.push("\\u")
+    let shift:u32=if n>=1048576 { 20 } else { if n>=65536 { 16 } else { 12 } }
+    while true {
+        out.push(hex_digit(n >> shift))
+        if shift==0 { break }
+        shift-=4
+    }
+}
+
+// Decode a scalar without destroying undecodable filename bytes. On a bad
+// sequence advance one byte, just as the previous surrogateescape adapter did.
+priv fn quote(raw:[u8]) -> str {
+    let out=""
+    let i:u64=0
+    while i<raw.len() {
+        let b=raw[i]
+        let width:u64=if b<128 { 1 } else { if b<194 { 0 } else { if b<224 { 2 } else { if b<240 { 3 } else { if b<245 { 4 } else { 0 } } } } }
+        if width==0 || i+width>raw.len() { quote_escape(mut out,b.to_u32()); i+=1; continue }
+        let cp:u32=if width==1 { b.to_u32() } else { b.to_u32() & (127u32 >> width.to_u32()) }
+        let valid=true
+        for j in 1..width {
+            let c=raw[i+j].to_u32()
+            if c<128 || c>=192 { valid=false; break }
+            cp=(cp << 6) | (c & 63)
+        }
+        if !valid || (width==3 && cp<2048) || (width==4 && cp<65536) || (cp>=55296 && cp<=57343) || cp>1114111 {
+            quote_escape(mut out,b.to_u32()); i+=1; continue
+        }
+        if cp==92 { out.push("\\\\") }
+        else if printable(cp) { out.push(std.text.from_utf8_slice(raw[i..i+width]) ?? "") }
+        else { quote_escape(mut out,cp) }
+        i+=width
+    }
+    out
+}

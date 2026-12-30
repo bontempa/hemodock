@@ -20,12 +20,11 @@ const UI_USERS: str = r##"<style>
 (() => {
   'use strict';
   const { $,el,button,api,head,table,dialog,confirm,toast }=HD;
-  const roles=['viewer','operator','manager','shell','administrator'];
-  const help=['Can see stacks, logs and activity.','Can also start, stop, restart and deploy existing stacks.','Can also create, change and remove resources.','Can also open a command line in containers.','Can also manage accounts, servers and secrets.'];
+  const menu=o=>DockClient.run(100,{level:o.level,manage:!!o.manage_allowed,limited:!!o.limited,passwordless:!!o.passwordless_lan});
   const when=t=>t?HD.date(t):'Never', delay=()=>new Promise(ok=>setTimeout(ok,180));
   const row=(...items)=>{const n=el('div','','user-row');n.append(...items);return n;};
   const field=(name,label,type='text',value='')=>({name,label,type,value,required:true});
-  const role=(value='viewer',max=5)=>({...field('role','Role','select',value),options:roles.slice(0,max).map(r=>[r,HD.cap(r)])});
+  const role=(value='viewer',roles=DockClient.run(109,{}).map(x=>x.role))=>({...field('role','Role','select',value),options:roles.map(r=>[r,HD.cap(r)])});
   const current=()=>field('current','Current password','password');
   const password=()=>field('password','New password (at least 12 characters)','password');
   const token=$('token'), target=document.querySelector('label[for=token]');
@@ -48,8 +47,8 @@ const UI_USERS: str = r##"<style>
   };
   $('login').addEventListener('submit',()=>{if(token.value) $('accountName').value=$('accountPassword').value=$('accountCode').value='';});
   const peopleLink=()=>document.querySelector('#moreList a[href="#people"]');
-  HD.accountMenu=o=>{ peopleLink().hidden=o.passwordless_lan||o.level<5||o.limited||!o.manage_allowed;
-    const apps=document.querySelector('#moreList a[href="#apps"]'); if(apps) apps.hidden=o.limited; };
+  HD.accountMenu=o=>{ const access=menu(o); peopleLink().hidden=!access.people;
+    const apps=document.querySelector('#moreList a[href="#apps"]'); if(apps) apps.hidden=!access.apps; };
   const path='/api/users/';
   const call=async(action,body)=>{
     let out=await api(path+action,body);
@@ -66,10 +65,12 @@ const UI_USERS: str = r##"<style>
   function once(title,value){
     dialog({title,note:'Save this somewhere private. It will not be shown again.',body:el('div',value,'user-code'),accept:'Done',run:()=>{}});
   }
-  function setup(name,refresh){
-    call('setup',{}).then(id=>{
-      const uri=`otpauth://totp/Hemodock:${name}?secret=${id}&issuer=Hemodock`, box=el('div'), a=el('a','Open authenticator');
-      a.href=uri;box.append(qr(uri),el('div',id,'user-code'),a);
+  function setup(refresh){
+    call('setup',{}).then(({secret:id,uri,qr_path})=>{
+      const box=el('div'), a=el('a','Open authenticator');
+      const n=HD.svg('svg',{viewBox:'-4 -4 49 49',width:245,height:245,role:'img','aria-label':'Scan with an authenticator','shape-rendering':'crispEdges'});
+      n.append(HD.svg('rect',{x:-4,y:-4,width:49,height:49,fill:'white'}),HD.svg('path',{d:qr_path,fill:'black'}));
+      a.href=uri;box.append(n,el('div',id,'user-code'),a);
       const d=dialog({title:'Two-step sign-in',note:'Scan this with an authenticator, then enter its six-digit code.',fields:[current(),field('code','Code')],body:box,accept:'Turn on',run:async v=>{
         const codes=await call('confirm',{...v,id});once('Recovery codes',codes.join('\n'));refresh();
       }});
@@ -77,15 +78,16 @@ const UI_USERS: str = r##"<style>
     }).catch(e=>toast(e.message,true));
   }
   async function mine(root){
-    if(HD.data.passwordless_lan){root.replaceChildren(el('p','Everyone on this network is an administrator. Accounts are off while passwordless access is on.'));return;}
+    if(!menu(HD.data).account){root.replaceChildren(el('p','Everyone on this network is an administrator. Accounts are off while passwordless access is on.'));return;}
     const {info,keys,sessions}=await call('me'), refresh=()=>mine(root).catch(e=>toast(e.message,true));
     if(!root.isConnected)return;
     root.replaceChildren();head(root,'My account',info.name+' · '+HD.cap(info.role));
-    if(info.name==='admin')root.append(el('p','The emergency access token has no password or two-step sign-in. Use People to add a personal account.','dim'));
-    else {
-      root.append(row(button('Change password',()=>dialog({title:'Change password',note:'This ends all sessions and revokes your keys.',fields:[current(),password(),...(info.two_step?[field('code','Two-step or recovery code')]:[])],run:async v=>{await call('password',v);location.assign(location.pathname);}})),info.two_step?el('span','Two-step sign-in is on','ok'):button('Set up two-step sign-in',()=>setup(info.name,refresh))));
+    const controls=DockClient.run(101,{name:info.name,role:info.role,two_step:info.two_step});
+    if(controls.emergency)root.append(el('p','The emergency access token has no password or two-step sign-in. Use People to add a personal account.','dim'));
+    if(controls.password){
+      root.append(row(button('Change password',()=>dialog({title:'Change password',note:'This ends all sessions and revokes your keys.',fields:[current(),password(),...(controls.code?[field('code','Two-step or recovery code')]:[])],run:async v=>{await call('password',v);location.assign(location.pathname);}})),controls.setup?button('Set up two-step sign-in',()=>setup(refresh)):el('span','Two-step sign-in is on','ok')));
     }
-    head(root,'API keys','',button('New key',()=>dialog({title:'New API key',fields:[field('name','Key name'),role('viewer',roles.indexOf(info.role)+1),{name:'expires',type:'date',label:'Expires at midnight (optional)'}],run:async v=>{
+    head(root,'API keys','',button('New key',()=>dialog({title:'New API key',fields:[field('name','Key name'),role('viewer',controls.roles),{name:'expires',type:'date',label:'Expires at midnight (optional)'}],run:async v=>{
       once('API key',await call('key',{...v,expires:v.expires?new Date(v.expires+'T00:00').getTime()/1000:0}));refresh();
     }})));
     root.append(table({rows:keys,columns:[{title:'Name',get:k=>k.name},{title:'Role',get:k=>HD.cap(k.role)},{title:'Expires',get:k=>when(k.expires)},{title:'Last used',get:k=>when(k.last)},{title:'',get:k=>button('Revoke',()=>confirm('Revoke '+k.name+'?','Apps using this key will lose access.','Revoke',async()=>{await call('revoke',{name:k.name});refresh();}))}]}));
@@ -93,91 +95,41 @@ const UI_USERS: str = r##"<style>
     root.append(table({rows:sessions,key:x=>x.id,columns:[{title:'Address',get:x=>x.address+(x.current?' · Here':'')},{title:'Expires',get:x=>when(x.until)},{title:'',get:x=>button('End session',()=>call('end',{id:x.id}).then(()=>x.current?location.reload():refresh()).catch(e=>toast(e.message,true)))}]}));
   }
   async function people(root){
-    const rows=await call('list');if(!root.isConnected)return;
+    const profiles=await call('list');
+    if(!root.isConnected)return;
+    const user=HD.data.user || (await call('me')).info.name;
+    if(!root.isConnected)return;
+    const rows=profiles.map(p=>({...p,controls:DockClient.run(103,{name:p.name,user,disabled:p.disabled,two_step:p.two_step,stacks:p.stacks})}));
     const refresh=()=>people(root).catch(e=>toast(e.message,true));
     function edit(p){
       const stacks={name:'stacks',label:'Allowed stacks',help:'Separate names with commas. Leave blank for every stack.',value:p?.stacks.join(', ')};
       dialog({title:p?'Access for '+p.name:'Add person',fields:[...(p?[]:[field('name','Name'),password()]),role(p?.role),stacks],note:p?'Saving signs them out and revokes their keys.':'Use lowercase letters, numbers, hyphens or underscores.',run:async v=>{
-        await call(p?'role':'add',{name:p?.name,...v,stacks:v.stacks?v.stacks.split(',').map(s=>s.trim()):[]});refresh();
+        const {action,...request}=DockClient.run(102,{existing:p?.name,name:v.name,role:v.role,stacks:v.stacks});
+        await call(action,{...v,...request});refresh();
       }});
     }
     function actions(p){
-      const act=(label,key)=>button(label,()=>confirm(`${label} for ${p.name}?`,'This ends their sessions and revokes all keys.',label,async()=>{await call(key,{name:p.name,disabled:!p.disabled});refresh();}));
+      const act=({label,action,disabled})=>button(label,()=>confirm(`${label} for ${p.name}?`,'This ends their sessions and revokes all keys.',label,async()=>{await call(action,{name:p.name,disabled});refresh();}));
       const reset=button('Set password',()=>dialog({title:'Set password for '+p.name,note:'This ends their sessions and revokes their keys. Two-step sign-in stays as it is.',fields:[password()],accept:'Set password',run:async v=>{
         await call('reset-password',{name:p.name,...v});toast('Password changed.');refresh();
       }}));
-      return row(button('Edit',()=>edit(p)),...(p.name===HD.data.user?[]:[reset]),act(p.disabled?'Enable':'Disable','disable'),...(p.two_step?[act('Reset two-step','reset-two-step')]:[]),act('Remove account','remove'));
+      return row(button('Edit',()=>edit(p)),...(p.controls.reset_password?[reset]:[]),...p.controls.actions.map(act));
     }
     root.replaceChildren();head(root,'People','',button('Add person',()=>edit(), 'primary'));
-    const guide=el('div','','user-help card');roles.forEach((r,i)=>{const n=el('div');n.append(el('strong',HD.cap(r)),el('p',help[i],'dim'));guide.append(n);});root.append(guide);
-    root.append(table({rows,columns:[{title:'Name',get:p=>p.name+(p.disabled?' · Disabled':'')},{title:'Role',get:p=>HD.cap(p.role)},{title:'Stacks',get:p=>p.stacks.join(', ')||'All'},{title:'Created',get:p=>when(p.created)},{title:'Last sign-in',get:p=>when(p.last)},{title:'Two-step',get:p=>p.two_step?'On':'Off'},{title:'',get:actions}],empty:'No personal accounts yet.'}));
+    const guide=el('div','','user-help card');DockClient.run(109,{}).forEach(({role,help})=>{const n=el('div');n.append(el('strong',HD.cap(role)),el('p',help,'dim'));guide.append(n);});root.append(guide);
+    root.append(table({rows,columns:[{title:'Name',get:p=>p.controls.title},{title:'Role',get:p=>HD.cap(p.role)},{title:'Stacks',get:p=>p.controls.scope},{title:'Created',get:p=>when(p.created)},{title:'Last sign-in',get:p=>when(p.last)},{title:'Two-step',get:p=>p.two_step?'On':'Off'},{title:'',get:actions}],empty:'No personal accounts yet.'}));
     const filter=el('input');filter.placeholder='Filter activity';filter.type='search';HD.label(filter,'Filter activity');head(root,'Audit','Latest 200 matches',filter,button('Refresh',refresh));
-    const events=(await call('audit')).reverse().map((x,id)=>({...x,id}));
+    const events=(await call('audit')).map((x,id)=>({...x,id}));
     const list=table({key:x=>x.id,columns:['at','person','address','action','target','outcome'].map(k=>({title:k==='at'?'Time':HD.cap(k),get:x=>k==='at'?when(x[k]):x[k]||'—'}))});
-    root.append(list);filter.oninput=()=>list.update(events.filter(x=>Object.values(x).join(' ').toLowerCase().includes(filter.value.toLowerCase())).slice(0,200));filter.oninput();
+    root.append(list);filter.oninput=()=>list.update(DockClient.run(104,{rows:events,query:filter.value}).map(i=>events[i]));filter.oninput();
   }
-  for(const [id,title,load] of [['account','My account',mine],['people','People',people]]){
-    HD.addView({id,title,path:'M12 3a4 4 0 1 1 0 8 4 4 0 1 1 0-8M4 21a8 8 0 0 1 16 0Z',render(root){
+  for(const [id,load] of [['account',mine],['people',people]]){
+    HD.addView({id,render(root){
       const box=el('div','','account-body');box.style.cssText='display:grid;gap:16px;min-width:0';root.replaceChildren(box);
       load(box).catch(e=>{box.append(el('p',HD.data.passwordless_lan?'Passwordless access is on. Accounts are off.':e.message));});
     }});
   }
   peopleLink().hidden=true;
 
-  // QR version 6-L: byte mode, two 68-byte blocks, 18 parity bytes each, mask 0.
-  function qr(uri) {
-    const data = [...new TextEncoder().encode(uri)], words = [64 | data.length >> 4];
-    if (data.length > 134) throw Error('Account label is too long.');
-    let last = data.length;
-    for (const b of data) { words.push((last & 15) << 4 | b >> 4); last = b; }
-    words.push((last & 15) << 4);
-    for (let i = 0; words.length < 136; i++) words.push(i % 2 ? 17 : 236);
-    function mul(a,b) {
-      let v = 0;
-      while (b) { if (b & 1) v ^= a; b >>= 1; a <<= 1; if (a & 256) a ^= 285; }
-      return v;
-    }
-    let poly = [1];
-    for (let i = 0, p = 1; i < 18; i++, p = mul(p,2)) {
-      poly.push(0);
-      for (let j = poly.length - 1; j; j--) poly[j] ^= mul(poly[j-1],p);
-    }
-    const blocks = [0,68].map(i => {
-      const b = words.slice(i,i+68), parity = Array(18).fill(0);
-      for (const x of b) {
-        const lead = x ^ parity.shift(); parity.push(0);
-        for (let j = 0; j < 18; j++) parity[j] ^= mul(lead,poly[j+1]);
-      }
-      return b.concat(parity);
-    });
-    const bytes = blocks[0].flatMap((b,i) => [b,blocks[1][i]]), m = Array.from({length:41},()=>[]);
-    for (let i=0;i<41;i++) m[i][6]=m[6][i]=!(i%2);
-    for (const [x,y] of [[3,3],[37,3],[3,37],[34,34]]) {
-      const align = x===34, size = align ? 2 : 4;
-      for (let a=-size;a<=size;a++) for (let b=-size;b<=size;b++) {
-        const d=Math.max(Math.abs(a),Math.abs(b));
-        if (m[y+a] && x+b>=0 && x+b<41) m[y+a][x+b]=align ? d!==1 : d!==2 && d!==4;
-      }
-    }
-    for (let i=0;i<15;i++) {
-      const bit = (0x77c4 >> i)&1;
-      if (i<8) m[i<6?i:i+1][8]=bit; else m[8][i===8?7:14-i]=bit;
-      if (i<8) m[8][40-i]=bit; else m[26+i][8]=bit;
-    }
-    m[33][8]=1;
-    let k=0, up=true, path='';
-    for (let x=40;x>0;x-=2,up=!up) {
-      if (x===6) x--;
-      for (let i=0;i<41;i++) for (let j=x;j>=x-1;j--) {
-        const y=up?40-i:i;
-        if (m[y][j]!==undefined) continue;
-        m[y][j]=((bytes[k>>3]>>(7-k%8))&1)^Number((j+y)%2===0); k++;
-      }
-    }
-    m.forEach((row,y)=>row.forEach((v,x)=>{if(v) path+=`M${x} ${y}h1v1h-1z`;}));
-    const n=HD.svg('svg',{viewBox:'-4 -4 49 49',width:245,height:245,role:'img','aria-label':'Scan with an authenticator','shape-rendering':'crispEdges'});
-    n.append(HD.svg('rect',{x:-4,y:-4,width:49,height:49,fill:'white'}),HD.svg('path',{d:path,fill:'black'}));
-    return n;
-  }
 })();
 </script>"##

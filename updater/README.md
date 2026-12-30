@@ -7,12 +7,13 @@ The only C code handles directory locking, path checks, mount identity and durab
 
 ## Build and prove offline
 
-From `updater/` with Blood 0.0.25:
+From `updater/` with Blood 0.0.28:
 
 ```sh
 blood check && blood lint && blood test
 blood build --release -o hemodock-update
 python3 tests/fixture.py ./hemodock-update
+python3 tests/status.py ./hemodock-update
 d=$(mktemp -d)
 cc -Wall -Wextra -Werror journal.c tests/mount.c -Wl,--wrap=stat,--wrap=statx,--wrap=realpath,--wrap=open,--wrap=close,--wrap=fstat,--wrap=fstatfs,--wrap=ioctl -o "$d/hdu-mount-test"
 "$d/hdu-mount-test"
@@ -35,15 +36,27 @@ this test on an unapproved host.
 
 ```text
 hemodock-update --dry-run|--apply ALLOW.json /absolute/private/state /absolute/path/to/docker
+hemodock-update status --json /absolute/private/state
 ```
 
-All four arguments are required. Use one existing owner-only state directory
-(mode 0700) for every invocation. The engine path is trusted executable code.
+All four arguments are required for dry run and apply. Use one existing
+owner-only state directory (mode 0700) for every invocation. The engine path is
+trusted executable code.
 Dry run reads the local engine and rendered configuration, records eligibility,
 and **does not pull or predict remote changes**. Apply pulls and can replace
 containers. Exit 0 means completed (including excluded, held and unchanged);
 1 means failure, including a successful rollback; 2 means usage/lock error.
 First error stops the session. Successful earlier services remain updated.
+
+`status --json` reads receipts only. Pass the absolute state directory without
+a trailing slash. It does not read the allowlist, call Docker,
+create a receipt or remove a hold. The JSON has a `pending` boolean (whether a
+hold exists) and a `receipts` array, sorted by filename. Each entry contains a
+`name` and `status`: `pending` if the hold links to that receipt, `completed`
+if the journal has a valid final completion record, or `incomplete` otherwise.
+A legacy hold can set `pending` without identifying a receipt. A busy or unsafe
+state directory, or an unreadable receipt, exits 2 without partial JSON. Exit 0
+means the report was read, not that a service is healthy or safe to replay.
 
 Copy `allow.example.json` as a starting point only. Its dashboard, media and
 protected targets are fictional, not host inventory. Authorize only audited
@@ -55,7 +68,7 @@ manifests and environment inputs trusted. Configure each service independently:
 
 - `approve`: empty for tracking the configured tag; `hold` for no pull;
   `sha256:` + 64 lowercase hex digits to pull only that repository digest.
-  Case-insensitive `postgres`, `vehicle`, `tesla`, `hemovane` or `fin`
+  Case-insensitive `postgres`, `vehicle` or `fin`
   substring matches anywhere in a project name, service name or image reference
   require an approved digest. The broad `fin` match can also catch unrelated
   names. Explicitly gate sensitive aliases that do not match. Promote a digest

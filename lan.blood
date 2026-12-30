@@ -2,6 +2,7 @@
 namespace hemodock
 
 pub extern service Lan {
+    fn verify(key: [u8], sig: [u8], data: [u8]) -> i32 = "hemodock_verify";
     fn peer(fd: i32, mut buf: [u8]) -> u64 = "hemodock_peer";
     fn local(fd: i32) -> i32 = "hemodock_local";
     fn check(fd: i32, addr: [u8], network: [u8], listener: i32) -> i32 = "hemodock_lan";

@@ -1,0 +1,231 @@
+/// Pure dashboard policy. Local dates, Intl numbers and browser effects stay in the host.
+namespace hemodock_client
+
+@derive(std.Json)
+struct HistoryLine { index: u64, day: Option<str> = .None }
+
+priv fn history_days(days: Vec<str>) -> Vec<HistoryLine> {
+    let out: Vec<HistoryLine> = []
+    let previous = ""
+    for i in 0..days.len() {
+        let day = days[i]
+        if day != previous {
+            previous = day.clone()
+            out.push(HistoryLine { index: i, day: .Some(day.clone()) })
+        }
+        out.push(HistoryLine { index: i })
+    }
+    out
+}
+
+@derive(std.Json)
+struct ComparisonPoint { cpu: str, memory: str, at: str }
+@derive(std.Json)
+struct Comparison { action: str, before: Option<ComparisonPoint> = .None, after: Option<ComparisonPoint> = .None }
+
+priv fn point_caption(p: Option<ComparisonPoint>) -> str {
+    match p {
+        .None => "unavailable",
+        .Some(v) => "${v.cpu} CPU · ${v.memory} RAM (${v.at})",
+    }
+}
+
+priv fn comparison(input: Comparison) -> str {
+    if input.action != "image update" && input.action != "recreated" { return "" }
+    let before = point_caption(input.before)
+    let after = point_caption(input.after)
+    "Before: ${before} · After: ${after}"
+}
+
+@derive(std.Json)
+struct Chart {
+    kind: str
+    panel: bool
+    cores: u64 = 0
+    capacity: str = ""
+    length: u64
+    index: Option<u64> = .None
+    event: str = "render"
+    key: str = ""
+    distance: f64 = 0.0
+    width: f64 = 0.0
+    now: f64 = 0.0
+    step: f64 = 0.0
+}
+@derive(std.Json)
+struct ChartRead {
+    title: str
+    range: str = "10 min"
+    label: str
+    tooltip: str
+    caption: str
+    at: Option<f64> = .None
+    index: Option<u64> = .None
+    sample: Option<u64> = .None
+    offset: f64 = 100.0
+    max: u64
+    current: u64
+    consume: bool
+    apply: bool
+}
+
+priv fn chart(input: Chart) -> ChartRead {
+    let cpu = input.kind == "cpu"
+    let title = if cpu { "CPU" } else { "Memory" }
+    let tooltip = if cpu { "Combined CPU as a share of all cores" } else { "Combined memory against total RAM" }
+    let consume = input.event == "key" && (input.key == "ArrowLeft" || input.key == "ArrowRight")
+    let apply = input.event != "key" || consume
+    let max = if input.length == 0 { 0u64 } else { input.length - 1 }
+    let index = input.index ?? 0u64
+    let proposed: Option<u64> = match input.event {
+        "clear" => .None,
+        "pointer" => if input.width > 0.0 {
+            let n = input.distance * 119.0 / input.width
+            .Some(if n <= 0.0 { 0u64 } else if n >= max.to_f64() { max } else { (n + 0.5).to_u64() })
+        } else { .None },
+        "key" => if !consume { input.index } else if input.key == "ArrowLeft" {
+            .Some(if index >= max { max } else { index + 1 })
+        } else { .Some(if index == 0 { 0u64 } else { index - 1 }) },
+        _ => input.index,
+    }
+    let index: Option<u64> = if input.length == 0 { .None } else {
+        match proposed { .None => .None, .Some(n) => .Some(if n > max { max } else { n }) }
+    }
+    let n = index ?? 0u64
+    let caption = if cpu {
+        if input.panel { "of one core" } else if input.cores == 0 { "—" }
+        else if input.cores == 1 { "of 1 core" } else { "of ${input.cores} cores" }
+    } else if input.capacity.is_empty() { "" }
+    else if input.panel { "limit ${input.capacity}" } else { "of ${input.capacity}" }
+    ChartRead { title, label: "${title} history", tooltip, caption, index,
+        at: if index.is_some() { .Some(input.now - n.to_f64() * input.step) } else { .None },
+        sample: if input.length == 0 { .None } else { .Some(max - n) },
+        offset: 100.0 - 100.0 * n.to_f64() / 119.0, max, current: max - n, consume, apply }
+}
+
+@derive(std.Json)
+struct InspectLogs { channel: str, query: str, needle: str, rows: Vec<LogRow> }
+@derive(std.Json)
+struct InspectMark { index: u64, spans: Vec<u64>, stream: str, severity: str }
+@derive(std.Json)
+struct InspectWindow { count: u64, count_suffix: str, show_lines: bool, empty: str, finding: bool, rows: Vec<InspectMark> }
+
+priv fn stream_label(stream: str) -> str { if stream == "err" { "stderr" } else { "stdout" } }
+
+// Match the legacy ASCII word boundaries of the non-Unicode browser regex.
+priv fn word(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 }
+priv fn severity(stream: str, text: str) -> str {
+    if stream == "err" { return "hot" }
+    let begin = 0u64
+    let warned = false
+    for i in 0..text.len()+1 {
+        if i != text.len() && word(text.byte(i)) { continue }
+        if begin < i {
+            let term = text[begin..i]
+            if term == "ERROR" || term == "FATAL" || term == "PANIC" || term == "FAILED" { return "hot" }
+            if term == "WARN" || term == "WARNING" { warned = true }
+        }
+        begin = i + 1
+    }
+    if warned { "warn" } else { "" }
+}
+
+priv fn inspect_logs(input: InspectLogs) -> InspectWindow {
+    let matches = select_logs(Logs { channel: input.channel.clone(), query: input.query.clone(), needle: input.needle.clone(), rows: input.rows.clone() })
+    let out: Vec<InspectMark> = []
+    for m in matches.rows {
+        let l = input.rows[m.index]
+        out.push(InspectMark { index: m.index, spans: m.spans.clone(), stream: stream_label(l.stream), severity: severity(l.stream, l.text) })
+    }
+    let filtering = !input.query.is_empty()
+    let empty = if !out.is_empty() { "" } else if filtering { "No matches." } else if input.channel == "err" {
+        "No stderr lines in this log window."
+    } else if input.channel == "out" { "No stdout lines in this log window." } else { "No log lines." }
+    InspectWindow { count: matches.count, count_suffix: if !filtering { "" } else if matches.count == 1 { " match" } else { " matches" },
+        show_lines: !filtering && !input.channel.is_empty(), empty, finding: !input.needle.is_empty(), rows: out }
+}
+
+@derive(std.Json)
+struct Hit { count: u64, index: u64, retained: Option<u64> = .None, reset: bool = false, delta: i64 = 0, finding: bool = false }
+@derive(std.Json)
+struct HitRead { index: u64, ordinal: u64, disabled: bool, empty: str, reveal: bool }
+
+priv fn log_hit(h: Hit) -> HitRead {
+    if h.count == 0 {
+        return HitRead { index: 0, ordinal: 0, disabled: true, empty: if h.finding { "No matches" } else { "" }, reveal: false }
+    }
+    let requested = if h.reset { 0u64 } else { h.retained ?? h.index }
+    let index = if requested >= h.count { h.count - 1 } else { requested }
+    if h.delta != 0 {
+        let step = h.delta % h.count.to_i64()
+        index = ((index.to_i64() + step + h.count.to_i64()) % h.count.to_i64()).to_u64()
+    }
+    HitRead { index, ordinal: index + 1, disabled: false, empty: "", reveal: h.reset || h.delta != 0 }
+}
+
+@derive(std.Json)
+struct LogScroll {
+    event: str
+    shown: bool = false
+    checked: bool = false
+    paused: bool = false
+    remaining: f64 = 0.0
+    client_height: f64 = 0.0
+    height: f64 = 0.0
+    width: f64 = 0.0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    left: f64 = 0.0
+    right: f64 = 0.0
+}
+@derive(std.Json)
+struct LogScrollRead { pause: Option<bool> = .None, end: bool = false, fetch: bool = false, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+priv fn log_scroll(s: LogScroll) -> LogScrollRead {
+    match s.event {
+        "scroll" => LogScrollRead { pause: if s.shown && s.checked { .Some(s.remaining > 6.0) } else { .None } },
+        "jump" => LogScrollRead { pause: .Some(false), end: true, fetch: true },
+        "follow" => LogScrollRead { pause: .Some(false), end: s.checked, fetch: s.checked },
+        "wrap" => LogScrollRead { end: s.checked && !s.paused },
+        "draw" => LogScrollRead { end: s.checked && !s.paused },
+        "reveal" => LogScrollRead { dx: if s.left < 8.0 || s.right > s.width - 12.0 { s.left - 12.0 } else { 0.0 },
+            dy: if s.top < 8.0 || s.bottom > s.height - 48.0 { s.top - s.client_height / 3.0 } else { 0.0 } },
+        _ => LogScrollRead {},
+    }
+}
+
+@derive(std.Json)
+struct ExportLogRow { stream: str, text: str, at: Option<str> = .None }
+@derive(std.Json)
+struct LogExport { name: str, rows: Vec<ExportLogRow> }
+@derive(std.Json)
+struct LogExportRead { filename: str, text: str }
+
+priv fn log_export(input: LogExport) -> LogExportRead {
+    let text = std.text.Builder.new()
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        if i != 0 { text.push_str("\n") }
+        let at = row.at ?? ""
+        text.push_str(at)
+        text.push_str(" ")
+        text.push_str(stream_label(row.stream))
+        text.push_str(" ")
+        text.push_str(row.text)
+    }
+    LogExportRead { filename: "${input.name}.txt", text: text.finish() }
+}
+
+@derive(std.Json)
+struct LogKey {
+    key: str, shown: bool, blocked: bool, composing: bool, prevented: bool,
+    control: bool, meta: bool, shift: bool, alt: bool, finding: bool, input: bool,
+}
+
+priv fn log_key(k: LogKey) -> str {
+    if !k.shown || k.blocked || k.composing || k.prevented { return "" }
+    if (k.control || k.meta) && !k.shift && !k.alt && (k.key == "f" || k.key == "F") { return "open" }
+    if k.key == "Escape" && k.finding { return "close" }
+    if k.key == "Enter" && k.input { return if k.shift { "previous" } else { "next" } }
+    ""
+}

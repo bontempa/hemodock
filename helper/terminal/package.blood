@@ -1,0 +1,10 @@
+Package {
+    name: "hd_terminal"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "hd_terminal.main"
+    ffi: Ffi {
+        symbols: ["hd_terminal_control"]
+        linux: Link { c_sources: ["control.c"] }
+    }
+}

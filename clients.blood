@@ -25,6 +25,7 @@ pub struct Exchange {
 
 pub linear struct WebClient {
     pub fd: std.os.Fd
+    pub passkey: bool
     pub health_only: bool
     pub token: u64
     pub peer: str
@@ -39,7 +40,7 @@ priv fn header_end(data: [u8]) -> Option<u64> {
 }
 
 /// The reply to a complete request, or none while more bytes are due.
-priv fn answer(mut s: Server, bytes: [u8], health_only: bool, peer: str) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+priv fn answer(mut s: Server, bytes: [u8], health_only: bool, passkey: bool, peer: str, fd: i32) -> Option<Reply> needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
     let start = header_end(bytes) ?? 0
     if start == 0 {
         if bytes.len() >= HEAD_LIMIT { return .Some(refuse(431, "headers too large")) }
@@ -51,8 +52,17 @@ priv fn answer(mut s: Server, bytes: [u8], health_only: bool, peer: str) -> Opti
     let reply = try {
         let authority = if health_only {
             if s.settings.port == 80 { "127.0.0.1" } else { "127.0.0.1:${s.settings.port}" }
-        } else { lan_host(s.settings) }
-        let req = parse_request(head, s.host, s.settings.hosts, authority)?
+        } else if passkey { "" } else { lan_host(s.settings) }
+        let allowed = s.settings.hosts.clone()
+        let req = parse_request(head, if passkey { pk_rp(s.settings.origin) } else { s.host.clone() }, allowed, authority)?
+        if passkey {
+            // Machine authentication keeps its own POST policy, never the browser cookie.
+            let machine = s.settings.lan.is_empty() && (req.path.starts_with("/hooks/") || (req.path.starts_with("/api/") && !req.bearer.is_empty()))
+            req.passkey = !machine
+            let origin = s.settings.origin.clone()
+            if !pk_headers(req,origin,machine) { return .Some(refuse(403,"request forbidden")) }
+            if req.passkey { req.passkey_origin = origin }
+        }
         // Never dispatch a loopback probe to the application, even with credentials.
         if health_only {
             if req.post || req.length != 0 || bytes.len() != start || (req.target != "/" && req.target != "/health") {
@@ -61,8 +71,17 @@ priv fn answer(mut s: Server, bytes: [u8], health_only: bool, peer: str) -> Opti
             return .Some(Reply { kind: "text/plain; charset=utf-8", body: "ok" })
         }
         req.peer = peer.clone()
+        if req.length == 0 {
+            let extra: [u8; 1] = [0; 1]
+            if TransferIO.peek(fd,mut extra) > 0 { fail Problem { code: 400, message: "unexpected data after request" } }
+        }
+        if transfer_path(req.path) {
+            req.client_fd = fd
+            return .Some(route(mut s,req,"")?)
+        }
         let total = start + req.length
-        if req.length > OPEN_BODY_LIMIT && !req.path.starts_with("/hooks/") && (!req.path.starts_with("/api/") || identify(s, req, wall_seconds()).level == 0) {
+        let limit = if passkey && req.path.starts_with("/passkey/") { 16384 } else { OPEN_BODY_LIMIT }
+        if req.length > limit && !req.path.starts_with("/hooks/") && (!req.path.starts_with("/api/") || identify(s, req, wall_seconds()).level == 0) {
             fail Problem { code: 413, message: "body too large" }
         }
         if bytes.len() < total { return .None }
@@ -85,7 +104,7 @@ priv fn start_reply(mut poll: std.sys.Poller, mut c: WebClient, r: Reply, now: u
 }
 
 /// One read or write per ready socket, answering false once the connection is finished.
-priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut c: WebClient) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { std.sys.IoError } {
+priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut c: WebClient) -> bool needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } fails { std.sys.IoError } {
     if !c.io.wait.is_empty() { return false }
     if c.io.sending && c.io.sent < c.io.bytes.len() {
         let count = std.sys.Net.send_from(c.fd, c.io.bytes, c.io.sent)?
@@ -104,10 +123,15 @@ priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut c: WebClient) -> bo
         let ignored = std.bytes.Bytes.new()
         return std.sys.Net.recv_upto(c.fd, mut ignored, 4096)? > 0
     }
-    let ended = std.sys.Net.recv_upto(c.fd, mut c.io.bytes, HEAD_LIMIT + BODY_LIMIT - c.io.bytes.len())? == 0
+    let fd = c.fd.borrow().raw_fd()
+    let limit = read_limit(fd,c.io.bytes.view_of())
+    let ended = std.sys.Net.recv_upto(c.fd, mut c.io.bytes, limit)? == 0
     if ended { return expire(mut poll, mut c)? }
-    let reply = answer(mut s, c.io.bytes.view_of(), c.health_only, c.peer)
-    if reply is .Some(r) { start_reply(mut poll, mut c, r, std.sys.Clock.now())? }
+    let reply = answer(mut s, c.io.bytes.view_of(), c.health_only, c.passkey, c.peer, fd)
+    if reply is .Some(r) {
+        if r.handed { return false }
+        start_reply(mut poll, mut c, r, std.sys.Clock.now())?
+    }
     true
 }
 
@@ -138,10 +162,10 @@ priv fn drop_client(mut poll: std.sys.Poller, mut clients: Vec<WebClient>, i: u6
     if clients.try_remove(i) is .Some(c) { close_client(mut poll, move c) }
 }
 
-priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, settings: Settings, health_only: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Lan } fails { std.sys.IoError } {
+priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, settings: Settings, health_only: bool, passkey: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Lan } fails { std.sys.IoError } {
     let fd = std.sys.Net.accept_nonblocking(listener)?
-    let allowed = if health_only {
-        !settings.lan.is_empty() && Lan.local(fd.borrow().raw_fd()) == 1
+    let allowed = if health_only || (passkey && !settings.lan.is_empty()) {
+        Lan.local(fd.borrow().raw_fd()) == 1
     } else { settings.lan.is_empty() || lan_ok(settings, fd.borrow().raw_fd(), 0) }
     if !allowed {
         std.sys.Net.close_quiet(move fd)
@@ -161,10 +185,10 @@ priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients
     let buf: [u8; 48] = [0; 48]
     let n = Lan.peer(fd.borrow().raw_fd(), mut buf)
     let peer = std.text.from_utf8_lossy(buf[0..n])
-    clients.push(WebClient { fd: move fd, peer, token, health_only, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
+    clients.push(WebClient { fd: move fd, peer, token, health_only, passkey, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
 }
 
-priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
+priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal } {
     // Tokens are never reused, so an event for a connection closed earlier in this batch finds nothing.
     for i in 0..clients.len() {
         if clients[i].token != e.token.raw { continue }
