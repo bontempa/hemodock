@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('script.blood', 'utf8').split('<script>')[1].split('</script>')[0];
 new vm.Script(source);
-class Node {
+class Node extends EventTarget {
   children = []; dataset = {}; style = {setProperty() {}}; classList = {add() {}, remove() {}};
   append(...items) { this.children.push(...items); }
   prepend(...items) { this.children.unshift(...items); }
