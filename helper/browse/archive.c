@@ -25,8 +25,8 @@ static uint8_t *output_header;
 static size_t output_used;
 
 // Observe an already accepted, uncompressed tar header span. This is not an
-// archive reader: it recognizes only extension framing and the exact PAX
-// mtime key. Names, link bytes, checksums and file data stay with libarchive.
+// archive reader: it recognizes only extension framing and selected exact PAX
+// keys. Libarchive still owns header validation, names and file data.
 struct pax_view { const uint8_t *bytes; size_t capacity; };
 struct pax_field { uint64_t start, end; };
 static unsigned get(struct pax_view v,uint64_t i) { return v.bytes[i%v.capacity]; }
@@ -53,8 +53,9 @@ static uint64_t extension_size(struct pax_view v,uint64_t p) {
     }
     return n;
 }
-static struct pax_field pax_mtime(struct pax_view v,uint64_t start,uint64_t end) {
+static struct pax_field pax_value(struct pax_view v,uint64_t start,uint64_t end,const char *key) {
     struct pax_field field={0,0};
+    size_t key_len=strlen(key);
     for (uint64_t p=start;end-p>=TAR_BLOCK;) {
         unsigned kind=get(v,p+156);
         if (kind!='x' && kind!='X' && kind!='g' && kind!='L' && kind!='K' && kind!='A' && kind!='V') break;
@@ -72,8 +73,8 @@ static struct pax_field pax_mtime(struct pax_view v,uint64_t start,uint64_t end)
                 }
                 if (n>limit-at || n<=body-at+1 || get(v,body)!=' ' || get(v,at+n-1)!='\n') break;
                 body++;
-                if (at+n-1-body>=6 && matches(v,body,"mtime="))
-                    field=(struct pax_field){body+6,at+n-1};
+                if (at+n-1-body>=key_len && matches(v,body,key))
+                    field=(struct pax_field){body+key_len,at+n-1};
                 at+=n;
             }
         }
@@ -169,9 +170,13 @@ static void put64(uint8_t *p,uint64_t n) { for (unsigned i=0;i<8;i++) p[i]=(uint
 static int opaque_name_warning(void) {
     const char *error=archive_error_string(source), *field=NULL;
     if (!error || !current) return 0;
-    if (!strcmp(error,"Pathname can't be converted from UTF-8 to current locale"))
+    // libarchive 3.7 adds a final period and calls the link field Linkname;
+    // 3.8 uses Linkpath and omits the period. Match only these exact variants.
+    if (!strcmp(error,"Pathname can't be converted from UTF-8 to current locale") ||
+        !strcmp(error,"Pathname can't be converted from UTF-8 to current locale."))
         field=archive_entry_pathname(current);
-    else if (!strcmp(error,"Linkpath can't be converted from UTF-8 to current locale")) {
+    else if (!strcmp(error,"Linkpath can't be converted from UTF-8 to current locale") ||
+        !strcmp(error,"Linkname can't be converted from UTF-8 to current locale.")) {
         field=archive_entry_symlink(current);
         if (!field) field=archive_entry_hardlink(current);
     }
@@ -190,13 +195,35 @@ int hb_a_next(uint8_t *out,size_t len) {
     reading_header=0;
     if (rc==ARCHIVE_WARN && opaque_name_warning()) rc=ARCHIVE_OK;
     if (rc!=ARCHIVE_OK) { current=NULL; return rc==ARCHIVE_EOF ? 0 : -1; }
-    if (!archive_entry_mtime(current) && archive_entry_mtime_nsec(current)>0) {
+    int signed_zero=!archive_entry_mtime(current) && archive_entry_mtime_nsec(current)>0;
+    const char *link=archive_entry_symlink(current);
+    int missing_symlink=archive_entry_filetype(current)==AE_IFLNK && (!link || !*link);
+    if (signed_zero || missing_symlink) {
         // With the uncompressed filter, byte offsets identify this member's
         // extension chain, not a substring of its data or a preceding header.
         int64_t end=archive_filter_bytes(source,0);
         if (start<0 || end<start || (uint64_t)end>received || received-(uint64_t)start>HEADER_WINDOW) return -1;
         struct pax_view v={lookback,sizeof lookback};
-        negative_zero=negative_fraction(v,pax_mtime(v,start,end),'0',archive_entry_mtime_nsec(current));
+        if (signed_zero)
+            negative_zero=negative_fraction(v,pax_value(v,start,end,"mtime="),'0',archive_entry_mtime_nsec(current));
+        // libarchive 3.7 drops a local PAX linkpath when the fixed-width
+        // legacy link field is empty. Restore only a bounded exact target
+        // for a header already identified as a symlink; never follow it.
+        if (missing_symlink) {
+            struct pax_field f=pax_value(v,start,end,"linkpath=");
+            size_t n=f.end-f.start;
+            if (n>PATH_LIMIT) return -1;
+            if (n) {
+                char target[PATH_LIMIT+1];
+                for (size_t i=0;i<n;i++) {
+                    unsigned c=get(v,f.start+i);
+                    if (!c) return -1;
+                    target[i]=(char)c;
+                }
+                target[n]=0;
+                archive_entry_copy_symlink(current,target);
+            }
+        }
     }
     const char *path=archive_entry_pathname(current);
     if (!path || strnlen(path,PATH_LIMIT+1)>PATH_LIMIT) return -1;
@@ -297,7 +324,7 @@ int hb_a_header(const uint8_t *name,size_t n,int kind,int copy,uint64_t size,uin
         // field of identical width; patch its digit before compression. PAX
         // payload bytes are not covered by the tar header checksum.
         struct pax_view v={output_header,HEADER_WINDOW};
-        struct pax_field f=pax_mtime(v,0,output_used);
+        struct pax_field f=pax_value(v,0,output_used,"mtime=");
         if (rc==ARCHIVE_OK && negative_fraction(v,f,'1',nsec)) {
             output_header[f.start+1]='0';
             if (archive_write_data(compressor,output_header,output_used)!=(la_ssize_t)output_used) rc=-1;

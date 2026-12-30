@@ -99,15 +99,23 @@ def test(helper, cwd):
     opaque = tar(tarfile.PAX_FORMAT, [
         (b'placeholder', tarfile.REGTYPE, b'bytes', b'', {'path': '/data/BYTE'}),
         (b'link', tarfile.SYMTYPE, b'', b'target', {'linkpath': '/data/BYTE'}),
+        (b'pax-only', tarfile.SYMTYPE, b'', b'', {'linkpath': '/data/BYTE'}),
     ]).replace(b'/data/BYTE', b'/data/BYT\xff')
     with Codec(helper, cwd, opaque) as c:
-        c.call('tar-in')
+        c.call('tar-in'); c.call('tar-out')
         row = c.call('tar-next')[0]
         assert bytes.fromhex(row['path']) == b'/data/BYT\xff' and row['name'] == r'BYT\xff'
         row = c.call('tar-next')[0]
         assert row['kind'] == 'link' and row['link'] == r'/data/BYT\xff'
+        row = c.call('tar-next')[0]
+        assert row['name'] == 'pax-only' and row['kind'] == 'link' and row['link'] == r'/data/BYT\xff'
+        copied = c.call('tar-copy', b'copied-link'.hex())[1]
         assert c.call('tar-next')[0] is None
+        copied += c.call('tar-end')[1]
     assert c.proc.returncode == 0
+    with tarfile.open(fileobj=io.BytesIO(copied), mode='r:gz') as out:
+        member, = out.getmembers()
+        assert member.name == 'copied-link' and member.issym() and os.fsencode(member.linkname) == b'/data/BYT\xff'
 
     gnu_name = name + b'-\xff'
     gnu = tar(tarfile.GNU_FORMAT, [(gnu_name, tarfile.REGTYPE, body, b'', {})])
