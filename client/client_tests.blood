@@ -47,3 +47,10 @@ test "time series are right aligned and single readings support fill paths" {
     let tiny = plot(Plot { series, large: false })
     assert tiny.len() == 9u64 && tiny[8].x == 240.0
 }
+
+
+test "logout availability only adds suite session logout independently of overview" {
+    assert logout_availability(LogoutAvailability { passkey: true, signed: true })
+    assert !logout_availability(LogoutAvailability { passkey: true, signed: false })
+    assert !logout_availability(LogoutAvailability { passkey: false, signed: true })
+}

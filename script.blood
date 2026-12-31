@@ -1110,6 +1110,15 @@ const SCRIPT: str = r##"<script>
   function refreshDecision(kind, phase, active, pending, running = false) {
     return DockClient.run(53, {kind, phase, active, pending, running, hidden: !!document.hidden, signed, online});
   }
+  async function syncLogout() {
+    if (!HD.passkeyGate) return;
+    const key = session;
+    try {
+      const status = await api('/passkey/status');
+      if (key === session && DockClient.run(63, {passkey: !!HD.passkeyGate, signed: !!status?.signed}))
+        $('logout').hidden = false;
+    } catch { /* The overview policy remains the fallback for other modes. */ }
+  }
   async function poll() {
     const next = refreshDecision('overview', 'start', loading, again);
     again = next.pending;
@@ -1621,6 +1630,7 @@ const SCRIPT: str = r##"<script>
       setInterval(poll, cadence.overview);
       document.addEventListener('visibilitychange', () => { poll(); checkJob(); loadLogs(true); });
       change();
+      syncLogout();
       poll();
     }
   };

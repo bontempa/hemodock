@@ -158,6 +158,13 @@ priv fn overview_refresh(r: OverviewRefresh) -> OverviewDecision {
         show_job: r.unseen_job && (r.job_running || r.now - r.job_started - r.job_seconds <= 60.0) }
 }
 
+@derive(std.Json, Copy)
+struct LogoutAvailability { passkey: bool, signed: bool }
+
+priv fn logout_availability(r: LogoutAvailability) -> bool {
+    r.passkey && r.signed
+}
+
 @derive(std.Json)
 struct LogReply { auto: bool, open: bool, selected: bool, paused: bool, checked: bool, reader_hidden: bool, current: u64, captured: u64 }
 

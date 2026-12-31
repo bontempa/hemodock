@@ -246,6 +246,7 @@ priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
         60u32 => std.json.encode(history_days(std.json.decode<Vec<str>>(text)?)),
         61u32 => std.json.encode(comparison(std.json.decode<Comparison>(text)?)),
         62u32 => std.json.encode(chart(std.json.decode<Chart>(text)?)),
+        63u32 => std.json.encode(logout_availability(std.json.decode<LogoutAvailability>(text)?)),
         64u32 => std.json.encode(inspect_logs(std.json.decode<InspectLogs>(text)?)),
         65u32 => std.json.encode(log_hit(std.json.decode<Hit>(text)?)),
         66u32 => std.json.encode(log_scroll(std.json.decode<LogScroll>(text)?)),

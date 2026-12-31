@@ -49,7 +49,7 @@ CI builds and tests native Linux x86_64 and arm64 app and helper archives. It te
 Download the archive for your CPU (`linux-x86_64` for `amd64`, or `linux-arm64` for `arm64`) and `SHA256SUMS` from the same release. For example, verify and extract the x86_64 app:
 
 ```sh
-archive=hemodock-v0.4.0-linux-x86_64.tar.gz
+archive=hemodock-v0.4.1-linux-x86_64.tar.gz
 awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --check --strict &&
   tar -xzf "$archive"
 ```
@@ -59,7 +59,7 @@ awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --check --strict &&
 Volume browsing and [opt-in best-effort terminal cancellation](docs/terminal-cancellation.md) need the trusted `hemodock-helper:1` image installed on the **Docker daemon that will run the helper**. Choose the archive for that daemon's CPU, not the dashboard host. For example, on Linux amd64, download the helper archive and `SHA256SUMS` from the same release, then use the intended Docker context:
 
 ```sh
-archive=hemodock-helper-v0.4.0-linux-x86_64.docker.tar.gz
+archive=hemodock-helper-v0.4.1-linux-x86_64.docker.tar.gz
 awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --check --strict &&
   docker image load --input "$archive" &&
   docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' hemodock-helper:1
@@ -75,7 +75,7 @@ Run the image on Linux amd64 or arm64. This example publishes the dashboard on h
 docker run --rm -d --name hemodock-demo \
   -p 127.0.0.1:9121:9121 \
   --tmpfs /state:uid=10001,gid=10001,mode=0700 \
-  ghcr.io/bontempa/hemodock:0.4.0
+  ghcr.io/bontempa/hemodock:0.4.1
 curl --retry 8 --retry-connrefused -fsS http://127.0.0.1:9121/health
 ```
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Show **Sign out** for signed passkey sessions when the Docker overview is unavailable, so the standalone page does not hide session sign-out.
+
 ## 0.4.0
 
 - Build with Blood 0.0.28 and embed the browser WebAssembly client in the native binary. Source builds require zlib development files.

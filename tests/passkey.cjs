@@ -108,9 +108,13 @@ ui.run(async({page,context,shot,fits})=>{
     await page.getByLabel('Access token').fill(require('node:fs').readFileSync(key,'utf8'));
     await enter('Continue');await page.getByLabel('Passkey name').fill('Token enrollment');await enter('Create passkey');
     await signed().catch(async e=>{await shot('token-failure');console.error(await page.locator('#login [role=alert]').allTextContents());throw e;});await fits();
+    await page.route(origin+'/api/overview',route=>route.fulfill({status:503,contentType:'application/json',body:'{"error":"engine unavailable"}'}));
+    await page.goto(origin);await button('Sign out').waitFor();
+    check(await button('Sign out').isVisible(),'sign out hidden when overview unavailable');
+    await page.unroute(origin+'/api/overview');
     assert.deepEqual(problems,[]);
   } finally {
     await page.goto('about:blank');
     fixture.stdin.end();if(fixture.exitCode===null)await once(fixture,'exit');
   }
-},{signIn:false,viewport:{width:390,height:844},args:['--socket','/dev/null']});
+},{signIn:false,viewport:{width:390,height:844},args:['--socket','/dev/null'],allow:[/status of 503/]});

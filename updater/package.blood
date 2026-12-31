@@ -1,6 +1,6 @@
 Package {
     name: "hemodock_update"
-    version: "0.4.0"
+    version: "0.4.1"
     toolchain: "0.0.28"
     entry: "hemodock_update.main"
     ffi: Ffi {
