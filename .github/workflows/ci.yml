@@ -200,13 +200,24 @@ jobs:
           [[ $(docker image inspect --format '{{.Id}}' "$helper") == "$id" ]]
           safe=(--pull never --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
           docker run "${safe[@]}" --entrypoint /bin/sleep "$helper" 0
-          docker run "${safe[@]}" --entrypoint /bin/sh "$helper" -ec '
-            for bin in /usr/local/bin/hd-browse /usr/local/bin/hd-terminal; do
-              test -x "$bin"
-              ldd "$bin"
-            done' | tee helper-linkage.log
+          case "$TARGET" in
+            linux-x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;;
+            linux-arm64) loader=/lib/ld-linux-aarch64.so.1 ;;
+            *) exit 1 ;;
+          esac
+          for bin in /usr/local/bin/hd-browse /usr/local/bin/hd-terminal; do
+            docker run "${safe[@]}" --entrypoint "$loader" "$helper" --list "$bin"
+          done | tee helper-linkage.log
           if grep -Fq 'not found' helper-linkage.log; then exit 1; fi
           grep -Fq 'libarchive.so.13' helper-linkage.log
+          # The runtime image has no shell; execute each helper entry point so the
+          # loader resolves every shared library, including libarchive's closure.
+          docker run "${safe[@]}" --entrypoint /usr/local/bin/hd-browse "$helper" < /dev/null
+          set +e
+          docker run "${safe[@]}" --entrypoint /usr/local/bin/hd-terminal "$helper" > /dev/null 2>&1
+          status=$?
+          set -e
+          [[ $status == 1 ]]
       - name: Save tested app image
         if: github.repository == 'bontempa/hemodock' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
         env:
