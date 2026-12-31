@@ -4,5 +4,5 @@ Package {
     entry: "hemodock_passkey_ui.decide"
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["hd_passkey_ui_v1"] }
+    ffi: Ffi { symbols: ["hd_passkey_ui_v1", "hd_passkey_device_v1"] }
 }

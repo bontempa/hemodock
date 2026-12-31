@@ -3,6 +3,37 @@
 /// tokens, URLs, credential bytes, names or IDs cross its scalar interface.
 namespace hemodock_passkey_ui
 
+priv fn contains_bytes(haystack: [u8], needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    if haystack.len() < n { return false }
+    let found = for i in 0..haystack.len() - n + 1 {
+        let matched = for j in 0..n {
+            if haystack[i + j] != needle.byte(j) { break false }
+        } else { true }
+        if matched { break true }
+    } else { false }
+    found
+}
+
+/// Browser-supplied platform facts only; the name and precedence stay here.
+@export("hd_passkey_device_v1")
+pub fn device_name(agent: [u8], platform: [u8], max_touch: u32, mut output: [u8]) -> u32 {
+    let name = if contains_bytes(agent, "iPhone") { "iPhone" }
+        else if contains_bytes(agent, "iPad") || (contains_bytes(platform, "Mac") && max_touch > 1u32) { "iPad" }
+        else if contains_bytes(agent, "Android") { "Android device" }
+        else if contains_bytes(platform, "Mac") { "Mac" }
+        else if contains_bytes(platform, "Win") { "Windows PC" }
+        else if contains_bytes(platform, "Linux") { "Linux device" }
+        else { "My device" }
+    let bytes = std.bytes.of_str(name)
+    let length = bytes.len()
+    if length <= output.len() {
+        for i in 0..length { output[i] = bytes[i] }
+    }
+    length.to_u32()
+}
+
 @export("hd_passkey_ui_v1")
 pub fn decide(op: u32, fact: u32, other: u32, elapsed_ms: f64) -> u32 {
     match op {
@@ -39,4 +70,25 @@ test "passkey presentation effects do not grant authority" {
     assert decide(7u32, 1u32, 0u32, 0.0) == 6u32
     assert decide(8u32, 1u32, 1u32, 0.0) == 3u32
     assert decide(9u32, 1u32, 0u32, 0.0) == 75u32
+}
+
+test "device naming keeps precedence and fallback in Blood" {
+    let out: [u8; 32] = [0; 32]
+    let n = device_name(b"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)", b"iPhone", 5u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..n]) == "iPhone"
+    let ipad = device_name(b"Mozilla/5.0", b"MacIntel", 5u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..ipad]) == "iPad"
+    let mac = device_name(b"Mozilla/5.0", b"MacIntel", 0u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..mac]) == "Mac"
+    let android = device_name(b"Mozilla/5.0 (Linux; Android 14)", b"Linux armv8l", 5u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..android]) == "Android device"
+    let windows = device_name(b"Mozilla/5.0", b"Win32", 0u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..windows]) == "Windows PC"
+    let linux = device_name(b"Mozilla/5.0 (X11; Linux x86_64)", b"Linux x86_64", 0u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..linux]) == "Linux device"
+    let other = device_name(b"Mozilla/5.0", b"", 0u32, mut out)
+    assert std.text.from_utf8_lossy(out[0..other]) == "My device"
+    let short: [u8; 2] = [0; 2]
+    assert device_name(b"Mozilla/5.0", b"", 0u32, mut short) == 9u32
+    assert short[0] == 0u8
 }

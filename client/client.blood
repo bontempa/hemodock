@@ -215,6 +215,7 @@ priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
     if op >= 150u32 && op <= 159u32 { return hemodock_client.stack_files.dispatch_json(op, text)? }
     if op == 170u32 || op == 171u32 { return hemodock_client.stack_files.workspace_json(op, text)? }
     if op >= 172u32 && op <= 178u32 { return dock_workflow_dispatch(op, text)? }
+    if op >= 179u32 && op <= 183u32 { return presentation_dispatch(op, text)? }
     match op {
         20u32 | 21u32 | 22u32 | 23u32 | 24u32 | 25u32 | 26u32 => hemodock_client.editor.dispatch_json(op, text)?,
         1u32 => std.json.encode(refine(std.json.decode<Find>(text)?)),

@@ -41,16 +41,42 @@ const UI_PASSKEY: str = r##"<style>
     return value;
   }
   const form=$('login');
-  let policy;
+  let policy,wasm;
   try {
     const module=new WebAssembly.Module(Uint8Array.from(atob(passkeyPolicyBytes),c=>c.charCodeAt(0)));
     const instance=new WebAssembly.Instance(module);
     instance.exports.__wasm_call_ctors?.();
-    policy=instance.exports.hd_passkey_ui_v1;
-    if(!policy)throw Error('Invalid passkey UI');
+    wasm=instance.exports;
+    policy=wasm.hd_passkey_ui_v1;
+    if(!policy||!wasm.hd_passkey_device_v1)throw Error('Invalid passkey UI');
   } catch {
     HD.passkeyGate=()=>{form.onsubmit=null;form.replaceChildren(el('p','Passkey interface unavailable. Reload to retry.','bad'));};
     return;
+  }
+  const encoder=new TextEncoder(),decoder=new TextDecoder();
+  function allocate(bytes){
+    const cap=Math.max(1,bytes.length),ptr=wasm.blood_alloc(cap,16)>>>0;
+    if(!ptr)throw Error('Passkey UI allocation failed');
+    return {ptr,cap};
+  }
+  function writeBytes(memory,slot,bytes){
+    if(bytes.length)new Uint8Array(memory,slot.ptr,bytes.length).set(bytes);
+  }
+  function deviceName(){
+    const agent=encoder.encode(navigator.userAgent||'');
+    const platform=encoder.encode(navigator.userAgentData?.platform||navigator.platform||'');
+    const outputCap=64,slots=[allocate(agent),allocate(platform),allocate(new Uint8Array(outputCap))];
+    try{
+      const memory=wasm.memory.buffer;
+      writeBytes(memory,slots[0],agent);writeBytes(memory,slots[1],platform);
+      const raw=Number(navigator.maxTouchPoints);
+      const touch=Number.isFinite(raw)&&raw>0?Math.min(4294967295,Math.trunc(raw)):0;
+      const length=Number(wasm.hd_passkey_device_v1(slots[0].ptr,agent.length,slots[1].ptr,platform.length,touch,slots[2].ptr,outputCap));
+      if(length>outputCap)throw Error('Passkey UI output too large');
+      return decoder.decode(new Uint8Array(wasm.memory.buffer,slots[2].ptr,length));
+    }finally{
+      for(let i=slots.length-1;i>=0;i--)wasm.blood_free(slots[i].ptr,slots[i].cap);
+    }
   }
   async function promptKey(purpose,name){
     if(!window.PublicKeyCredential)throw Error('Open this page over HTTPS in a browser with passkey support.');
@@ -78,15 +104,6 @@ const UI_PASSKEY: str = r##"<style>
       out=await call('result',{ticket:out.id});
     }
     return out;
-  }
-  function deviceName(){
-    const agent=navigator.userAgent,platform=navigator.userAgentData?.platform||navigator.platform||'';
-    if(/iPhone/.test(agent))return 'iPhone';
-    if(/iPad/.test(agent)||(/Mac/.test(platform)&&navigator.maxTouchPoints>1))return 'iPad';
-    if(/Android/.test(agent))return 'Android device';
-    if(/Mac/.test(platform))return 'Mac';
-    if(/Win/.test(platform))return 'Windows PC';
-    return /Linux/.test(platform)?'Linux device':'My device';
   }
   form.replaceChildren();
   HD.passkeyGate=async(message)=>{

@@ -45,7 +45,7 @@ ui.run(async({page,context,shot,fits})=>{
       await enter('Set up a passkey');
       const input=page.getByLabel('Passkey name');await input.waitFor().catch(async e=>{await shot('failure');throw e});
       assert.equal(new URL(page.url()).origin,origin);assert.equal(new URL(page.url()).hash,'#stacks');await both('setup');
-      check(!!(await input.inputValue()).trim(),'missing default device name');
+      check(await input.inputValue()==='Linux device','wrong default device name');
       check(await input.evaluate(n=>{
         const box=x=>x.getBoundingClientRect(),heading=document.querySelector('#login h2');
         return box(n).top-box(n.previousElementSibling).bottom>=8 && box(heading).top-box(document.querySelector('#login h1')).bottom>=10;

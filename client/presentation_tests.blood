@@ -1,0 +1,58 @@
+namespace hemodock_client
+
+test "state and health presentation selects health, label and tone" {
+    let healthy = dock_state(DockStateFact { state:"running", health:.Some("healthy") })
+    assert healthy.state == "healthy" && healthy.label == "Healthy" && healthy.tone == "ok"
+    let running = dock_state(DockStateFact { state:"running", health:.Some("") })
+    assert running.state == "running" && running.label == "Running" && running.tone == "ok"
+    let partial = dock_state(DockStateFact { state:"partial" })
+    assert partial.label == "Partial" && partial.tone == "warn"
+    assert dock_state(DockStateFact { state:"unhealthy" }).tone == "hot"
+    assert dock_state(DockStateFact { state:"exited" }).tone == "dim"
+    let explicit = dock_state(DockStateFact { state:"running", label:.Some("1/2") })
+    assert explicit.label == "1/2" && explicit.tone == "ok"
+    assert dock_state(DockStateFact { state:"running", label:.Some("") }).label == ""
+    assert dock_state(DockStateFact { state:"rm" }).label == "Remove"
+}
+
+test "metric presentation chooses units, precision and suffix" {
+    let kb = dock_metric(DockMetricFact { kind:"size", value:.Some(1500.0) })
+    assert !kb.missing && kb.value == 1.5 && kb.suffix == "\u{a0}KB"
+    assert kb.min_digits == 0u64 && kb.max_digits == 1u64
+    let mb = dock_metric(DockMetricFact { kind:"size", value:.Some(1000000.0) })
+    assert mb.value == 1.0 && mb.suffix == "\u{a0}MB"
+    assert mb.min_digits == 1u64 && mb.max_digits == 1u64
+    let raw = dock_metric(DockMetricFact { kind:"size", value:.Some(999.0) })
+    assert raw.value == 999.0 && raw.suffix == "\u{a0}B" && raw.min_digits == 0u64
+    let cpu = dock_metric(DockMetricFact { kind:"cpu", value:.Some(155.0) })
+    assert cpu.value == 15.5 && cpu.suffix == "%" && cpu.min_digits == 1u64
+    let memory = dock_metric(DockMetricFact { kind:"memory", value:.Some(200.0) })
+    assert memory.value == 200.0 && memory.suffix == "\u{a0}KB" && memory.min_digits == 0u64
+    assert dock_metric(DockMetricFact { kind:"size" }).missing
+}
+
+test "attention selection follows the live connection" {
+    let facts = DockAttentionFact { online:true, attention:[1u64, 2u64], engine_attention:[3u64] }
+    assert dock_attention(facts) == [1u64, 2u64]
+    let offline = DockAttentionFact { online:false, attention:[1u64, 2u64], engine_attention:[3u64] }
+    assert dock_attention(offline) == [3u64]
+    assert dock_attention(DockAttentionFact { online:false }).is_empty()
+}
+
+test "running status cleanup preserves browser behavior" {
+    assert dock_status(DockStatusFact { state:"running", status:"Up 2 hours (healthy)" }) == "2 hours"
+    assert dock_status(DockStatusFact { state:"running", status:"Up About a minute" }) == "About a minute"
+    assert dock_status(DockStatusFact { state:"running", status:"Up" }) == "Up"
+    assert dock_status(DockStatusFact { state:"running", status:"Up (healthy)" }) == "(healthy)"
+    assert dock_status(DockStatusFact { state:"running", status:"Up 2 hours (healthy) extra)" }) == "2 hours"
+    assert dock_status(DockStatusFact { state:"running", status:"Up 2 hours (healthy)\nnot removed" }) == "2 hours (healthy)\nnot removed"
+    assert dock_status(DockStatusFact { state:"exited", status:"Up 2 hours (healthy)" }) == "—"
+}
+
+test "image ordering is descending by size and stable on ties" {
+    let rows: Vec<DockImageSize> = [DockImageSize {size:10.0}, DockImageSize {size:50.0},
+        DockImageSize {size:10.0}, DockImageSize {size:30.0}]
+    assert dock_image_order(rows) == [1u64, 3u64, 0u64, 2u64]
+    assert dock_image_order([]).is_empty()
+    assert dock_image_order([DockImageSize {size:7.0}]) == [0u64]
+}

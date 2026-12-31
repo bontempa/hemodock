@@ -33,10 +33,10 @@ const context = vm.createContext({document, window: {}, location: {hash: '', hos
 vm.runInContext(adapter + '\nDockClient.attach(client);\n' + source.replace('  window.HD = {', () => `
   online = true;
   globalThis.fixture = {data, timeline, appStatus(name) { const node = el('small'); appNote(node, name); return node.textContent; },
-    visibleAttention, setOnline(on) { online = on; }, makeStack, stack,
+    visibleAttention, setOnline(on) { online = on; }, makeStack, stack, size, value, state,
     row(v, x) { view = v; const tr = makeRecord(); record(tr, x); return tr; }};
   window.HD = {`), context);
-const {data, timeline, appStatus, visibleAttention, setOnline, makeStack, stack, row} = context.fixture;
+const {data, timeline, appStatus, visibleAttention, setOnline, makeStack, stack, size, value, state, row} = context.fixture;
 const c = {name:'plex', state:'running', status:'Up', health:'healthy', ports:[], image:'example'};
 assert.equal(appStatus('plex'), '');
 const feed = data.app_health = {at:1000, state:'fresh', apps:[
@@ -64,6 +64,18 @@ assert.doesNotMatch(card.textContent, /Compose (drift|configuration)/);
 const tr = row('containers', c);
 assert.match(tr.textContent, /App: failed for 2 min/);
 assert.equal(tr.cells[2].textContent, 'Healthy');
+assert.equal(tr.cells[2].className, 'dot ok');
+assert.equal(tr.cells[6].textContent, 'Up');
+const upRow = row('containers', {...c, status:'Up 2 hours (healthy)'});
+assert.equal(upRow.cells[6].textContent, '2 hours');
+const exitedRow = row('containers', {...c, state:'exited', status:'Exited (0) 2 minutes ago'});
+assert.equal(exitedRow.cells[2].textContent, 'Exited');
+assert.equal(exitedRow.cells[6].textContent, '—');
+assert.equal(state({state:'running', health:'unhealthy'}), 'unhealthy');
+assert.match(size(1000000), /^1[.,]0\u00a0MB$/);
+assert.match(value('cpu', 155), /^15[.,]5%$/);
+assert.equal(size(null), '—');
+assert.equal(value('memory', null), '—');
 for (const state of ['stale', 'error', 'invalid']) {
   feed.state = state;
   assert.ok(appStatus('plex').startsWith('App: ' + state));
@@ -226,4 +238,21 @@ const dashKey={key:'/',signed:true,confirming:false,modified:false,dismissible:t
 assert.equal(run(178,dashKey),'inspect-search');
 assert.equal(run(178,{...dashKey,confirming:true}),'none');
 assert.equal(run(178,{...dashKey,key:'Escape'}),'dismiss');
+assert.deepEqual(run(179,{state:'running',health:'healthy'}), {state:'healthy',label:'Healthy',tone:'ok'});
+assert.deepEqual(run(179,{state:'running',health:null}), {state:'running',label:'Running',tone:'ok'});
+assert.deepEqual(run(179,{state:'partial',label:'1/2'}), {state:'partial',label:'1/2',tone:'warn'});
+assert.equal(run(179,{state:'unhealthy'}).tone, 'hot');
+assert.equal(run(179,{state:'exited'}).tone, 'dim');
+assert.deepEqual(run(180,{kind:'size',value:null}), {missing:true,value:0,suffix:'',min_digits:0,max_digits:1});
+assert.deepEqual(run(180,{kind:'size',value:1500}), {missing:false,value:1.5,suffix:'\u00a0KB',min_digits:0,max_digits:1});
+assert.deepEqual(run(180,{kind:'size',value:1000000}), {missing:false,value:1,suffix:'\u00a0MB',min_digits:1,max_digits:1});
+assert.deepEqual(run(180,{kind:'cpu',value:155}), {missing:false,value:15.5,suffix:'%',min_digits:1,max_digits:1});
+assert.deepEqual(run(180,{kind:'memory',value:200}), {missing:false,value:200,suffix:'\u00a0KB',min_digits:0,max_digits:1});
+assert.deepEqual(run(181,{online:true,attention:[1,2],engine_attention:[3]}), [1,2]);
+assert.deepEqual(run(181,{online:false,attention:[1,2],engine_attention:[3]}), [3]);
+assert.equal(run(182,{state:'running',status:'Up 2 hours (healthy)'}), '2 hours');
+assert.equal(run(182,{state:'running',status:'Up (healthy)'}), '(healthy)');
+assert.equal(run(182,{state:'exited',status:'Up 2 hours (healthy)'}), '—');
+assert.deepEqual(run(183,[{size:10},{size:50},{size:10},{size:30}]), [1,3,0,2]);
+assert.deepEqual(run(183,[]), []);
 console.log('Telemetry UI fixtures passed');

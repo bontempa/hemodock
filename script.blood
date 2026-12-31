@@ -518,17 +518,18 @@ const SCRIPT: str = r##"<script>
       checking = false;
     }
   }
-  const tone = (s) =>
-    ['healthy', 'running', 'ok'].includes(s)
-      ? 'ok'
-      : ['unhealthy', 'failed', 'dead'].includes(s)
-        ? 'hot'
-        : ['partial', 'starting', 'restarting'].includes(s)
-          ? 'warn'
-          : 'dim';
-  function mark(node, state, label = state) {
-    node.className = 'dot ' + tone(state);
-    text(node, label);
+  function state(c) {
+    return DockClient.run(179, {state:c.state, health:c.health ?? null}).state;
+  }
+  function markState(node, c) {
+    const view = DockClient.run(179, {state:c.state, health:c.health ?? null});
+    node.className = 'dot ' + view.tone;
+    text(node, view.label);
+  }
+  function mark(node, state, label) {
+    const view = DockClient.run(179, {state, label:label ?? null});
+    node.className = 'dot ' + view.tone;
+    text(node, view.label);
   }
   // Reconcile by identity, leaving unchanged nodes and their selections in place.
   function sync(parent, items, key, make, update) {
@@ -547,22 +548,27 @@ const SCRIPT: str = r##"<script>
   }
   // Container samples are right-aligned. CPU is per core except in the host summary.
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }),
-    fmt = (n) => number.format(n),
-    steady = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format;
-  function size(b) {
-    if (b == null) return dash;
-    let i = 0;
-    while (b >= 1000 && i < 5) {
-      b /= 1000;
-      i++;
+    fmt = (n) => number.format(n);
+  const metricFormats = new Map();
+  function formatMetric(recipe) {
+    if (recipe.missing) return dash;
+    const key = recipe.min_digits + ':' + recipe.max_digits;
+    let formatter = metricFormats.get(key);
+    if (!formatter) {
+      formatter = new Intl.NumberFormat(undefined, {
+        minimumFractionDigits: recipe.min_digits,
+        maximumFractionDigits: recipe.max_digits
+      });
+      metricFormats.set(key, formatter);
     }
-    return (i > 1 ? steady(b) : fmt(b)) + '\u00a0' + ['B', 'KB', 'MB', 'GB', 'TB', 'PB'][i];
+    return formatter.format(recipe.value) + recipe.suffix;
   }
-  function value(k, n) {
-    return n == null ? dash : k === 'cpu' ? steady(n / 10) + '%' : size(n * 1000);
+  function metricValue(kind, n) {
+    return formatMetric(DockClient.run(180, {kind, value:n ?? null}));
   }
-  const sample = (x, k) => usage.get(x.name)?.[k]?.at(-1),
-    state = (c) => (c.state === 'running' && c.health ? c.health : c.state);
+  function size(b) { return metricValue('size', b); }
+  function value(k, n) { return metricValue(k, n); }
+  const sample = (x, k) => usage.get(x.name)?.[k]?.at(-1);
   function sum(k) {
     return DockClient.run(4, {series: Array.from(usage.values(), u => u[k]), divisor: k === 'cpu' ? data.cores || 1 : 1});
   }
@@ -654,7 +660,7 @@ const SCRIPT: str = r##"<script>
     return DockClient.run(61, {action:x.action, before:localized(x.before), after:localized(x.after)});
   }
   function visibleAttention(p) {
-    return online ? p.attention : p.engine_attention;
+    return DockClient.run(181, {online, attention:p.attention ?? [], engine_attention:p.engine_attention ?? []});
   }
   function overview() {
     const cs = data.containers, p = data.dashboard,
@@ -837,7 +843,7 @@ const SCRIPT: str = r##"<script>
       (row, c) => {
         const [name, status, cpu, ram, graph, open] = row.children;
         updateName(name, c);
-        mark(status, state(c), cap(state(c)));
+        markState(status, c);
         heat(cpu, c);
         text(ram, value('memory', sample(c, 'memory')));
         spark(graph, usage.get(c.name)?.cpu || []);
@@ -912,12 +918,12 @@ const SCRIPT: str = r##"<script>
       updateName(a.firstChild, x);
       appNote(a.lastChild, x.name);
       text(b, x.stack || dash);
-      mark(c, state(x), cap(state(x)));
+      markState(c, x);
       c.title = x.status;
       heat(d, x);
       text(e, value('memory', sample(x, 'memory')));
       links(f, x, 'table');
-      text(g, x.state === 'running' ? x.status.replace(/^Up /, '').replace(/ \(.*\)$/, '') : dash);
+      text(g, DockClient.run(182, {state:x.state, status:x.status ?? ''}));
       g.title = x.status;
       actions(h.firstChild, x, 'container');
       return;
@@ -1160,8 +1166,10 @@ const SCRIPT: str = r##"<script>
         try {
           const items = await api('/api/' + v);
           if (key !== session) return;
-          if (v === 'images') items.sort((a, b) => b.size - a.size);
-          if (v !== 'history' || JSON.stringify(items) !== JSON.stringify(data[v])) data[v] = items;
+          const loaded = v === 'images'
+            ? DockClient.run(183, items.map(x => ({size:x.size ?? 0}))).map(i => items[i])
+            : items;
+          if (v !== 'history' || JSON.stringify(loaded) !== JSON.stringify(data[v])) data[v] = loaded;
           data[v + 'Error'] = '';
         } catch (e) {
           if (key !== session) return;
@@ -1277,7 +1285,7 @@ const SCRIPT: str = r##"<script>
     }
     if ($('actionError').textContent === 'Container no longer listed.') text($('actionError'), '');
     tile($('avatar'), c);
-    mark($('condition'), state(c), cap(state(c)));
+    markState($('condition'), c);
     text($('status'), [c.status, c.service].filter(Boolean).join(' · '));
     actions($('controls'), c, 'container');
     links($('ports'), c, 'panel');
