@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4
+
+History tables, restricted views and alerts reuse validated events without converting them to JSON and back. Each request still checks the current database.
+
 ## 0.4.3
 
 - Read only the active inventory view when navigating: containers and stacks keep coming from the overview, stack-limited accounts read history only, and stale replies from a previous session or view are discarded. Badges show only data loaded in the session, and unchanged app-health notes reuse their projection.

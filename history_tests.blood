@@ -1,0 +1,13 @@
+namespace hemodock
+
+test "history table renders approved event projections like the generic table" {
+    let events: Vec<Event> = [
+        Event { at: 1, action: "deploy", kind: "stack", target: "alpha", ok: true, seconds: 3, source: "web" },
+        Event { at: 9000000001, action: "stop", kind: "remote-stack", target: "a\nb", ok: false, seconds: 0, source: "terminal" },
+    ]
+    let direct = history_table(events.clone())
+    let via_json = table("history", std.json.encode(events))?
+    assert direct == via_json
+    let empty: Vec<Event> = []
+    assert history_table(empty) == table("history", "[]")?
+}

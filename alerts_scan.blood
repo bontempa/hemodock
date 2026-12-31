@@ -60,7 +60,7 @@ priv fn alert_disk(socket: str) -> Option<u64> needs { std.sys.Unix, std.sys.Net
 
 priv fn alert_scan(s: Settings, events: bool, disk: bool) -> AlertSample needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, Journal } {
     let sample = AlertSample {}
-    if (try read_history(s.state,"")) is .Ok(raw) { sample.history = .Some(std.json.decode<Vec<Event>>(raw) ?? return sample) }
+    if (try read_events(s.state,"")) is .Ok(list) { sample.history = .Some(list) }
     let data = engine(s.socket,"/containers/json?all=1",false) ?? return sample
     sample.rows = alert_rows(data) ?? return sample
     sample.online = true

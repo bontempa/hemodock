@@ -126,6 +126,7 @@ jobs:
           python3 -B tests/servers_collect.py "$BINARY"
           python3 tests/integrations.py "$BINARY"
           python3 tests/lan.py "$BINARY"
+          python3 -B tests/history_reads.py "$BINARY"
           python3 tests/hostile.py "$BINARY"
           python3 tests/regressions.py "$BINARY"
           python3 -B tests/passkey.py "$BINARY"

@@ -72,3 +72,26 @@ priv fn table(kind: str, json: str) -> str fails { std.json.Bad } {
     }
     out
 }
+
+// Render validated history rows without re-encoding and parsing them as JSON.
+priv fn history_table(events: Vec<Event>) -> str {
+    let keys = "at action kind target ok seconds source"
+    let cols = keys.split(" ")
+    let sizes: Vec<u64> = []
+    for k in cols { sizes.push(k.len()) }
+    let rows: Vec<Vec<str>> = [std.text.upper(keys).split(" ")]
+    for e in events {
+        let values: Vec<str> = [date_text(e.at), clean(e.action,false), clean(e.kind,false), clean(e.target,false), if e.ok { "yes" } else { "no" }, "${e.seconds}", clean(e.source,false)]
+        for i in 0..cols.len() { sizes[i] = std.num.max(sizes[i], width(values[i])) }
+        rows.push(values)
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..cols.len() {
+            out.push(row[i])
+            if i+1 < cols.len() { for _ in width(row[i])..sizes[i]+2 { out.push(" ") } }
+        }
+        out.push("\n")
+    }
+    out
+}

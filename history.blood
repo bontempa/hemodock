@@ -143,21 +143,31 @@ priv fn history_lock(dir: str) -> i32 needs { std.sys.Fs, Journal } fails { Prob
     fd
 }
 
-priv fn read_history(dir: str, query: str) -> str needs { std.sys.Fs, Journal } fails { Problem } {
+// Parse and validate the returned rows once; callers that need events reuse
+// this projection instead of decoding the JSON response again.
+priv fn read_events(dir: str, query: str) -> Vec<Event> needs { std.sys.Fs, Journal } fails { Problem } {
     let fd = history_lock(dir)?
     defer Journal.unlock(fd)
     let bad = history_error()
     let db = bsqlite.Database.open_rw("$dir/actions.db") ?? fail bad
     defer bsqlite.Database.close(move db)
     validate(mut db)?
-    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(query)]
-    let rows = db.query_params("SELECT event FROM actions WHERE instr(terms,?) > 0 ORDER BY seq DESC LIMIT 200",args.view_of()) ?? fail bad
+    let rows = if query.is_empty() {
+        db.query("SELECT event FROM actions ORDER BY seq DESC LIMIT 200") ?? fail bad
+    } else {
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(query)]
+        db.query_params("SELECT event FROM actions WHERE instr(terms,?) > 0 ORDER BY seq DESC LIMIT 200",args.view_of()) ?? fail bad
+    }
     let out: Vec<Event> = []
     for i in 0..rows.len() {
         let line = (rows.cell(i,0) ?? fail bad).as_str() ?? fail bad
         out.push(event_line(line) ?? fail bad)
     }
-    std.json.encode(out)
+    out
+}
+
+priv fn read_history(dir: str, query: str) -> str needs { std.sys.Fs, Journal } fails { Problem } {
+    std.json.encode(read_events(dir,query)?)
 }
 
 priv fn attempt(action: str, kind: str, name: str, source: str) -> Event needs { std.sys.Clock } {

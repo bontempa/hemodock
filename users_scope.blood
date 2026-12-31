@@ -33,7 +33,7 @@ priv fn user_frame(s: Server, who: Who, f: Frame) -> bool {
 priv fn user_history(s: Server, who: Who, query: str) -> Reply needs { std.sys.Fs, Journal } fails { Problem, std.json.Bad } {
     let list: Vec<Event> = []
     // Old container events have no immutable stack identity. Names can be reused.
-    for e in std.json.decode<Vec<Event>>(read_history(s.settings.state, query)?)? {
+    for e in read_events(s.settings.state, query)? {
         if e.kind == "stack" && sees(s, who, e.target) { list.push(e.clone()) }
     }
     Reply { body: std.json.encode(list) }

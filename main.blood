@@ -1,7 +1,7 @@
 /// Command-line grammar, service wiring and process exit codes.
 namespace hemodock
 
-const VERSION: str = "0.4.3"
+const VERSION: str = "0.4.4"
 const HELP: str = """
     hemodock [--socket PATH] [--state DIR] command
 
@@ -193,8 +193,11 @@ priv fn execute(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.
         let text = audit(s.state,s.cmd == "history-export")?
         if !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false) { fail Problem { message: "history output failed" } }
     } else if is_list(s.cmd) {
-        let text = if s.cmd == "history" { read_history(s.state,s.query)? } else { listing(s.socket, s.state, s.cmd)? }
-        if s.json { emit("$text\n") } else { emit(table(s.cmd, text)?) }
+        if s.cmd == "history" && !s.json { emit(history_table(read_events(s.state,s.query)?)) }
+        else {
+            let text = if s.cmd == "history" { read_history(s.state,s.query)? } else { listing(s.socket, s.state, s.cmd)? }
+            if s.json { emit("$text\n") } else { emit(table(s.cmd, text)?) }
+        }
     } else if s.cmd == "logs" { emit(inspect(s.socket, s.name, true, s.tail, false)?) }
     else { take_action(s.socket, s.state, s.cmd, s.stack, s.name)? }
 }
