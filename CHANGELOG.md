@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.4.1
+## 0.4.2
+
+- Include the sign-out visibility fix from the unreleased 0.4.1 tag: show **Sign out** for signed passkey sessions when the Docker overview is unavailable.
+- Update strict Chromium fixtures to answer the expected signed-out `GET /passkey/status` read.
+
+## 0.4.1 (unreleased)
+
+Tagged but not released; superseded by 0.4.2.
 
 - Show **Sign out** for signed passkey sessions when the Docker overview is unavailable, so the standalone page does not hide session sign-out.
 

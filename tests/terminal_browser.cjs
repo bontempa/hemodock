@@ -71,6 +71,7 @@ async function packaged(binary) {
     if(p===mount)return end(200,html.body,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':html.headers['content-security-policy']});
     if(p===mount+'client-v1.wasm'){wasmRequests++;return end(200,wasm.body,{'Content-Type':wasm.headers['content-type']});}
     if(p==='/favicon.ico'||p==='/passkey/activity')return end(204);
+    if(req.method==='GET'&&p==='/passkey/status'&&u.search==='')return json({setup:true,signed:false,token:false,back:''});
     if(p==='/api/overview')return json({containers:[{name,id,state:'running',status:'Up',ports:[],image:'example',created:1}],stacks:[],
       usage:[],now:10,cores:2,step:5,level:1,actions_allowed:true,shell_allowed:true,
       dashboard:{children:[],loose:[0],loose_running:1,running:[0],stopped:[],attention:[],engine_attention:[]}});

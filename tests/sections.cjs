@@ -92,6 +92,7 @@ async function check(page, shipped) {
     if (key === '/passkey/activity' || key === '/api/stream') return route.fulfill({status:204});
     const json = data => route.fulfill({json:data});
     if (verb === 'GET') {
+      if (key === '/passkey/status' && url.search === '') return json({setup:true,signed:false,token:false,back:''});
       if (key === '/api/overview') return json(overview);
       if (key === '/api/updates') return json(updates);
       if (key === '/api/schedules/status') return json('');

@@ -89,6 +89,7 @@ async function check(page,asset,origin){
       return r.continue();
     }
     if(!post){
+      if(req.method()==='GET'&&key==='/passkey/status'&&u.search==='')return json({setup:true,signed:false,token:false,back:''});
       if(key==='/api/overview')return json(overview);
       if(key==='/api/control/pending')return json(pending);
       if(key==='/api/control/gpu')return json(true);

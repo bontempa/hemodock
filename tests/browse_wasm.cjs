@@ -81,6 +81,7 @@ async function check(page, shipped, fixture) {
       headers:{'content-security-policy':shipped.csp}});
     if (key === mount+'client-v1.wasm') { wasmLoads++; return route.fulfill({contentType:shipped.type, body:shipped.wasm}); }
     if (key === '/passkey/activity' || key === '/api/stream') return route.fulfill({status:204});
+    if (verb === 'GET' && key === '/passkey/status' && u.search === '') return json({setup:true,signed:false,token:false,back:''});
     if (key === '/api/overview') return json({docker:'fixture',level:5,actions_allowed:true,manage_allowed:true,containers:[],stacks:[],usage:[],
       dashboard:{children:[],loose:[],loose_running:0,running:[],stopped:[],attention:[],engine_attention:[],unhealthy:0,engine_unhealthy:0,restarting:0,blocked:0}});
     if (key === '/api/jobs') return json(jobs);

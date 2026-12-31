@@ -112,6 +112,8 @@ async function compiledPage() {
       if (method === 'POST' && url.pathname === '/passkey/activity') return route.fulfill({ status: 204 });
       const json = data => route.fulfill({ json: data });
       if (method === 'GET') {
+        if (url.pathname === '/passkey/status' && url.search === '')
+          return json({ setup: true, signed: false, token: false, back: '' });
         if (url.pathname === '/api/overview') return json({ containers, stacks: [stack],
           usage: [{name:names[0], cpu:[10,20], memory:[20,40]}], now: 10, cores: 2, step: 5, level: 1, observations:[observed],
           actions_allowed: true, manage_allowed: true,

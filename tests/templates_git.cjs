@@ -101,6 +101,7 @@ async function drive(page, shipped) {
     if(key===mount+'client-v1.wasm'){wasmLoads++;return route.fulfill({contentType:'application/wasm',body:shipped.wasm});}
     if(key==='/api/stream'||key==='/passkey/activity')return route.fulfill({status:204});
     if(req.method()==='GET') {
+      if(key==='/passkey/status'&&u.search==='')return json({setup:true,signed:false,token:false,back:''});
       if(key==='/api/overview')return json(view);
       if(key==='/api/templates')return json([template]);
       if(key==='/api/git')return json([source]);
