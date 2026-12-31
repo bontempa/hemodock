@@ -1,0 +1,257 @@
+namespace hemodock_client
+
+@derive(std.Json)
+struct DockTargetFact { name: str, identity: str = "" }
+
+@derive(std.Json)
+struct DockActionReview {
+    kind: str
+    name: str
+    state: str = ""
+    blocked: str = ""
+    allowed: bool = false
+    ready: bool = false
+    action: str = ""
+    selected: str = ""
+    session: u64 = 0
+    targets: Vec<DockTargetFact> = []
+    reviewed: Option<str> = .None
+}
+
+@derive(std.Json)
+struct DockActionChoice { action: str, label: str, blocked: str = "" }
+
+@derive(std.Json)
+struct DockActionPlan {
+    choices: Vec<DockActionChoice> = []
+    show_hooks: bool = false
+    effect: str = "none"
+    ticket: str = ""
+    title: str = ""
+    note: str = ""
+    accept: str = ""
+    names: Vec<str> = []
+}
+
+priv fn dock_action_label(action: str) -> str {
+    if action == "rm" { return "Remove" }
+    if action.is_empty() { return "" }
+    // Only the first ASCII letter changes; leave the rest of the label intact.
+    let first = action.byte(0)
+    if first < 97u8 || first > 122u8 { return action.clone() }
+    let prefix = action[0..1].clone()
+    let title = std.text.ascii_upper_str(prefix)
+    title.push(action[1..])
+    title
+}
+
+priv fn dock_action_review(d: DockActionReview) -> DockActionPlan {
+    let choices: Vec<DockActionChoice> = []
+    if !d.allowed || (d.kind != "container" && d.kind != "stack") { return DockActionPlan {} }
+    if d.state == "stopped" || d.state == "partial" || d.state == "exited" || d.state == "created" {
+        choices.push(DockActionChoice { action:"start", label:"Start" })
+    }
+    if d.state == "partial" || d.state == "running" || d.state == "restarting" {
+        choices.push(DockActionChoice { action:"stop", label:"Stop" })
+        choices.push(DockActionChoice { action:"restart", label:"Restart" })
+    }
+    if d.kind == "stack" { choices.push(DockActionChoice { action:"deploy", label:"Deploy", blocked:d.blocked.clone() }) }
+    let plan = DockActionPlan { choices, show_hooks:true }
+    if !d.ready || d.name.is_empty() { return plan }
+    // The programmatic action adapter retains the existing state-independent
+    // route contract (for example Starting an already-running container).
+    // Button visibility is a separate projection, and the server authorizes.
+    if d.action == "start" { plan.effect = "send"; return plan }
+    if d.action != "stop" && d.action != "restart" && !(d.action == "deploy" && d.kind == "stack" && d.blocked.is_empty()) { return plan }
+    let parts: Vec<str> = ["${d.session}", d.selected.clone(), d.kind.clone(), d.name.clone(), d.action.clone(), d.state.clone(), std.json.encode(d.targets)]
+    let ticket = std.json.encode(parts)
+    if d.reviewed is .Some(old) {
+        if old == ticket { plan.effect = "send" }
+        return plan
+    }
+    let label = dock_action_label(d.action)
+    plan.effect = "confirm"
+    plan.ticket = ticket
+    plan.title = "$label ${d.kind} “${d.name}”?"
+    plan.accept = label.clone()
+    plan.note = match d.action {
+        "deploy" => "Deploy downloads newer images first, then starts the stack; containers with a new version restart.",
+        "stop" => "These containers will stop and stay offline until started again.",
+        _ => "These containers will restart. Services may be briefly unavailable.",
+    }
+    for row in d.targets { plan.names.push(row.name.clone()) }
+    plan
+}
+
+@derive(std.Json)
+struct DockJobMark { id: u64, action: str = "", kind: str = "", target: str = "", state: str = "", count: u64 = 1, seconds: u64 = 0 }
+
+@derive(std.Json)
+struct DockJobButton { action: str = "", kind: str = "", target: str = "", blocked: bool = false }
+
+@derive(std.Json)
+struct DockJobButtonView { enabled: bool, working: bool }
+
+@derive(std.Json)
+struct DockJobEvent {
+    event: str
+    online: bool = false
+    signed: bool = false
+    allowed: bool = false
+    posting: bool = false
+    buttons: Vec<DockJobButton> = []
+    job: Option<DockJobMark> = .None
+    incoming: Option<DockJobMark> = .None
+    dismissed: Option<u64> = .None
+    session: u64 = 0
+    captured: u64 = 0
+    revision: u64 = 0
+    captured_revision: u64 = 0
+    id: u64 = 0
+    has_output: bool = false
+}
+
+@derive(std.Json)
+struct DockJobDecision {
+    busy: bool = false
+    ready: bool = false
+    buttons: Vec<DockJobButtonView> = []
+    effect: str = "none"
+    dismissed: Option<u64> = .None
+    posting: bool = false
+    revision: u64 = 0
+    poll: bool = false
+    label: str = ""
+    running: bool = false
+    failed: bool = false
+    done: bool = false
+    empty_output: str = ""
+}
+
+priv fn dock_job_label(j: DockJobMark, state: str) -> str {
+    let more = if j.count > 1 { " + ${j.count - 1} more" } else { "" }
+    "${dock_action_label(j.action)} ${j.kind} “${j.target}”$more · $state"
+}
+
+priv fn dock_job(d: DockJobEvent) -> DockJobDecision {
+    let current = d.job ?? DockJobMark { id:0 }
+    let incoming = d.incoming ?? DockJobMark { id:0 }
+    let running = current.state == "running"
+    let busy = d.posting || running
+    let same_session = d.captured == d.session
+    let same_revision = d.captured_revision == d.revision
+    let out = DockJobDecision { busy, ready:d.online && d.allowed && !busy,
+        posting:d.posting, revision:d.revision, dismissed:d.dismissed }
+    match d.event {
+        "buttons" => for b in d.buttons {
+            out.buttons.push(DockJobButtonView { enabled:out.ready && !b.blocked,
+                working:running && b.action == current.action && b.kind == current.kind && b.target == current.target })
+        },
+        "submit" => if !busy && d.signed {
+            out.effect = "send"
+            out.posting = true
+            out.revision += 1
+        },
+        "submitted" => if same_session { out.effect = "show"; out.dismissed = .None },
+        "settle" => {
+            out.posting = false
+            out.revision += 1
+            out.poll = d.signed
+        },
+        "overview" => if same_session && same_revision && !d.posting && d.job.is_none() && d.dismissed.is_none() && d.incoming.is_some() { out.effect = "unseen" },
+        "show" => if d.incoming.is_some() && (d.dismissed != .Some(incoming.id) || incoming.state == "running") {
+            out.effect = "show"
+            out.running = incoming.state == "running"
+            out.failed = incoming.state == "failed"
+            out.done = incoming.state == "ok"
+            if out.running { out.dismissed = .None }
+            out.label = dock_job_label(incoming, if out.done { "done" } else { incoming.state.clone() })
+            if !d.has_output { out.empty_output = "No output yet." }
+        },
+        "dismiss" => if d.job.is_some() && !running { out.effect = "hide"; out.dismissed = .Some(current.id) },
+        "reply" => if same_session && same_revision && d.job.is_some() && current.id == d.id {
+            if d.incoming.is_none() || incoming.id != d.id {
+                out.effect = "unknown"
+                out.label = dock_job_label(current, "unknown")
+            } else {
+                out.effect = "show"
+                if incoming.state != "running" { out.revision += 1; out.poll = true }
+            }
+        },
+        "error" => if same_session && same_revision && d.job.is_some() && current.id == d.id { out.effect = "error" },
+        _ => {},
+    }
+    out
+}
+
+@derive(std.Json)
+struct DockSearchIntent { scope: str, query: str, pending: bool = false }
+
+priv fn dock_search_intent(d: DockSearchIntent) -> u64 {
+    if !d.pending && !d.query.is_empty() && (d.scope == "containers" || d.scope == "images" || d.scope == "stacks" || d.scope == "history") { 180u64 } else { 0u64 }
+}
+
+@derive(std.Json)
+struct DockShortcut { key: str, signed: bool, confirming: bool, modified: bool, dismissible: bool, input: bool, select: bool, inspecting: bool }
+
+priv fn dock_shortcut(d: DockShortcut) -> str {
+    if !d.signed || d.confirming || d.modified { "none" }
+    else if d.key == "Escape" && d.dismissible && !d.input { "dismiss" }
+    else if d.key == "/" && !d.input && !d.select { if d.inspecting { "inspect-search" } else { "list-search" } }
+    else { "none" }
+}
+
+priv fn dock_age(seconds: f64) -> str {
+    if seconds >= 86400.0 { return "${(seconds / 86400.0).to_u64()}d ago" }
+    if seconds >= 3600.0 { return "${(seconds / 3600.0).to_u64()}h ago" }
+    if seconds >= 60.0 { return "${(seconds / 60.0).to_u64()}m ago" }
+    if seconds >= 1.0 { return "${seconds.to_u64()}s ago" }
+    "just now"
+}
+
+@derive(std.Json)
+struct DockLiveLine { words: Vec<str>, message: str }
+
+@derive(std.Json)
+struct DockLiveText { canonical: str, tone: str }
+
+priv fn dock_live_text(lines: Vec<DockLiveLine>) -> Vec<DockLiveText> {
+    let out: Vec<DockLiveText> = []
+    for line in lines {
+        let message = std.text.ascii_lower_str(line.message)
+        let start = 0u64
+        let tone = ""
+        for i in 0..message.len()+1 {
+            let b = if i < message.len() { message.byte(i) } else { 0u8 }
+            if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 { continue }
+            if i > start {
+                let word = message[start..i]
+                if word == "error" || word == "fatal" || word == "panic" || word == "failed" || word == "exception" { tone = "error"; break }
+                if word == "warn" || word == "warning" { tone = "warning" }
+            }
+            start = i+1
+        }
+        out.push(DockLiveText { canonical:std.text.join(line.words, " "), tone:tone.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+struct DockLiveRefresh { pending: bool = false, paused: bool = false }
+
+priv fn dock_live_refresh(d: DockLiveRefresh) -> u64 {
+    if d.pending || d.paused { 0u64 } else { 100u64 }
+}
+
+priv fn dock_workflow_dispatch(op: u32, input: str) -> str fails { std.json.Bad } {
+    match op {
+        172u32 => std.json.encode(dock_action_review(std.json.decode<DockActionReview>(input)?)),
+        173u32 => std.json.encode(dock_job(std.json.decode<DockJobEvent>(input)?)),
+        174u32 => std.json.encode(dock_search_intent(std.json.decode<DockSearchIntent>(input)?)),
+        175u32 => std.json.encode(dock_age(std.json.decode<f64>(input)?)),
+        176u32 => std.json.encode(dock_live_text(std.json.decode<Vec<DockLiveLine>>(input)?)),
+        177u32 => std.json.encode(dock_live_refresh(std.json.decode<DockLiveRefresh>(input)?)),
+        178u32 => std.json.encode(dock_shortcut(std.json.decode<DockShortcut>(input)?)),
+        _ => "",
+    }
+}

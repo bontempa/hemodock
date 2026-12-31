@@ -25,7 +25,7 @@ priv fn page(origin: str, passkey: bool) -> str {
     body.push(UI_SCHEDULES)
     body.push(UI_SERVERS)
     if origin.is_empty() { body.push(UI_USERS) }
-    else if passkey { body.push(UI_PASSKEY) }
+    else if passkey { body.push(passkey_ui_asset()); body.push(UI_PASSKEY) }
     else { body.push(UI_PASSKEY_LAN); body.push("<script>HD.lanSetup(${std.json.encode(origin)})</script>") }
     body.push(UI_TEMPLATES)
     body.push(UI_REGISTRIES)
@@ -33,6 +33,10 @@ priv fn page(origin: str, passkey: bool) -> str {
     body.push(UI_VARIABLES)
     body.push("<script>HD.start()</script></body></html>")
     body
+}
+
+priv fn passkey_ui_asset() -> str {
+    "<script>const passkeyPolicyBytes=\"$PASSKEY_UI_WASM\"</script>"
 }
 
 const HEAD: str = r##"<!doctype html>

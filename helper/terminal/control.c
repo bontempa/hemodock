@@ -20,7 +20,13 @@
 #define MAX_REPLY 65536
 #define MARKER_LEN 75 /* HD_SESSION= + 64 lowercase hex digits */
 
-struct pin { int pid, fd, proc; bool selected; };
+struct pin { int pid, fd, proc; };
+
+/* Pure protocol decision in Blood. Only snapshot labels cross the boundary;
+ * the pidfds, procfs handles and ownership checks stay here. */
+extern int32_t hd_terminal_select_snapshot(const uint8_t *reply, size_t size,
+                                           const int32_t *pids, size_t count,
+                                           uint8_t *selected, size_t slots);
 
 static int load(int dir, const char *name, char *buf, size_t size) {
     int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -86,7 +92,8 @@ static bool eligible(struct pin p, const char *marker, char *buf) {
            poll(&f, 1, 0) == 0 && syscall(SYS_pidfd_send_signal, p.fd, 0, NULL, 0) == 0;
 }
 
-static bool canonical_pid(const char *s, int *pid) {
+/* Parse only procfs directory entries, before any pidfd_open. */
+static bool proc_pid(const char *s, int *pid) {
     if (*s < '1' || *s > '9') return false;
     int value = 0;
     while (*s) {
@@ -98,31 +105,20 @@ static bool canonical_pid(const char *s, int *pid) {
     return value > 1;
 }
 
-static bool selection(struct pin *held, size_t count) {
+static bool read_selection(const int32_t *pids, size_t count, uint8_t *selected) {
     char reply[MAX_REPLY];
     size_t used = 0;
     /* Whole-operation alarm also bounds a blocked writer or procfs read. */
     alarm(5);
     while (used < sizeof(reply)) {
-        ssize_t n = read(STDIN_FILENO, reply+used, sizeof(reply)-used);
+        char *chunk = reply+used;
+        ssize_t n = read(STDIN_FILENO, chunk, sizeof(reply)-used);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || memchr(reply+used, 0, (size_t)n)) return false;
+        if (n <= 0 || memchr(chunk, 0, (size_t)n)) return false;
         used += (size_t)n;
-        char *end = memchr(reply, '\n', used);
-        if (!end) continue;
-        if (end != reply+used-1) return false;
-        *end = 0;
-        for (char *p = reply, *next; p; p = next) {
-            next = strchr(p, ' ');
-            if (next) *next++ = 0;
-            int pid;
-            if (!canonical_pid(p, &pid)) return false;
-            size_t i = 0;
-            while (i < count && held[i].pid != pid) ++i;
-            if (i == count || held[i].selected) return false;
-            held[i].selected = true;
-        }
-        return true;
+        if (memchr(chunk, '\n', (size_t)n))
+            return hd_terminal_select_snapshot((const uint8_t *)reply, used,
+                                               pids, count, selected, count) == 0;
     }
     return false;
 }
@@ -152,7 +148,7 @@ int32_t hd_terminal_control(const uint8_t *bytes, size_t size) {
         struct dirent *entry = readdir(d);
         if (!entry) { if (errno) goto out; break; }
         struct pin p = {.proc = -1};
-        if (!canonical_pid(entry->d_name, &p.pid) || p.pid == getpid()) continue;
+        if (!proc_pid(entry->d_name, &p.pid) || p.pid == getpid()) continue;
         /* Bind the signal target first; procfs reads and liveness checks never
          * re-open or identify a signal target by a numeric PID. */
         p.fd = (int)syscall(SYS_pidfd_open, p.pid, 0);
@@ -166,11 +162,15 @@ int32_t hd_terminal_control(const uint8_t *bytes, size_t size) {
             if (count == MAX_HELD) goto out;
         }
     }
-    for (size_t i = 0; i < count; ++i)
-        if (printf("%d\t%.*s\n", held[i].pid, MARKER_LEN, marker) < 0) goto out;
-    if (fputs(".\n", stdout) < 0 || fflush(stdout) || !selection(held, count)) goto out;
+    int32_t pids[MAX_HELD];
+    uint8_t selected[MAX_HELD] = {0};
     for (size_t i = 0; i < count; ++i) {
-        if (held[i].selected && eligible(held[i], marker, buf))
+        pids[i] = held[i].pid;
+        if (printf("%d\t%.*s\n", held[i].pid, MARKER_LEN, marker) < 0) goto out;
+    }
+    if (fputs(".\n", stdout) < 0 || fflush(stdout) || !read_selection(pids, count, selected)) goto out;
+    for (size_t i = 0; i < count; ++i) {
+        if (selected[i] == 1 && eligible(held[i], marker, buf))
             (void)syscall(SYS_pidfd_send_signal, held[i].fd, SIGKILL, NULL, 0);
     }
     result = 0;

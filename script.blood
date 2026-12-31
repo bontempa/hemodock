@@ -45,7 +45,6 @@ const SCRIPT: str = r##"<script>
     dismissed = null,
     revision = 0,
     checking = false;
-  const busy = () => posting || job?.state === 'running';
   const dash = '—',
     lower = (s) => String(s ?? '').toLowerCase(),
     byName = (x) => x.name;
@@ -323,7 +322,8 @@ const SCRIPT: str = r##"<script>
   function findMatches(refresh = false) {
     const scope = view, query = filter.value.trim();
     if (!refresh) resetSearch();
-    if (!query || !['containers', 'images', 'stacks', 'history'].includes(scope) || pendingSearch) return;
+    const delay = DockClient.run(174, {scope, query, pending: !!pendingSearch});
+    if (!delay) return;
     const request = pendingSearch = { scope, query };
     searchTimer = setTimeout(async () => {
       try {
@@ -337,38 +337,27 @@ const SCRIPT: str = r##"<script>
       pendingSearch = null;
       placed.clear();
       render();
-    }, 180);
+    }, delay);
   }
   filter.oninput = () => {
+    if (!started) return;
     findMatches();
     placed.clear();
     render();
   };
   $('reload').onclick = () => poll();
   document.addEventListener('keydown', (e) => {
-    if (!signed || ask.open || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (e.key === 'Escape' && !$('job').hidden && !$('dismiss').hidden && !e.target.matches?.('input')) {
-      e.preventDefault();
-      $('dismiss').click();
-      return;
-    }
-    if (e.key === '/' && !e.target.matches?.('input,select')) {
-      e.preventDefault();
-      if (inspect.open) switchTab(false);
-      (inspect.open ? $('query') : filter).focus();
-    }
+    if (!started) return;
+    const effect = DockClient.run(178, {key:e.key || '', signed, confirming:ask.open, modified:e.ctrlKey || e.altKey || e.metaKey,
+      dismissible:!$('job').hidden && !$('dismiss').hidden, input:!!e.target.matches?.('input'),
+      select:!!e.target.matches?.('select'), inspecting:inspect.open});
+    if (effect === 'none') return;
+    e.preventDefault();
+    if (effect === 'dismiss') $('dismiss').click();
+    else if (effect === 'inspect-search') { switchTab(false); $('query').focus(); }
+    else if (effect === 'list-search') filter.focus();
   });
-  function age(t) {
-    const s = Math.max(0, Math.floor(Date.now() / 1000 - t));
-    for (const [n, u] of [
-      [86400, 'd'],
-      [3600, 'h'],
-      [60, 'm'],
-      [1, 's']
-    ])
-      if (s >= n) return Math.floor(s / n) + u + ' ago';
-    return 'just now';
-  }
+  const age = t => DockClient.run(175, Date.now() / 1000 - t);
   function connection(state, msg = '') {
     online = state === 'connected';
     const display = DockClient.run(55, {connected: online, message: msg, seen: !!lastSeen, has_rows: !!data.containers});
@@ -380,68 +369,63 @@ const SCRIPT: str = r##"<script>
     if (display.redraw) render();
     lock();
   }
+  const jobMark = j => j && ({id:j.id, action:j.action, kind:j.kind, target:j.target, state:j.state, count:j.count, seconds:j.seconds});
+  function jobDecision(event, facts = {}) {
+    return DockClient.run(173, {event, online, signed, allowed:!!data.actions_allowed, posting,
+      job:jobMark(job), dismissed, session, revision, ...facts});
+  }
   function lock() {
-    for (const b of document.querySelectorAll('.actions button,#accept')) {
-      b.disabled = !online || busy() || !!b.blocked || !data.actions_allowed;
-      b.classList.toggle(
-        'working',
-        job?.state === 'running' && job.target === b.targetName && job.kind === b.kind && job.action === b.action
-      );
-    }
+    const nodes = Array.from(document.querySelectorAll('.actions button,#accept'));
+    const {buttons} = jobDecision('buttons', {buttons:nodes.map(b => ({blocked:!!b.blocked,
+      target:b.targetName, kind:b.kind, action:b.action}))});
+    nodes.forEach((b,i) => {
+      b.disabled = !buttons[i].enabled;
+      b.classList.toggle('working', buttons[i].working);
+    });
   }
   function actions(box, x, kind) {
     const stamp = JSON.stringify([x.name, x.state, x.deploy_blocked, data.actions_allowed]);
     if (stamp === box.stamp && box.childElementCount) return;
     box.stamp = stamp;
     box.replaceChildren();
-    const options = [];
-    if (['stopped', 'partial', 'exited', 'created'].includes(x.state)) options.push('start');
-    if (['partial', 'running', 'restarting'].includes(x.state)) options.push('stop', 'restart');
-    if (kind === 'stack') options.push('deploy');
-    if (!data.actions_allowed) return;
+    const {choices, show_hooks} = DockClient.run(172, {kind, name:x.name, state:x.state, blocked:x.deploy_blocked || '', allowed:!!data.actions_allowed});
+    if (!show_hooks) return;
     for (const h of hooks[kind + 'Action']) {
       if (!h.when || h.when(x)) box.append(h.b = tool(button('', () => h.run(x)), h.icon, h.title + ' ' + x.name));
     }
-    for (const a of options) {
-      const b = tool(
-        button('', () => confirmAction(a, kind, x.name)),
-        a,
-        cap(a) + ' ' + x.name
-      );
+    for (const {action:a, label, blocked} of choices) {
+      const b = tool(button('', () => confirmAction(a, kind, x.name)), a, label + ' ' + x.name);
       b.action = b.dataset.action = a;
       b.targetName = x.name;
       b.kind = kind;
-      b.blocked = a === 'deploy' && x.deploy_blocked;
-      if (b.blocked) b.title = x.deploy_blocked;
-      if (a === 'deploy' || box.id === 'controls') b.append(el('span', cap(a)));
+      b.blocked = blocked;
+      if (blocked) b.title = blocked;
+      if (a === 'deploy' || box.id === 'controls') b.append(el('span', label));
       box.append(b);
     }
   }
-  function targets(kind, name) {
-    return kind === 'stack' ? data.containers.filter((c) => c.stack === name).map(byName) : [name];
+  function actionPlan(action, kind, name, reviewed = null) {
+    const stack = kind === 'stack', row = data[kind+'s']?.find(r => r.name === name);
+    const targets = (stack ? data.containers?.filter(c => c.stack === name) || [] : row ? [row] : [])
+      .map(c => ({name:c.name, identity:c.container_id || c.id || JSON.stringify([c.created, c.image])}));
+    return DockClient.run(172, {action, kind, name, reviewed, selected, session, targets,
+      allowed:!!row && !!data.actions_allowed, ready:jobDecision('gate').ready,
+      state:row?.state, blocked:row?.deploy_blocked || ''});
   }
-  function confirmAction(a, kind, name) {
-    if (busy() || !online) return;
-    if (a === 'start') return run(a, kind, name);
-    text($('question'), `${cap(a)} ${kind} “${name}”?`);
-    text(
-      $('effect'),
-      a === 'deploy'
-        ? 'Deploy downloads newer images first, then starts the stack; containers with a new version restart.'
-        : a === 'stop'
-          ? 'These containers will stop and stay offline until started again.'
-          : 'These containers will restart. Services may be briefly unavailable.'
-    );
-    const names = targets(kind, name);
-    $('affected').replaceChildren(...names.map((n) => el('li', n)));
-    text($('accept'), cap(a));
+  function confirmAction(action, kind, name) {
+    const plan = actionPlan(action, kind, name);
+    if (plan.effect === 'send') return run(action, kind, name);
+    if (plan.effect !== 'confirm') return;
+    text($('question'), plan.title);
+    text($('effect'), plan.note);
+    $('affected').replaceChildren(...plan.names.map(n => el('li', n)));
+    text($('accept'), plan.accept);
+    ask.valid = () => actionPlan(action, kind, name, plan.ticket).effect === 'send';
     $('accept').onclick = () => {
+      const send = ask.open && ask.valid();
       ask.close();
-      run(a, kind, name);
+      if (send) run(action, kind, name);
     };
-    ask.valid = () =>
-      JSON.stringify(names) === JSON.stringify(targets(kind, name)) &&
-      !(a === 'deploy' && data.stacks.find((s) => s.name === name)?.deploy_blocked);
     ask.showModal();
   }
   function traySpace() {
@@ -450,25 +434,29 @@ const SCRIPT: str = r##"<script>
   }
   new ResizeObserver(traySpace).observe($('job'));
   $('cancel').onclick = () => ask.close();
+  function applyJob(next) {
+    ({posting, revision, dismissed} = next);
+  }
   async function submitJob(path, body = {}) {
-    if (busy()) throw Error('Wait for the current job to finish.');
-    posting = true;
-    revision++;
+    const next = jobDecision('submit');
+    if (next.effect !== 'send') throw Error('Wait for the current job to finish.');
+    const captured = session;
+    applyJob(next);
     lock();
     try {
       const j = await api(path, body);
-      dismissed = null;
-      showJob(j);
+      const reply = jobDecision('submitted', {captured});
+      applyJob(reply);
+      if (reply.effect === 'show') showJob(j);
       return j;
     } finally {
-      posting = false;
-      revision++;
+      const settled = jobDecision('settle');
+      applyJob(settled);
       lock();
-      if (signed) poll();
+      if (settled.poll) poll();
     }
   }
   async function run(a, kind, name) {
-    if (!online || busy() || !data.actions_allowed) return;
     const error = inspect.open ? $('actionError') : $('error');
     text(error, '');
     const key = session;
@@ -481,27 +469,27 @@ const SCRIPT: str = r##"<script>
       }
     }
   }
-  const jobLabel = (j) => `${cap(j.action)} ${j.kind} “${j.target}”${j.count > 1 ? ` + ${j.count - 1} more` : ''}`;
   function showJob(j) {
-    if (!j || (dismissed === j.id && j.state !== 'running')) return;
-    if (j.state === 'running') dismissed = null;
-    if (job?.id !== j.id) $('transcript').scrollTop = 0;
+    const next = jobDecision('show', {incoming:jobMark(j), has_output:!!j?.output});
+    if (next.effect !== 'show') return;
+    applyJob(next);
     job = j;
     $('job').hidden = false;
-    const running = j.state === 'running';
-    $('dismiss').hidden = running;
-    $('job').classList.toggle('running', running);
-    $('job').classList.toggle('failed', j.state === 'failed');
-    $('job').classList.toggle('done', j.state === 'ok');
-    text($('result'), `${jobLabel(j)} · ${j.state === 'ok' ? 'done' : j.state}`);
+    $('dismiss').hidden = next.running;
+    $('job').classList.toggle('running', next.running);
+    $('job').classList.toggle('failed', next.failed);
+    $('job').classList.toggle('done', next.done);
+    text($('result'), next.label);
     text($('elapsed'), j.seconds + ' s');
-    text($('transcript'), j.output || 'No output yet.');
+    text($('transcript'), next.empty_output || j.output);
     text($('joberror'), '');
     lock();
     $('transcript').scrollTop = $('transcript').scrollHeight;
   }
   $('dismiss').onclick = () => {
-    dismissed = job.id;
+    const next = jobDecision('dismiss');
+    if (next.effect !== 'hide') return;
+    applyJob(next);
     job = null;
     $('job').hidden = true;
     traySpace();
@@ -510,27 +498,22 @@ const SCRIPT: str = r##"<script>
   async function checkJob() {
     if (!refreshDecision('job', 'start', checking, false, job?.state === 'running').run) return;
     checking = true;
-    const key = session,
-      rev = revision, id = job.id;
+    const ref = {captured:session, captured_revision:revision, id:job.id};
     try {
-      const j = await api(`/api/job?id=${id}`);
-      if (key !== session || rev !== revision || job?.id !== id) return;
-      if (!j || j.id !== id) {
-        text($('result'), `${jobLabel(job)} · unknown`);
+      const j = await api(`/api/job?id=${ref.id}`);
+      const reply = jobDecision('reply', {...ref, incoming:jobMark(j)});
+      applyJob(reply);
+      if (reply.effect === 'unknown') {
+        text($('result'), reply.label);
         text($('joberror'), 'Job no longer available. Check history.');
         job.state = 'unknown';
         $('job').classList.remove('running');
         $('dismiss').hidden = false;
         lock();
-      } else {
-        showJob(j);
-        if (j.state !== 'running') {
-          revision++;
-          poll();
-        }
-      }
+      } else if (reply.effect === 'show') showJob(j);
+      if (reply.poll) poll();
     } catch (e) {
-      if (key === session) text($('joberror'), e.message);
+      if (jobDecision('error', ref).effect === 'error') text($('joberror'), e.message);
     } finally {
       checking = false;
     }
@@ -1136,7 +1119,7 @@ const SCRIPT: str = r##"<script>
       for (const [i, group] of o.stacks.entries()) group.children = o.dashboard.children[i].map((j) => o.containers[j]);
       const last = o.job;
       const policy = DockClient.run(58, {passkey: !!HD.passkeyGate, passwordless: !!o.passwordless_lan, allowed: !!o.actions_allowed,
-        level: o.level ?? 0, unseen_job: !posting && rev === revision && !job && dismissed == null && !!last,
+        level: o.level ?? 0, unseen_job: jobDecision('overview', {captured:key, captured_revision:rev, incoming:jobMark(last)}).effect === 'unseen',
         job_running: last?.state === 'running', now: o.now ?? 0, job_started: last?.started ?? 0, job_seconds: last?.seconds ?? 0});
       $('logout').hidden = policy.hide_logout;
       $('readonly').hidden = policy.hide_readonly;
@@ -1145,7 +1128,7 @@ const SCRIPT: str = r##"<script>
       connection('connected');
       // A result nobody was waiting for belongs in the history, not over the page.
       if (policy.show_job) showJob(last);
-      if (!o.actions_allowed || busy() || (ask.open && !ask.valid())) ask.close();
+      if (ask.open && !ask.valid()) ask.close();
       render();
       findMatches(true);
       if (!o.limited) loadIcons(key);

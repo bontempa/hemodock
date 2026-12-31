@@ -1,0 +1,8 @@
+Package {
+    name: "hemodock_passkey_ui"
+    toolchain: "0.0.28"
+    entry: "hemodock_passkey_ui.decide"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["hd_passkey_ui_v1"] }
+}

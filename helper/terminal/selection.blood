@@ -1,0 +1,34 @@
+namespace hd_terminal
+
+// Validate one complete selection against the immutable snapshot. A failure
+// invalidates the whole bitmap, including any otherwise valid prefix.
+@export("hd_terminal_select_snapshot")
+pub fn select_snapshot(reply: [u8], pids: [i32], mut selected: [u8]) -> i32 {
+    if pids.len() != selected.len() || reply.len() == 0 { return -1 }
+    let end = reply.len() - 1
+    if reply[end] != 10 { return -1 }
+
+    let start = 0u64
+    while start < end {
+        if reply[start] < 49 || reply[start] > 57 { return -1 }
+        let at = start
+        let pid = 0i32
+        while at < end && reply[at] != 32 {
+            let byte = reply[at]
+            if byte < 48 || byte > 57 { return -1 }
+            let digit = byte.to_i32() - 48
+            if pid > (2147483647 - digit) / 10 { return -1 }
+            pid = pid * 10 + digit
+            at = at + 1
+        }
+        if pid <= 1 { return -1 }
+
+        let slot = 0u64
+        while slot < pids.len() && pids[slot] != pid { slot = slot + 1 }
+        if slot == pids.len() || selected[slot] != 0 { return -1 }
+        selected[slot] = 1
+        if at == end { return 0 }
+        start = at + 1
+    }
+    -1
+}

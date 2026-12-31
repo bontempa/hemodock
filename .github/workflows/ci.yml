@@ -67,10 +67,9 @@ jobs:
       - name: Check, lint and test the browser client
         run: |
           bash scripts/prepare-client
-          cd client
-          blood check
-          blood lint
-          blood test --engine vm
+          for package in client passkey_ui; do
+            (cd "$package" && blood check && blood lint && blood test --engine vm)
+          done
       - name: Check, lint, build and test the native server
         run: |
           blood check

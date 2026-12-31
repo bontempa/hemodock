@@ -169,20 +169,20 @@ function live(root,names){
   const n=box(root),bar=el('div','','hd-bar'),status=el('small','','dim'),log=el('div','','hd-log wrap'),search=field('Search logs'),
     pause=control('Pause',()=>refresh(true)),
     wrap=control('Wrap',()=>wrap.setAttribute('aria-pressed',log.classList.toggle('wrap'))),
-    download=control('Download',()=>{const link=el('a');link.download='live-logs.txt';link.href=URL.createObjectURL(new Blob([shown.map(l=>l.join(' ')).join('\n')],{type:'text/plain'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);});
+    download=control('Download',()=>{const link=el('a');link.download='live-logs.txt';link.href=URL.createObjectURL(new Blob([shown.map(l=>l.row.join(' ')).join('\n')],{type:'text/plain'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);});
   let lines=[],shown=[],frozen=null,timer;
   log.tabIndex=0;log.setAttribute('aria-label','Live logs');search.type='search';wrap.setAttribute('aria-pressed',true);
   bar.append(search,pause,wrap,download);n.append(bar,status,log);
   const cache=new WeakMap();
   function line(l){
     if(cache.has(l))return cache.get(l);
-    const [name,stamp,msg]=l,div=el('div'),label=el('b',name+' '),content=el('span',msg);
+    const {row:[name,stamp,msg],tone}=l,div=el('div'),label=el('b',name+' '),content=el('span',msg);
     label.style.color=`hsl(${names.indexOf(name)*137+205} 80% 76%)`;
-    if(/\b(error|fatal|panic|failed|exception)\b/i.test(msg))content.style.color='var(--red)';
-    else if(/\bwarn(ing)?\b/i.test(msg))content.style.color='var(--orange)';
+    if(tone==='error')content.style.color='var(--red)';
+    else if(tone==='warning')content.style.color='var(--orange)';
     div.append(label,el('time',stamp+' '),content);cache.set(l,div);return div;
   }
-  const canonical=l=>l.join(' ').toLowerCase();
+  const canonical=l=>l.canonical;
   function refresh(toggle=false){
     const view=DockClient.run(18,{current:lines.map(canonical),frozen:frozen?.map(canonical)??null,query:search.value.toLowerCase(),toggle});
     const pool=view.snapshot==='frozen'?frozen:lines;
@@ -195,8 +195,10 @@ function live(root,names){
   search.oninput=()=>refresh();
   const stop=readLive('follow',names,status,records=>{
     const drop=DockClient.run(17,{existing:lines.length,added:records.length});
-    lines=lines.concat(records);if(drop)lines.splice(0,drop);
-    if(!timer&&!frozen)timer=setTimeout(()=>{timer=null;if(!frozen)refresh();},100);
+    const view=DockClient.run(176,records.map(row=>({words:row.map(v=>String(v??'').toLowerCase()),message:row[2]})));
+    lines=lines.concat(view.map((v,i)=>({...v,row:records[i]})));if(drop)lines.splice(0,drop);
+    const delay=DockClient.run(177,{pending:!!timer,paused:!!frozen});
+    if(delay)timer=setTimeout(()=>{timer=null;if(DockClient.run(177,{paused:!!frozen}))refresh();},delay);
   });
   return ()=>{clearTimeout(timer);stop();};
 }

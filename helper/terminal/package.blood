@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.28"
     entry: "hd_terminal.main"
     ffi: Ffi {
-        symbols: ["hd_terminal_control"]
+        symbols: ["hd_terminal_control", "hd_terminal_select_snapshot"]
         linux: Link { c_sources: ["control.c"] }
     }
 }

@@ -144,6 +144,9 @@ async function packaged(binary) {
     const split=batch.indexOf(Buffer.from('界'))+1;
     out('logs',batch.subarray(0,split));out('logs',batch.subarray(split));
     await see('.hd-log','WARN <img src=x> 界');assert.equal(await page.locator('.hd-log img').count(),0);
+    const tone = text => page.locator('.hd-log').getByText(text,{exact:true}).evaluate(n=>n.style.color);
+    assert.equal(await tone('WARN <img src=x> 界'),'var(--orange)');
+    assert.equal(await tone('ready'),'');
     await click('Pause');await page.getByLabel('Search logs').fill('warn');
     out('logs',log('WARN after pause'));
     assert.doesNotMatch(await page.locator('.hd-log').innerText(),/ready|after pause/);

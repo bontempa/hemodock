@@ -111,9 +111,17 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
     await text(a, '#fields', '1'.repeat(64));
     const firstImage = 'sha256:' + 'b'.repeat(64), nextImage = 'sha256:' + 'a'.repeat(64);
     await text(a, '#fields', firstImage);
+    let staleSends = 0;
+    const staleRoute = r => { if (r.method() === 'POST' && r.url() === `${base}/api/containers/alpha/restart`) staleSends++; };
+    a.on('request', staleRoute);
+    await a.evaluate(() => HD.act('restart', 'container', 'alpha'));
+    await a.locator('#ask[open]').waitFor();
     fs.writeFileSync(path.join(dir, 'replace'), '');
     await a.evaluate(() => HD.refresh());
     await text(a, '#status', 'Replacement running');
+    await a.locator('#ask[open]').waitFor({state:'hidden'});
+    await a.locator('#accept').evaluate(n=>n.click());
+    assert.equal(staleSends, 0, 'same-name replacement must invalidate the reviewed action');
     assert.ok(!(await a.locator('#fields').textContent()).includes(firstImage), 'old image next to new status');
     await text(a, '#fields', '4'.repeat(64));
     await text(a, '#fields', nextImage);
@@ -218,7 +226,9 @@ const hold = () => { let resolve; const promise = new Promise((ok) => { resolve 
     assert.equal((await accepted).status(), 202);
     await text(a, '#result', '“alpha” · done');
     assert.equal(sends, 1);
-    console.log('PASS confirmation cancels without a request and accepts exactly once');
+    assert.equal(staleSends, 1); // Only the fresh, accepted review sent a restart.
+    a.off('request', staleRoute);
+    console.log('PASS stale and canceled confirmations send nothing; fresh confirmation sends once');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

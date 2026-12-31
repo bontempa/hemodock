@@ -1,0 +1,42 @@
+/// Browser presentation only. The native server authorizes every request.
+/// The passkey page embeds this small, import-free module; no
+/// tokens, URLs, credential bytes, names or IDs cross its scalar interface.
+namespace hemodock_passkey_ui
+
+@export("hd_passkey_ui_v1")
+pub fn decide(op: u32, fact: u32, other: u32, elapsed_ms: f64) -> u32 {
+    match op {
+        // Prompt flags: create, prove an existing key first, use setup ticket.
+        4u32 => match fact { 1u32 => 5u32, 2u32 => 3u32, _ => 0u32 },
+        // Optional device redundancy guidance and enable Removal.
+        5u32 => if fact == 1 { 1u32 } else if fact > 1 { 2u32 } else { 0u32 },
+        // Activity request: browser trust, current sign-in, elapsed time.
+        6u32 => if fact != 0 && other != 0 && elapsed_ms > 15000.0 { 1u32 } else { 0u32 },
+        // After removal, refresh only if this browser remains signed in.
+        7u32 => if fact == 0 { 5u32 } else { 6u32 },
+        // Render the current-key marker and the localized date independently.
+        8u32 => (if fact != 0 { 1u32 } else { 0u32 }) + (if other != 0 { 2u32 } else { 0u32 }),
+        // Pending browser result: wait before the next status read.
+        9u32 => if fact != 0 { 75u32 } else { 0u32 },
+        _ => 0u32,
+    }
+}
+
+test "passkey presentation effects do not grant authority" {
+    assert decide(1u32, 1u32, 1u32, 0.0) == 0u32
+    assert decide(2u32, 1u32, 1u32, 0.0) == 0u32
+    assert decide(3u32, 1u32, 1u32, 0.0) == 0u32
+    assert decide(4u32, 1u32, 0u32, 0.0) == 5u32
+    assert decide(4u32, 2u32, 0u32, 0.0) == 3u32
+    assert decide(4u32, 3u32, 0u32, 0.0) == 0u32
+    assert decide(5u32, 1u32, 0u32, 0.0) == 1u32
+    assert decide(5u32, 2u32, 0u32, 0.0) == 2u32
+    assert decide(6u32, 0u32, 1u32, 15001.0) == 0u32
+    assert decide(6u32, 1u32, 0u32, 15001.0) == 0u32
+    assert decide(6u32, 1u32, 1u32, 15000.0) == 0u32
+    assert decide(6u32, 1u32, 1u32, 15001.0) == 1u32
+    assert decide(7u32, 0u32, 0u32, 0.0) == 5u32
+    assert decide(7u32, 1u32, 0u32, 0.0) == 6u32
+    assert decide(8u32, 1u32, 1u32, 0.0) == 3u32
+    assert decide(9u32, 1u32, 0u32, 0.0) == 75u32
+}

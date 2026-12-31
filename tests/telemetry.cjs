@@ -188,4 +188,42 @@ assert.equal(run(68, shortcut), 'open');
 assert.equal(run(68, {...shortcut, composing:true}), '');
 assert.equal(run(68, {...shortcut, key:'Escape', finding:true}), 'close');
 assert.equal(run(68, {...shortcut, key:'Enter', input:true, shift:true}), 'previous');
+// A review is tied to the selected view, session and ordered member identities.
+const review = {kind:'stack', name:'fixture', state:'partial', allowed:true, ready:true,
+  action:'deploy', selected:'fixture', session:3, targets:[{name:'a',identity:'old'},{name:'b',identity:'b'}]};
+const plan = run(172,review);
+assert.deepEqual(plan.choices.map(c=>c.action),['start','stop','restart','deploy']);
+assert.equal(plan.effect,'confirm');
+assert.deepEqual(plan.names,['a','b']);
+for(const change of [
+  {selected:'other'}, {session:4}, {blocked:'Configuration changed'}, {allowed:false}, {ready:false},
+  {targets:[...review.targets].reverse()}, {targets:[{name:'a',identity:'replacement'},review.targets[1]]}
+]) assert.equal(run(172,{...review,reviewed:plan.ticket,...change}).effect,'none');
+assert.equal(run(172,{...review,reviewed:plan.ticket}).effect,'send');
+assert.equal(run(172,{...review,action:'start'}).effect,'send');
+const runningJob={id:7,kind:'stack',target:'fixture',action:'deploy',state:'running'};
+const jobFacts={session:3,captured:3,revision:11,captured_revision:11,id:7,job:runningJob};
+assert.equal(run(173,{...jobFacts,event:'submit',signed:true}).effect,'none');
+assert.equal(run(173,{event:'submit',signed:true,revision:11}).revision,12);
+assert.equal(run(173,{...jobFacts,event:'dismiss'}).effect,'none');
+assert.equal(run(173,{...jobFacts,event:'reply',incoming:{...runningJob,id:8,state:'ok'}}).effect,'unknown');
+assert.equal(run(173,{...jobFacts,event:'reply',captured_revision:10,incoming:{...runningJob,state:'ok'}}).effect,'none');
+const completed=run(173,{...jobFacts,event:'reply',incoming:{...runningJob,state:'ok'}});
+assert.equal(completed.revision,12);
+assert.equal(completed.poll,true);
+assert.equal(run(173,{...jobFacts,event:'show',dismissed:7,incoming:{...runningJob,state:'ok'}}).effect,'none');
+assert.equal(run(173,{...jobFacts,event:'show',dismissed:7,incoming:runningJob}).dismissed,null);
+assert.deepEqual(run(176,[{words:['dock','now','🌊 warning, failed'],message:'🌊 WARNING, failed'},
+  {words:['dock','now','warning_error'],message:'WARNING_ERROR'}]),[
+  {canonical:'dock now 🌊 warning, failed',tone:'error'}, {canonical:'dock now warning_error',tone:''}]);
+assert.equal(run(177,{paused:true}),0);
+assert.equal(run(177,{pending:true}),0);
+assert.equal(run(177,{}),100);
+assert.equal(run(174,{scope:'containers',query:'fixture'}),180);
+assert.equal(run(174,{scope:'networks',query:'fixture'}),0);
+assert.equal(run(175,90061),'1d ago');
+const dashKey={key:'/',signed:true,confirming:false,modified:false,dismissible:true,input:false,select:false,inspecting:true};
+assert.equal(run(178,dashKey),'inspect-search');
+assert.equal(run(178,{...dashKey,confirming:true}),'none');
+assert.equal(run(178,{...dashKey,key:'Escape'}),'dismiss');
 console.log('Telemetry UI fixtures passed');

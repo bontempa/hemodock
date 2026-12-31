@@ -40,10 +40,23 @@ const UI_PASSKEY: str = r##"<style>
     if(!res.ok)throw Error(value?.error||'Request failed.');
     return value;
   }
+  const form=$('login');
+  let policy;
+  try {
+    const module=new WebAssembly.Module(Uint8Array.from(atob(passkeyPolicyBytes),c=>c.charCodeAt(0)));
+    const instance=new WebAssembly.Instance(module);
+    instance.exports.__wasm_call_ctors?.();
+    policy=instance.exports.hd_passkey_ui_v1;
+    if(!policy)throw Error('Invalid passkey UI');
+  } catch {
+    HD.passkeyGate=()=>{form.onsubmit=null;form.replaceChildren(el('p','Passkey interface unavailable. Reload to retry.','bad'));};
+    return;
+  }
   async function promptKey(purpose,name){
     if(!window.PublicKeyCredential)throw Error('Open this page over HTTPS in a browser with passkey support.');
-    const create=purpose==='setup'||purpose==='add';
-    const {challenge}=purpose==='add'?await promptKey('confirm'):await call('begin',{purpose,ticket:purpose==='setup'?ticket:''});
+    const options=policy(4,{setup:1,add:2}[purpose]??0,0,0);
+    const create=!!(options&1);
+    const {challenge}=options&2?await promptKey('confirm'):await call('begin',{purpose,ticket:options&4?ticket:''});
     const common={challenge:bytes(challenge),timeout:120000};
     const rpId=location.hostname;
     let key;
@@ -60,7 +73,10 @@ const UI_PASSKEY: str = r##"<style>
     let out=await call('finish',{purpose,challenge,name,id:encode(key.rawId),client:encode(r.clientDataJSON),
       auth:encode(create?r.getAuthenticatorData():r.authenticatorData),
       ...(create?{spki:encode(r.getPublicKey()),alg:r.getPublicKeyAlgorithm()}:{signature:encode(r.signature)})});
-    while(out?.id){await new Promise(resolve=>setTimeout(resolve,75));out=await call('result',{ticket:out.id});}
+    for(let delay; (delay=policy(9,!!out?.id,0,0));){
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      out=await call('result',{ticket:out.id});
+    }
     return out;
   }
   function deviceName(){
@@ -72,7 +88,6 @@ const UI_PASSKEY: str = r##"<style>
     if(/Win/.test(platform))return 'Windows PC';
     return /Linux/.test(platform)?'Linux device':'My device';
   }
-  const form=$('login');
   form.replaceChildren();
   HD.passkeyGate=async(message)=>{
     const alert=el('p','','bad');alert.setAttribute('role','alert');
@@ -116,7 +131,8 @@ const UI_PASSKEY: str = r##"<style>
   };
   let last=0;
   for(const event of ['pointerdown','keydown','wheel'])document.addEventListener(event,e=>{
-    if(e.isTrusted&&HD.signed&&Date.now()-last>15000){last=Date.now();call('activity',{}).catch(()=>{});}
+    const now=Date.now();
+    if(policy(6,e.isTrusted,HD.signed,now-last)){last=now;call('activity',{}).catch(()=>{});}
   },{passive:true});
   HD.addView({id:'passkeys',render(root){
     const refresh=async()=>{
@@ -125,18 +141,21 @@ const UI_PASSKEY: str = r##"<style>
         fields:[{name:'name',label:'Passkey name',value:k?.name||'',required:true}],
         run:async({name})=>{if(k)await call('rename',{id:k.id,name});else await promptKey('add',name);await refresh();}});
       head(root,'Passkeys','',button('Add passkey',()=>edit()));
-      if(keys.length===1)root.append(el('p','Add a second passkey on another device so you can still sign in if you lose this one.','dim'));
+      const controls=policy(5,keys.length,0,0);
+      if(controls===1)root.append(el('p','Add a second passkey on another device so you can still sign in if you lose this one.','dim'));
       for(const k of keys){
         const row=el('div','','card pk-row'),meta=el('div','','pk-meta');
         meta.append(el('strong',k.name));
-        if(k.current)meta.append(el('span','In use now'));
-        if(k.added){
+        const display=policy(8,k.current,!!k.added,0);
+        if(display&1)meta.append(el('span','In use now'));
+        if(display&2){
           const date=new Date(k.added*1000),added=el('time','Added '+date.toLocaleString());
           added.dateTime=date.toISOString();meta.append(added);
         }else meta.append(el('small','Date added unknown','dim'));
         row.append(meta,button('Rename',()=>edit(k)));
-        if(keys.length>1)row.append(button('Remove',()=>confirm('Remove '+k.name+'?','This ends sessions using that passkey.','Remove',async()=>{
-          await call('remove',{id:k.id});if(!(await call('status')).signed)location.reload();else await refresh();
+        if(controls===2)row.append(button('Remove',()=>confirm('Remove '+k.name+'?','This ends sessions using that passkey.','Remove',async()=>{
+          await call('remove',{id:k.id});
+          if(policy(7,(await call('status')).signed,0,0)===5)location.reload();else await refresh();
         })));
         root.append(row);
       }
