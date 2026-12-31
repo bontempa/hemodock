@@ -30,6 +30,8 @@ from pathlib import Path
 
 CID = 'be' * 32
 IMAGE = 'sha256:' + 'ab' * 32
+STALL_PEER_ID = 'd1' * 32
+NEW_PEER_ID = 'e2' * 32
 NAME = 'fixture-terminal'
 USER = '1001'
 UPGRADE = b'HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n'
@@ -75,9 +77,13 @@ class Engine(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.deletes = []
         self.delete_requests = []
         self.selections = {}
+        self.selection_lines = []
         self.target_execs = {}
         self.start_release_at = None
         self.list_calls = 0
+        self.stall_hits = 0
+        self.stall_peer_removed = False
+        self.new_peer_present = False
         self.errors = []
         self.markers = []
 
@@ -94,12 +100,23 @@ class Engine(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 class Config:
     def __init__(self, start_delay=0.0, create_response_delay=0.0, final_list_delay=0.0,
-                 cleanup_delay=0.0, candidate_mode=''):
+                 cleanup_delay=0.0, candidate_mode='', include_helpers=False,
+                 peer_stall_delay=0.0, peer_stall_vanish=False,
+                 peer_stall_vanish_on_reconcile=False, peer_stall_new_join=False,
+                 peer_stall_after_creates=1, fresh_mode='', binding_swap_after_stall=False):
         self.start_delay = start_delay
         self.create_response_delay = create_response_delay
         self.final_list_delay = final_list_delay
         self.cleanup_delay = cleanup_delay
         self.candidate_mode = candidate_mode
+        self.include_helpers = include_helpers
+        self.peer_stall_delay = peer_stall_delay
+        self.peer_stall_vanish = peer_stall_vanish
+        self.peer_stall_vanish_on_reconcile = peer_stall_vanish_on_reconcile
+        self.peer_stall_new_join = peer_stall_new_join
+        self.peer_stall_after_creates = peer_stall_after_creates
+        self.fresh_mode = fresh_mode
+        self.binding_swap_after_stall = binding_swap_after_stall
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -230,21 +247,76 @@ class Handler(socketserver.StreamRequestHandler):
             with engine.lock:
                 engine.list_calls += 1
                 call = engine.list_calls
+                # Model actual Docker: the running list always includes the
+                # target and every live helper (including the requester's own).
+                helper_rows = [{'Id': h.id} for h in engine.helpers.values() if not h.deleted]
+                stall_visible = (engine.config.peer_stall_delay > 0 and
+                                 engine.creates >= engine.config.peer_stall_after_creates and
+                                 not engine.stall_peer_removed and
+                                 not (engine.config.peer_stall_vanish_on_reconcile and engine.stall_hits > 0))
+                new_visible = engine.new_peer_present
             if engine.config.final_list_delay and call >= 2:
                 if not self.wait_until_or_closed(time.monotonic() + engine.config.final_list_delay):
                     return
             rows = [{'Id': CID, 'Names': ['/' + NAME], 'State': 'running', 'Status': 'Up',
                      'Image': 'fixture', 'ImageID': 'sha256:' + CID, 'Created': 1}]
+            rows.extend(helper_rows)
+            if stall_visible:
+                rows.append({'Id': STALL_PEER_ID})
+            if new_visible:
+                rows.append({'Id': NEW_PEER_ID})
+            if engine.config.fresh_mode and engine.stall_hits > 0:
+                mode = engine.config.fresh_mode
+                if mode == 'empty':
+                    rows = []
+                elif mode == 'missing-target':
+                    rows = [row for row in rows if row['Id'] != CID]
+                elif mode == 'missing-own':
+                    helper_ids = set(engine.helpers)
+                    rows = [row for row in rows if row['Id'] not in helper_ids]
+                elif mode == 'duplicate-target':
+                    rows.append({'Id': CID})
+                elif mode == 'duplicate-own':
+                    if helper_rows:
+                        rows.append({'Id': helper_rows[0]['Id']})
+                else:
+                    raise AssertionError('unknown fresh_mode ' + mode)
             return self.reply(200, rows)
         if path == f'/containers/{CID}/json':
+            with engine.lock:
+                swap = engine.config.binding_swap_after_stall and engine.stall_hits > 0
             return self.reply(200, dict(
                 Id=CID,
                 HostConfig=dict(PidMode='', UsernsMode='', Privileged=False),
-                State=dict(Running=True, Status='running', StartedAt='before'),
+                State=dict(Running=True, Status='running', StartedAt='after' if swap else 'before'),
                 Config=dict(Labels={'io.hemodock.terminal.cancel': 'disposable'})))
         match = re.fullmatch(r'/containers/([^/]+)/json', path)
         if match:
             key = urllib.parse.unquote(match.group(1))
+            if key == STALL_PEER_ID and engine.config.peer_stall_delay > 0:
+                with engine.lock:
+                    engine.stall_hits += 1
+                    if engine.config.peer_stall_new_join:
+                        engine.stall_peer_removed = True
+                        engine.new_peer_present = True
+                    elif engine.config.peer_stall_vanish_on_reconcile:
+                        engine.stall_peer_removed = True
+                completed = self.wait_until_or_closed(time.monotonic() + engine.config.peer_stall_delay)
+                if engine.config.peer_stall_vanish and not engine.config.peer_stall_vanish_on_reconcile:
+                    with engine.lock:
+                        engine.stall_peer_removed = True
+                if not completed:
+                    return
+                if engine.config.peer_stall_vanish or engine.config.peer_stall_new_join:
+                    return self.reply(404, {'message': f'No such container: {key}'})
+                return self.reply(200, dict(
+                    Id=STALL_PEER_ID, Image=IMAGE,
+                    HostConfig=dict(PidMode='private', NetworkMode='none', IpcMode='none',
+                                    CgroupnsMode='private', AutoRemove=True, Privileged=False,
+                                    ReadonlyRootfs=True, CapDrop=['ALL'], SecurityOpt=['no-new-privileges']),
+                    Config=dict(User='1001:1002', Entrypoint=['/usr/local/bin/hd-terminal'],
+                        Cmd=['HD_SESSION=' + '0' * 64], Env=['HD_PID_NS=pid:[12345]'],
+                        Labels={'io.hemodock.terminal.adapter': '1'})))
             helper = engine.helper(key)
             if helper is None or helper.deleted:
                 return self.reply(404, {'message': f'No such container: {key}'})
@@ -361,6 +433,7 @@ class Handler(socketserver.StreamRequestHandler):
             with engine.lock:
                 if helper.selection:
                     engine.selections[helper.marker] = helper.selection
+                    engine.selection_lines.append((helper.marker, helper.selection))
             helper.completed.set()
             return
         match = re.fullmatch(r'/containers/([^/]+)/start', path)
@@ -561,6 +634,157 @@ def test_final_inspection_timeout_fails_closed(binary):
                 p.wait(5)
 
 
+def test_observed_autoremove_stall_eight(binary):
+    count = 8
+    with fixture(binary, Config(include_helpers=True, peer_stall_delay=1.674,
+                                peer_stall_vanish=True, peer_stall_after_creates=count)) as (engine, root, state, sock):
+        bridges = [launch(binary, root, state, sock) for _ in range(count)]
+        try:
+            for p in bridges:
+                ready(p)
+            started = time.monotonic()
+            for p in bridges:
+                p.stdin.close()
+            for p in bridges:
+                wait_bridge(p, 12)
+            require(time.monotonic() - started <= 11.9, 'stalled-peer shutdown exceeded bridge window')
+            require(len(engine.markers) == count, 'expected all eight helper creates')
+            require(engine.stall_hits >= 1, 'observed 1.674 s peer stall was not exercised')
+            require(len(engine.selection_lines) == count, 'duplicate or missing selections after stalled peer')
+            by_marker = {h.marker: h for h in engine.helpers.values()}
+            require(len(by_marker) == count, 'duplicate helper markers')
+            selected_pids = set()
+            for marker, line in engine.selection_lines:
+                helper = by_marker.get(marker)
+                require(helper is not None, 'selection for unknown helper marker')
+                expected = (' '.join(str(pid) for pid in helper.pids) + '\n').encode()
+                require(line == expected, 'selection crossed helper ownership after stall')
+                selected_pids.update(int(x) for x in line.split())
+            require(selected_pids == {pid for h in by_marker.values() for pid in h.pids},
+                    'duplicate or missing pid in selections')
+            for helper in by_marker.values():
+                helper.completed.wait(3)
+                require(helper.deleted, f'helper {helper.index} leaked after stalled peer')
+            require(all(not forced for _, forced in engine.deletes), 'force DELETE used')
+        finally:
+            for p in bridges:
+                if p.poll() is None:
+                    p.terminate()
+                    p.wait(5)
+
+
+def test_reconcile_vanished_peer_succeeds(binary):
+    with fixture(binary, Config(peer_stall_delay=5.0, peer_stall_vanish=True,
+                                peer_stall_vanish_on_reconcile=True)) as (engine, root, state, sock):
+        p = launch(binary, root, state, sock)
+        try:
+            ready(p)
+            started = time.monotonic()
+            p.stdin.close()
+            wait_bridge(p, 12)
+            require(time.monotonic() - started <= 7.9, 'reconciled cleanup exceeded 8 s bound')
+            require(engine.stall_hits >= 1, 'stalled peer inspect was not exercised')
+            helper = engine.helpers[f'{1:064x}']
+            helper.completed.wait(3)
+            line = marker_selection(engine, helper)
+            expected = (' '.join(str(pid) for pid in helper.pids) + '\n').encode()
+            require(line == expected, 'selection missing after proven vanished peer: ' + repr(line))
+            require(len(engine.selection_lines) == 1, 'duplicate selection after reconciliation')
+            require(helper.deleted, 'helper leaked after reconciled cleanup')
+            require(all(not forced for _, forced in engine.deletes), 'force DELETE used')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def test_invalid_fresh_lists_fail_closed(binary):
+    for mode in ('empty', 'missing-target', 'missing-own', 'duplicate-target', 'duplicate-own'):
+        with fixture(binary, Config(peer_stall_delay=5.0, peer_stall_vanish=True,
+                                    peer_stall_vanish_on_reconcile=True,
+                                    fresh_mode=mode)) as (engine, root, state, sock):
+            p = launch(binary, root, state, sock)
+            try:
+                ready(p)
+                started = time.monotonic()
+                p.stdin.close()
+                wait_bridge(p, 12)
+                require(time.monotonic() - started <= 11.9, f'{mode}: cleanup exceeded bridge window')
+                require(engine.stall_hits >= 1, f'{mode}: stalled peer inspect was not exercised')
+                require(not engine.selections and not engine.selection_lines,
+                        f'{mode}: selection sent with invalid fresh running-peer list')
+                require(engine.deletes, f'{mode}: no bounded helper cleanup attempted')
+                require(all(not forced for _, forced in engine.deletes), f'{mode}: force DELETE used')
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    p.wait(5)
+
+
+def test_swapped_binding_after_reconcile_fails_closed(binary):
+    with fixture(binary, Config(peer_stall_delay=5.0, peer_stall_vanish=True,
+                                peer_stall_vanish_on_reconcile=True,
+                                binding_swap_after_stall=True)) as (engine, root, state, sock):
+        p = launch(binary, root, state, sock)
+        try:
+            ready(p)
+            started = time.monotonic()
+            p.stdin.close()
+            wait_bridge(p, 12)
+            require(time.monotonic() - started <= 11.9, 'binding-swap cleanup exceeded bridge window')
+            require(engine.stall_hits >= 1, 'stalled peer inspect was not exercised')
+            require(engine.list_calls >= 3, 'fresh reconciliation list was not exercised')
+            require(not engine.selections and not engine.selection_lines,
+                    'selection sent after target binding changed during reconciliation')
+            require(engine.deletes, 'no bounded helper cleanup attempted')
+            require(all(not forced for _, forced in engine.deletes), 'force DELETE used')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def test_hostile_slow_peer_still_listed_fails_closed(binary):
+    with fixture(binary, Config(peer_stall_delay=5.0, peer_stall_vanish=False)) as (engine, root, state, sock):
+        p = launch(binary, root, state, sock)
+        try:
+            ready(p)
+            started = time.monotonic()
+            p.stdin.close()
+            wait_bridge(p, 12)
+            require(time.monotonic() - started <= 11.9, 'hostile peer cleanup exceeded bridge window')
+            require(engine.stall_hits >= 1, 'hostile slow peer was not exercised')
+            require(not engine.selections and not engine.selection_lines,
+                    'selection sent while slow peer remained listed')
+            require(engine.deletes, 'no bounded helper cleanup attempted')
+            require(all(not forced for _, forced in engine.deletes), 'force DELETE used')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def test_new_join_during_reconcile_fails_closed(binary):
+    with fixture(binary, Config(peer_stall_delay=5.0, peer_stall_new_join=True)) as (engine, root, state, sock):
+        p = launch(binary, root, state, sock)
+        try:
+            ready(p)
+            started = time.monotonic()
+            p.stdin.close()
+            wait_bridge(p, 12)
+            require(time.monotonic() - started <= 11.9, 'new-join cleanup exceeded bridge window')
+            require(engine.stall_hits >= 1, 'new-join stall was not exercised')
+            require(engine.new_peer_present, 'new running peer was not introduced')
+            require(not engine.selections and not engine.selection_lines,
+                    'selection sent after a new peer joined during reconciliation')
+            require(engine.deletes, 'no bounded helper cleanup attempted')
+            require(all(not forced for _, forced in engine.deletes), 'force DELETE used')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
 def test_cli_incomplete_outcome(binary):
     with fixture(binary, Config(start_delay=30.0)) as (engine, root, state, sock):
         p = subprocess.Popen([str(binary), '--state', str(state), '--socket', str(sock),
@@ -680,6 +904,12 @@ def main():
         ('eight concurrent delayed starts each select only their own marked PIDs', test_concurrent_delayed_starts),
         ('over-budget helper launch fails closed within bounded cleanup', test_over_budget_fails_closed),
         ('timeout in final identity/peer inspection sends no selection', test_final_inspection_timeout_fails_closed),
+        ('eight shutdowns survive observed 1.674 s peer inspect stall without duplicate signals', test_observed_autoremove_stall_eight),
+        ('stalled peer inspect reconciles only after immutable peer vanished', test_reconcile_vanished_peer_succeeds),
+        ('fresh reconciliation rejects empty, missing and duplicate target/own ids', test_invalid_fresh_lists_fail_closed),
+        ('target binding change after reconciliation blocks selection', test_swapped_binding_after_reconcile_fails_closed),
+        ('hostile slow peer still listed fails closed', test_hostile_slow_peer_still_listed_fails_closed),
+        ('newly joined peer during reconciliation fails closed', test_new_join_during_reconcile_fails_closed),
         ('CLI reports an explicit incomplete outcome without exposing the marker', test_cli_incomplete_outcome),
         ('combined start/final-inspection delay and slow cleanup fit 8 s CLI', test_cli_combined_delays),
         ('combined start/final-inspection delay and slow cleanup fit 12 s bridge', test_bridge_combined_delays),

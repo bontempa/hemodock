@@ -66,10 +66,16 @@ const TERM_ADAPTER: str = "io.hemodock.terminal.adapter"
 const TERM_CLEANUP: str = "io.hemodock.terminal.cleanup"
 const TERM_STOP_CAP_NS: u64 = 7200000000
 const TERM_SELECT_NS: u64 = 1200000000
+const TERM_HELPER_ALARM_NS: u64 = 5000000000
+const TERM_SELECT_ALARM_MARGIN_NS: u64 = 2000000000
+const TERM_RECONCILE_NS: u64 = 600000000
 const TERM_REMOVE_NS: u64 = 1000000000
 
 @derive(Copy)
 priv enum TermCleanup { Selected, NoTargets, Unavailable, Incomplete }
+
+@derive(Copy)
+priv enum TermPeerCheck { Safe, Blocked, Unsafe }
 
 priv struct TermBinding { started: str, ns: str, user: str }
 
@@ -163,30 +169,38 @@ priv fn term_helper_image(socket: str, until: u64) -> str needs { std.sys.Unix, 
 
 priv linear struct TermPeerInspect { peer: str, fd: std.os.Fd }
 
-priv fn term_peer_safe(peer: str, fd: std.os.Fd, container: str, image: str, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn term_peer_check(peer: str, fd: std.os.Fd, container: str, image: str, until: u64) -> TermPeerCheck needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let result = try term_get_read(fd,until)
     if result is .Err(e) {
         // A concurrently auto-removed helper cannot reappear under the same full ID.
-        return e.message == "No such container: $peer"
+        if e.message == "No such container: $peer" { return .Safe }
+        // A stalled/aborted inspect is not evidence of safety. The final
+        // caller may reconcile only via a fresh immutable-ID peer list.
+        return .Blocked
     }
-    let .Ok(info) = move result else { return false }
+    let .Ok(info) = move result else { return .Blocked }
     let c = std.json.Cursor.new(info)
-    if (c.str_or("Id","") ?? "") != peer { return false }
-    let host = c.field("HostConfig") ?? return false
-    let mode = (host.field("PidMode") ?? return false).as_str() ?? return false
-    if !mode.starts_with("container:") { return true }
-    if !is_container_id(mode[10..]) { return false }
-    if mode[10..] != container { return true }
-    let config = c.field("Config") ?? return false
+    if (c.str_or("Id","") ?? "") != peer { return .Unsafe }
+    let host = c.field("HostConfig") ?? return .Unsafe
+    let mode = (host.field("PidMode") ?? return .Unsafe).as_str() ?? return .Unsafe
+    if !mode.starts_with("container:") { return .Safe }
+    if !is_container_id(mode[10..]) { return .Unsafe }
+    if mode[10..] != container { return .Safe }
+    let config = c.field("Config") ?? return .Unsafe
     // Concurrent terminal cleanups may share the same target. These are
     // our trusted, immutable adapter, not a second managed workload.
-    if (c.str_or("Image","") ?? "") != image || (host.str_or("NetworkMode","") ?? "") != "none" { return false }
-    let labels = config.field("Labels") ?? return false
-    let auto = (host.field("AutoRemove") ?? return false).as_bool() ?? false
-    let ro = (host.field("ReadonlyRootfs") ?? return false).as_bool() ?? false
-    let cap = (host.field("CapDrop") ?? return false).decode<Vec<str>>() ?? return false
-    let entry = (config.field("Entrypoint") ?? return false).decode<Vec<str>>() ?? return false
-    auto && ro && cap == ["ALL"] && entry == ["/usr/local/bin/hd-terminal"] && (labels.str_or(TERM_ADAPTER,"") ?? "") == "1"
+    if (c.str_or("Image","") ?? "") != image || (host.str_or("NetworkMode","") ?? "") != "none" { return .Unsafe }
+    let labels = config.field("Labels") ?? return .Unsafe
+    let auto = (host.field("AutoRemove") ?? return .Unsafe).as_bool() ?? false
+    let ro = (host.field("ReadonlyRootfs") ?? return .Unsafe).as_bool() ?? false
+    let cap = (host.field("CapDrop") ?? return .Unsafe).decode<Vec<str>>() ?? return .Unsafe
+    let entry = (config.field("Entrypoint") ?? return .Unsafe).decode<Vec<str>>() ?? return .Unsafe
+    if auto && ro && cap == ["ALL"] && entry == ["/usr/local/bin/hd-terminal"] && (labels.str_or(TERM_ADAPTER,"") ?? "") == "1" { return .Safe }
+    .Unsafe
+}
+
+priv fn term_peer_safe(peer: str, fd: std.os.Fd, container: str, image: str, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    term_peer_check(peer,fd,container,image,until) is .Safe
 }
 
 priv fn term_peer_batch(socket: str, peers: Vec<str>, start: u64, stop: u64, container: str, image: str, until: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -210,6 +224,82 @@ priv fn term_peer_batch(socket: str, peers: Vec<str>, start: u64, stop: u64, con
         std.sys.Net.close_quiet(move fd)
     }
     ok
+}
+
+priv fn term_peer_final_batch(socket: str, peers: Vec<str>, start: u64, stop: u64, container: str, image: str, until: u64, mut blocked: Vec<str>) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending: Vec<TermPeerInspect> = []
+    let ok = true
+    for i in start..stop {
+        let .Ok(fd) = try std.sys.Unix.connect(socket) else { ok = false; break }
+        let peer = peers[i].clone()
+        if (try term_get_send(fd, "/containers/$peer/json", until)) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            ok = false
+            break
+        }
+        pending.push(TermPeerInspect { peer: peer, fd: move fd })
+    }
+    for item in move pending {
+        let TermPeerInspect { peer, fd } = move item
+        if ok {
+            let check = term_peer_check(peer, fd, container, image, until)
+            if check is .Unsafe { ok = false }
+            else if check is .Blocked { blocked.push(peer.clone()) }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    ok
+}
+
+priv fn term_peer_reconcile(socket: str, container: str, own: str, original: Vec<str>, blocked: Vec<str>, until: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Only a fresh running-peer list can prove that stalled immutable IDs
+    // vanished. Labels, list state and ImageID are never accepted as proof.
+    // The fresh list must still contain exactly one target and one distinct
+    // own helper, with no duplicate immutable IDs anywhere.
+    if !is_container_id(container) || !is_container_id(own) || container == own { return false }
+    let raw = term_get(socket, "/containers/json", until) ?? return false
+    let rows = std.json.Cursor.new(raw)
+    let seen: Vec<str> = []
+    let targets: u64 = 0
+    let owns: u64 = 0
+    let counted: u64 = 0
+    while (rows.next_elem() ?? return false) is .Some(row) {
+        counted += 1
+        if counted > 128 { return false }
+        let peer = row.str_or("Id", "") ?? return false
+        if !is_container_id(peer) { return false }
+        if seen.contains(peer) { return false }
+        seen.push(peer.clone())
+        if peer == container { targets += 1; continue }
+        if peer == own { owns += 1; continue }
+        if !original.contains(peer) || blocked.contains(peer) { return false }
+    }
+    targets == 1 && owns == 1
+}
+
+priv fn term_unshared_final(socket: str, container: str, image: str, inspect_until: u64, reconcile_until: u64, own: str = "") -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = term_get(socket, "/containers/json", inspect_until) ?? return false
+    let rows = std.json.Cursor.new(raw)
+    let peers: Vec<str> = []
+    let counted: u64 = 0
+    while (rows.next_elem() ?? return false) is .Some(row) {
+        counted += 1
+        if counted > 128 { return false }
+        let peer = row.str_or("Id", "") ?? return false
+        if !is_container_id(peer) { return false }
+        if peer == container || peer == own { continue }
+        if peers.contains(peer) { return false }
+        peers.push(peer)
+    }
+    let blocked: Vec<str> = []
+    let at: u64 = 0
+    while at < peers.len() {
+        let end = if peers.len()-at > 16 { at+16 } else { peers.len() }
+        if !term_peer_final_batch(socket, peers, at, end, container, image, inspect_until, mut blocked) { return false }
+        at = end
+    }
+    if blocked.is_empty() { return true }
+    term_peer_reconcile(socket, container, own, peers, blocked, reconcile_until)
 }
 
 priv fn term_unshared(socket: str, container: str, image: str, until: u64, own: str = "") -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -325,13 +415,18 @@ priv fn term_stop(socket: str, container: str, binding: Option<TermBinding>, mar
     let raw = std.bytes.Bytes.new()
     term_http(fd,"/containers/$id/attach?stream=1&stdin=1&stdout=1&stderr=0","",true,mut raw,"POST",launch_until) ?? return .Incomplete
     let _ = term_post(socket,"/containers/$id/start","{}",launch_until) ?? return .Incomplete
-    // Launch and selection are separate bounded phases inside one absolute
-    // monotonic cap. The reserved window lets the helper snapshot, final
-    // identity checks and one selection write finish before the helper's own
-    // 5 s selection alarm.
+    // Launch and selection share one absolute monotonic cap. Once start
+    // succeeds, unused launch time is borrowed for full peer inspection, but
+    // never beyond the helper's 5 s alarm safety margin or the existing cap.
+    // Reserve the final slice for one bounded fresh peer-list reconciliation.
     let now = std.sys.Clock.now()
-    let select_until = now+TERM_SELECT_NS
+    let unused_launch = if launch_until > now { launch_until-now } else { 0 }
+    let select_until = now+TERM_SELECT_NS+unused_launch
+    let alarm_until_0 = now+TERM_HELPER_ALARM_NS
+    let alarm_until = if alarm_until_0 > TERM_SELECT_ALARM_MARGIN_NS { alarm_until_0-TERM_SELECT_ALARM_MARGIN_NS } else { now }
+    if select_until > alarm_until { select_until = alarm_until }
     if select_until > cap { select_until = cap }
+    let inspect_until = if select_until > now+TERM_RECONCILE_NS { select_until-TERM_RECONCILE_NS } else { now }
     let snapshot = std.bytes.Bytes.new()
     let received: u64 = raw.len()
     while received <= 1048576 {
@@ -352,7 +447,10 @@ priv fn term_stop(socket: str, container: str, binding: Option<TermBinding>, mar
                 let pids = term_targets(rows,marker)
                 if pids.len() > 4096 { return .Incomplete }
                 if pids.is_empty() { return .NoTargets }
-                if term_binding_time(socket,container,select_until) != pin.started || !term_unshared(socket,container,image,select_until,id) { return .Incomplete }
+                if term_binding_time(socket,container,select_until) != pin.started || !term_unshared_final(socket,container,image,inspect_until,select_until,id) { return .Incomplete }
+                // Reconfirm the immutable target binding after any stalled
+                // peer inspection/reconciliation, immediately before selection.
+                if term_binding_time(socket,container,select_until) != pin.started { return .Incomplete }
                 let reply = std.bytes.Bytes.new()
                 for pid in pids {
                     if reply.len() > 0 { reply.push_str(" ") }
