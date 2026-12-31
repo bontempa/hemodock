@@ -205,7 +205,7 @@ pub fn plot(input: Plot) -> Vec<Point> {
     points
 }
 
-priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
+priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad, std.Malformed } {
     if op >= 30u32 && op <= 49u32 { return section_dispatch(op, text)? }
     if op >= 80u32 && op <= 89u32 { return section_dispatch(op, text)? }
     if op >= 90u32 && op <= 99u32 { return template_git_dispatch(op, text)? }
@@ -224,12 +224,12 @@ priv fn dispatch_json(op: u32, text: str) -> str fails { std.json.Bad } {
         4u32 => std.json.encode(totals(std.json.decode<Totals>(text)?)),
         5u32 => std.json.encode(plot(std.json.decode<Plot>(text)?)),
         10u32 => std.json.encode(vt.init(std.json.decode<vt.Size>(text)?)),
-        11u32 => std.json.encode(vt.feed(move std.json.decode<vt.Feed>(text)?)),
+        11u32 => std.json.encode(vt.feed(move std.json.decode<vt.Feed>(text)?)?),
         12u32 => std.json.encode(vt.resize(move std.json.decode<vt.Change>(text)?)),
         13u32 => std.json.encode(vt.input_event(std.json.decode<vt.InputEvent>(text)?)),
         14u32 => std.json.encode(vt.enqueue(move std.json.decode<vt.Enqueue>(text)?)),
         15u32 => std.json.encode(vt.next_send(move std.json.decode<vt.Next>(text)?)),
-        16u32 => std.json.encode(vt.frame_records(move std.json.decode<vt.StreamFeed>(text)?)),
+        16u32 => std.json.encode(vt.frame_records(move std.json.decode<vt.StreamFeed>(text)?)?),
         17u32 => std.json.encode(vt.live_retention(std.json.decode<vt.Retention>(text)?)),
         18u32 => std.json.encode(vt.live_select(std.json.decode<vt.LiveQuery>(text)?)),
         19u32 => std.json.encode(vt.process_rates(std.json.decode<vt.Rates>(text)?)),

@@ -83,10 +83,13 @@ struct RefreshDecision { run: bool = false, pending: bool = false }
 
 priv fn refresh(r: Refresh) -> RefreshDecision {
     if r.phase == "finish" {
-        if r.kind == "inventory" && (!r.signed || !r.online) { return RefreshDecision { pending: r.pending } }
+        if r.kind == "inventory" && (r.hidden || !r.signed || !r.online) { return RefreshDecision { pending: r.pending } }
         return RefreshDecision { run: r.pending }
     }
-    if r.kind == "inventory" { return RefreshDecision { run: !r.active, pending: r.pending || r.active } }
+    if r.kind == "inventory" {
+        if r.hidden || !r.signed || !r.online { return RefreshDecision { pending: r.pending } }
+        return RefreshDecision { run: !r.active, pending: r.pending || r.active }
+    }
     if r.hidden || !r.signed { return RefreshDecision { pending: r.pending } }
     if r.kind == "job" { return RefreshDecision { run: !r.active && r.running } }
     RefreshDecision { run: !r.active, pending: r.pending || r.active }
@@ -97,12 +100,16 @@ struct Inventory { view: str, base: Vec<str>, limited: bool }
 
 priv fn inventory(i: Inventory) -> Vec<str> {
     let out: Vec<str> = []
-    let first = if i.base.contains(i.view) { i.view.clone() } else { "images" }
-    for j in 2..i.base.len() { if i.base[j] == first && (!i.limited || first == "history") { out.push(first.clone()); break } }
-    for j in 2..i.base.len() {
-        let name = i.base[j]
-        if !out.contains(name) && (!i.limited || name == "history") { out.push(name.clone()) }
+    // Inventory reads follow the active view only; containers and stacks come from the overview.
+    let known = false
+    for j in 2..i.base.len() { if i.base[j] == i.view { known = true; break } }
+    if !known || i.view.is_empty() { return out }
+    // Stack-limited accounts may read only history.
+    if i.limited {
+        if i.view == "history" { out.push("history") }
+        return out
     }
+    out.push(i.view.clone())
     out
 }
 

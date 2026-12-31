@@ -27,3 +27,76 @@ test "remote stack labels never enable a deploy or open local files" {
     assert groups.len() == 1 && groups[0].deploy_blocked == .Some(SSH_DEPLOY)
     assert groups[0].files.is_empty() && groups[0].directory is .None
 }
+
+priv fn hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    (c - 'a' + 10).to_u64()
+}
+
+/// Delays and failures are derived from the container id, so the synthetic engine needs no socket or shared state.
+layer StatsSource.Synthetic: StatsSource needs { std.tasks.Tasks, std.sys.Clock } {
+    fn fetch(socket: str, path: str) -> Option<Vec<u8>> {
+        let _ = socket
+        let first = path.byte(12)
+        if first == 'f' {
+            std.tasks.sleep(std.time.Duration { ns: 50_000_000 }) ?? return .None
+            return .None
+        }
+        let unit = hex_value(first)
+        std.tasks.sleep(std.time.Duration { ns: (100_000_000u64 * (unit + 1)).to_i64() }) ?? return .None
+        let usec = (unit + 1) * 1000
+        let body = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":${usec}}},\"memory_stats\":{\"usage\":9000,\"limit\":16384,\"stats\":{\"inactive_file\":1000}}}"
+        .Some(std.bytes.of_str(body))
+    }
+}
+
+priv fn stats_row(id: str, name: str, state: str) -> Record fails { std.json.Bad } {
+    let row = sample_record()?
+    row.id = id.clone()
+    row.summary.name = name.clone()
+    row.summary.state = state.clone()
+    row.summary.container_id = id.clone()
+    row
+}
+
+test "bounded remote stats keep order, bound and partial failures" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, StatsSource.Synthetic } {
+        let rows: Vec<Record> = []
+        rows.push(stats_row("2","two","running")?)
+        rows.push(stats_row("0","zero","running")?)
+        rows.push(stats_row("f1","broken","running")?)
+        rows.push(stats_row("1","one","running")?)
+        rows.push(stats_row("9","idle","exited")?)
+        rows.push(stats_row("4","four","running")?)
+        rows.push(stats_row("3","three","running")?)
+
+        let start = std.sys.Clock.now()
+        let got = collect_counters("synthetic", rows, 2)
+        let bounded = std.sys.Clock.now() - start
+        assert got.len() == 5
+        assert got[0].name == "two" && got[1].name == "zero" && got[2].name == "one" && got[3].name == "four" && got[4].name == "three"
+        assert got[0].usec == 3 && got[1].usec == 1 && got[2].usec == 2 && got[3].usec == 5 && got[4].usec == 4
+        assert bounded == 800_000_000
+
+        let start = std.sys.Clock.now()
+        let all = collect_counters("synthetic", rows, STATS_PARALLEL)
+        let parallel = std.sys.Clock.now() - start
+        assert all.len() == 5 && parallel == 550_000_000
+
+        let start = std.sys.Clock.now()
+        let one = collect_counters("synthetic", rows, 1)
+        let serial = std.sys.Clock.now() - start
+        assert one.len() == 5 && serial == 1_550_000_000
+    }
+}
+
+test "stats use one-shot request framing and reject a stream" {
+    let path = stats_path("abc")
+    assert path == "/containers/abc/stats?stream=false&one-shot=true"
+    assert request(path,false).into_str()? == "GET /containers/abc/stats?stream=false&one-shot=true HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n"
+    let body = r##"{"cpu_stats":{"cpu_usage":{"total_usage":1000}}}"##
+    let reply = "HTTP/1.0 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    assert finish("synthetic",std.bytes.of_str(reply).view_of(),path,false)?.len() == body.len()
+    let streamed = "HTTP/1.0 200 OK\r\nContent-Length: ${body.len() * 2}\r\n\r\n$body$body"
+    assert !(try finish("synthetic",std.bytes.of_str(streamed).view_of(),path,false)).is_ok()
+}

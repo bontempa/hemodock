@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+- Read only the active inventory view when navigating: containers and stacks keep coming from the overview, stack-limited accounts read history only, and stale replies from a previous session or view are discarded. Badges show only data loaded in the session, and unchanged app-health notes reuse their projection.
+- Pass terminal and log stream chunks to the browser client as base64 strings; the client keeps accepting the previous decimal byte arrays. Shared browser search batches rows per WebAssembly call.
+- Collect remote server container stats with up to four concurrent requests while preserving container order and dropping failed readings. Non-collector commands remain single-threaded.
+
 ## 0.4.2
 
 - Include the sign-out visibility fix from the unreleased 0.4.1 tag: show **Sign out** for signed passkey sessions when the Docker overview is unavailable.

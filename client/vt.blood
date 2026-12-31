@@ -66,7 +66,8 @@ pub struct Utf {
 @derive(std.Json)
 pub struct Feed {
     pub state: State
-    pub bytes: Vec<u8>
+    pub bytes: Vec<u8> = []
+    pub data: Option<str> = .None
 }
 @derive(std.Json)
 pub struct Change {
@@ -457,10 +458,17 @@ priv fn decode(mut u: Utf, bytes: Vec<u8>) -> Vec<u32> {
     }
     out
 }
-pub fn feed(move input: Feed) -> Update {
+priv fn payload(data: Option<str>, move bytes: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    if data is .Some(encoded) {
+        return std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+    }
+    bytes
+}
+pub fn feed(move input: Feed) -> Update fails { std.Malformed } {
+    let raw = payload(input.data, move input.bytes)?
     let s = move input.state
     let effects = Effects {}
-    let codes = decode(mut s.utf, input.bytes)
+    let codes = decode(mut s.utf, raw)
     for c in codes { examine(mut s, mut effects, c) }
     if effects.append.len() > 2000 {
         let excess = effects.append.len() - 2000
@@ -664,19 +672,21 @@ pub struct StreamState {
 @derive(std.Json)
 pub struct StreamFeed {
     pub state: StreamState
-    pub bytes: Vec<u8>
+    pub bytes: Vec<u8> = []
+    pub data: Option<str> = .None
 }
 @derive(std.Json)
 pub struct StreamBatch {
     pub state: StreamState
     pub records: Vec<str>
 }
-pub fn frame_records(move e: StreamFeed) -> StreamBatch {
+pub fn frame_records(move e: StreamFeed) -> StreamBatch fails { std.Malformed } {
+    let raw = payload(e.data, move e.bytes)?
     let state = move e.state
     let rows: Vec<str> = []
     let text = std.text.Builder.new()
     text.push_str(state.pending)
-    let codes = decode(mut state.utf, e.bytes)
+    let codes = decode(mut state.utf, raw)
     for c in codes {
         if c == 10 { rows.push(text.to_str()); text.clear() }
         else { text.push_str(std.text.from_scalar(c)) }

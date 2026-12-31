@@ -54,7 +54,49 @@ priv fn counter(id: str, name: str, data: [u8]) -> Counter fails { std.json.Bad 
     Counter { name: name.clone(), id: id.clone(), usec: cpu/1000, memory: (used - std.num.min(used,cache))/1000, limit: .Some(mem.field("limit")?.as_u64()?) }
 }
 
-priv fn collect_server(socket: str) -> Snapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.json.Bad } {
+const STATS_PARALLEL: u64 = 4
+
+shareable service StatsSource {
+    fn fetch(socket: str, path: str) -> Option<Vec<u8>>;
+}
+
+layer StatsSource.Engine: StatsSource needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn fetch(socket: str, path: str) -> Option<Vec<u8>> {
+        engine_once(socket, path)
+    }
+}
+
+priv fn stats_path(id: str) -> str {
+    "/containers/$id/stats?stream=false&one-shot=true"
+}
+
+/// Results stay in container order and failed stats drop out like the sequential loop did.
+priv fn stats_counter(socket: str, id: str, name: str) -> Option<Counter> needs { StatsSource } {
+    let bytes = StatsSource.fetch(socket, stats_path(id)) ?? return .None
+    match try counter(id, name, bytes) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+priv fn collect_counters(socket: str, rows: Vec<Record>, limit: u64) -> Vec<Counter> needs { std.tasks.Tasks, StatsSource } {
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for c in rows {
+        if c.summary.state != "running" { continue }
+        ids.push(c.id.clone())
+        names.push(c.summary.name.clone())
+    }
+    let counters: Vec<Counter> = []
+    if ids.is_empty() { return counters }
+    let results = std.tasks.for_n_bounded(ids.len(), limit, { i => stats_counter(socket, ids[i], names[i]) })
+    for result in move results {
+        if result is .Some(c) { counters.push(c) }
+    }
+    counters
+}
+
+priv fn collect_server(socket: str) -> Snapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, StatsSource } fails { Problem, std.json.Bad } {
     let rows = records(socket)?
     let info = engine(socket,"/info",false)?
     let obj = std.json.Cursor.new(info)
@@ -64,12 +106,7 @@ priv fn collect_server(socket: str) -> Snapshot needs { std.sys.Unix, std.sys.Ne
     let images = resources("images",engine(socket,"/images/json",false)?,rows)?
     let volumes = resources("volumes",engine(socket,"/volumes",false)?,rows)?
     let networks = resources("networks",engine(socket,"/networks",false)?,rows)?
-    let counters: Vec<Counter> = []
-    for c in rows {
-        if c.summary.state != "running" { continue }
-        let bytes = engine(socket,"/containers/${c.id}/stats?stream=false&one-shot=true",false) ?? continue
-        counters.push(counter(c.id,c.summary.name,bytes) ?? continue)
-    }
+    let counters = collect_counters(socket, rows, STATS_PARALLEL)
     Snapshot { docker, cores, memory, images, volumes, networks, counters, containers: summaries(rows), stacks: remote_stacks(rows) }
 }
 

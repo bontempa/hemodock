@@ -87,8 +87,8 @@ function shell(root,c){
     if(!item.text)return false;
     send(item);return true;
   }
-  function write(bytes){
-    const {state,effects}=DockClient.run(11,{state:vt,bytes:Array.from(bytes)});
+  function write(data){
+    const {state,effects}=DockClient.run(11,{state:vt,data});
     vt=state;
     if(effects.clear)history=[];
     for(const line of effects.append)history.push(drawLine(line,-1));
@@ -117,7 +117,7 @@ function shell(root,c){
       toggle.disabled=kbd.disabled=keys.hidden=false;toggle.textContent='Disconnect';
       status.textContent=`${c.name} · ${vt.cols} × ${vt.rows}`;
       const opened=session;
-      stop=stream(opened.topic,{out(bytes){if(session===opened)write(bytes);},end(code){if(session===opened)close(code===143?'Disconnected · exit 143. Container processes may still be running.':`Terminal ended · exit ${code}`,false);},error(){if(session===opened)close('Connection lost.');}});
+      stop=stream(opened.topic,{out(data){if(session===opened)write(data);},end(code){if(session===opened)close(code===143?'Disconnected · exit 143. Container processes may still be running.':`Terminal ended · exit ${code}`,false);},error(){if(session===opened)close('Connection lost.');}});
       render();focus();
     }catch(e){close(e.message);}
   }
@@ -152,9 +152,9 @@ function readLive(path,names,status,onLine){
     if(closed)return;
     status.textContent=path==='follow'?'Waiting for logs…':'Reading processes…';
     stop=stream(topic,{
-      out(bytes){
+      out(data){
         if(closed)return;
-        const batch=DockClient.run(16,{state,bytes:Array.from(bytes)});state=batch.state;
+        const batch=DockClient.run(16,{state,data});state=batch.state;
         const records=[];
         for(const l of batch.records){let record;try{record=JSON.parse(l);}catch{continue;}records.push(record);}
         if(records.length)onLine(records);

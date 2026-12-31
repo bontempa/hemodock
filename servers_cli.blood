@@ -86,7 +86,7 @@ priv fn remote_args(args: Vec<str>) -> Remote fails { Usage } {
     r
 }
 
-priv fn command_servers(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals } fails { Problem, Usage, std.json.Bad } {
+priv fn command_servers(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, StatsSource } fails { Problem, Usage, std.json.Bad } {
     let args = s.rest.clone()
     let bad = Usage { message: "server list [--json] | add NAME USER HOST | edit NAME USER HOST | remove NAME | test NAME" }
     if args.is_empty() { fail bad }

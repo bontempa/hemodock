@@ -1,0 +1,52 @@
+namespace hemodock_client
+
+test "inventory polling follows only the active readable view" {
+    let base: Vec<str> = ["stacks", "containers", "images", "volumes", "networks", "history"]
+    assert inventory(Inventory { view: "images", base: base.clone(), limited: false }) == ["images"]
+    assert inventory(Inventory { view: "volumes", base: base.clone(), limited: false }) == ["volumes"]
+    assert inventory(Inventory { view: "networks", base: base.clone(), limited: false }) == ["networks"]
+    // History is an active inventory view, not a permanent extra read.
+    assert inventory(Inventory { view: "history", base: base.clone(), limited: false }) == ["history"]
+    // Stacks and containers arrive with the overview; custom/unknown views read no inventory.
+    assert inventory(Inventory { view: "stacks", base: base.clone(), limited: false }).is_empty()
+    assert inventory(Inventory { view: "containers", base: base.clone(), limited: false }).is_empty()
+    assert inventory(Inventory { view: "extra", base: base.clone(), limited: false }).is_empty()
+    assert inventory(Inventory { view: "", base: base.clone(), limited: false }).is_empty()
+    // Stack-limited accounts may read history only when history is active.
+    assert inventory(Inventory { view: "history", base: base.clone(), limited: true }) == ["history"]
+    assert inventory(Inventory { view: "images", base: base.clone(), limited: true }).is_empty()
+    assert inventory(Inventory { view: "containers", base: base.clone(), limited: true }).is_empty()
+    // A view outside the supplied navigation order is never requested.
+    assert inventory(Inventory { view: "history", base: ["stacks", "containers", "images"], limited: false }).is_empty()
+}
+
+test "inventory refresh requires an active visible signed online session" {
+    let start = Refresh { kind: "inventory", phase: "start", signed: true, online: true, hidden: false, active: false, pending: false, running: false }
+    assert refresh(start).run
+    let hidden = refresh(Refresh { kind: "inventory", phase: "start", signed: true, online: true, hidden: true, active: false, pending: false, running: false })
+    assert !hidden.run && !hidden.pending
+    let signed_out = refresh(Refresh { kind: "inventory", phase: "start", signed: false, online: true, hidden: false, active: false, pending: false, running: false })
+    assert !signed_out.run && !signed_out.pending
+    let offline = refresh(Refresh { kind: "inventory", phase: "start", signed: true, online: false, hidden: false, active: false, pending: false, running: false })
+    assert !offline.run && !offline.pending
+    let active = refresh(Refresh { kind: "inventory", phase: "start", signed: true, online: true, hidden: false, active: true, pending: false, running: false })
+    assert !active.run && active.pending
+    let finish = refresh(Refresh { kind: "inventory", phase: "finish", signed: true, online: true, hidden: false, active: false, pending: true, running: false })
+    assert finish.run && !finish.pending
+    let finish_hidden = refresh(Refresh { kind: "inventory", phase: "finish", signed: true, online: true, hidden: true, active: false, pending: true, running: false })
+    assert !finish_hidden.run && finish_hidden.pending
+    let finish_signed = refresh(Refresh { kind: "inventory", phase: "finish", signed: false, online: true, hidden: false, active: false, pending: true, running: false })
+    assert !finish_signed.run && finish_signed.pending
+    let finish_offline = refresh(Refresh { kind: "inventory", phase: "finish", signed: true, online: false, hidden: false, active: false, pending: true, running: false })
+    assert !finish_offline.run && finish_offline.pending
+}
+
+test "server and signout transitions still invalidate session generations" {
+    let value = Identity { event: "server", session: 1, revision: 1, signed: true, online: true, server: "one", selected: "two" }
+    let moved = identity(value)
+    assert moved.session == 2u64 && moved.revision == 2u64 && moved.server == "two"
+    let same = identity(Identity { event: "server", session: 1, revision: 1, signed: true, online: true, server: "one", selected: "one" })
+    assert same.session == 1u64 && same.revision == 1u64
+    let out = identity(Identity { event: "signout", session: 1, revision: 1, signed: true, online: true, server: "one", selected: "two" })
+    assert out.session == 2u64 && !out.signed && !out.online
+}

@@ -72,6 +72,40 @@ function exercise(wasm) {
   assert.equal(state.screen.lines.length, 3);
   assert.equal(state.screen.lines[0].length, 8);
 
+  // Base64 payloads include chunked Unicode identically to the legacy decimal arrays.
+  let encoded = run(10, {cols:10,rows:4}), legacy = run(10, {cols:10,rows:4});
+  const unicode = Buffer.from('A界é😀e\u0301');
+  for (const b of unicode) {
+    const chunk = Buffer.from([b]).toString('base64');
+    const r = run(11, {state:encoded,data:chunk}, true);
+    encoded = r.state;
+    legacy = run(11, {state:legacy,bytes:[b]}).state;
+  }
+  assert.deepEqual(encoded, legacy);
+  assert.equal(encoded.screen.lines[0].map(v => v.c).join('').trimEnd(), 'A界é😀e\u0301');
+  assert.equal(encoded.screen.lines[0][2].c, '');
+  const feedBoth = (bytes, short=false) => {
+    const data = Buffer.from(bytes).toString('base64');
+    const a = run(11, {state:encoded,data}, short), b = run(11, {state:legacy,bytes:[...Buffer.from(bytes)]});
+    assert.deepEqual(a.effects, b.effects);
+    encoded = a.state; legacy = b.state;
+  };
+  feedBoth('\x1b[2;1Habc\x1b[2D\x1b[@x');
+  feedBoth('\x1b[38;5;196;48;2;1;2;3mX', true);
+  feedBoth('\x1b[?1049h\x1b[?25l\x1b[?1h\x1b[?2004h\x1b[6n\x1b[5n');
+  feedBoth('\x1b[?1049l\x1b[?25h');
+  feedBoth([0xe2,0x82]); feedBoth([0x41,0xc0,0xaf]);
+  assert.deepEqual(encoded, legacy);
+  const empty = run(11, {state:legacy,data:''});
+  assert.deepEqual(empty.state, legacy);
+  assert.deepEqual(empty.effects, {append:[],drop:0,clear:false,replies:[]});
+  assert.equal(run(11, {state:legacy,data:'not base64!'}), null);
+  assert.equal(run(11, {state:legacy,data:'YQ'}), null);
+  assert.equal(run(16, {state:{},data:'***'}), null);
+  const fixtureBytes = Buffer.from(Array.from({length:4096}, (_,i) => i % 251));
+  const decimal = JSON.stringify({state:legacy,bytes:[...fixtureBytes]}), compact = JSON.stringify({state:legacy,data:fixtureBytes.toString('base64')});
+  assert.ok(compact.length * 2 < decimal.length, `base64 JSON ${compact.length} vs decimal ${decimal.length}`);
+
   let queue = {};
   const add = (e, short=false) => { queue = run(14,{queue,...e},short); };
   const next = (ack, short=false) => { const r=run(15,{queue,ack},short); queue=r.queue; return r.item; };
@@ -97,6 +131,18 @@ function exercise(wasm) {
   assert.deepEqual(frame(Buffer.concat([Buffer.from([0xbf]),Buffer.from('["界').subarray(0,3)])),[]);
   assert.deepEqual(frame(Buffer.concat([Buffer.from('["界').subarray(3),Buffer.from('"]\nBAD\n{"x":')])),['["界"]','BAD']);
   assert.deepEqual(frame('1}\n'),['{"x":1}']);
+  let stream64 = {};
+  const frame64 = (chunk, short=false) => {
+    const r = run(16, {state:stream64,data:Buffer.from(chunk).toString('base64')}, short);
+    stream64 = r.state;
+    return r.records;
+  };
+  assert.deepEqual(frame64([0xef,0xbb]), []);
+  assert.deepEqual(frame64(Buffer.concat([Buffer.from([0xbf]),Buffer.from('["界').subarray(0,3)])),[]);
+  assert.deepEqual(frame64(Buffer.concat([Buffer.from('["界').subarray(3),Buffer.from('"]\nBAD\n{"x":')]), true),['["界"]','BAD']);
+  assert.deepEqual(frame64('1}\n'),['{"x":1}']);
+  assert.deepEqual(stream64, stream);
+  assert.deepEqual(run(16, {state:{},data:''}).records, []);
   assert.equal(run(17,{existing:4999,added:10}),9);
   assert.deepEqual(run(18,{current:['demo warn','demo ready'],query:'warn',toggle:true},true),
     {snapshot:'current',change:true,paused:true,count:2,indexes:[0]});

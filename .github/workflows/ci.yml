@@ -122,6 +122,8 @@ jobs:
       - name: Run telemetry, fake Engine and loopback fixtures
         run: |
           node tests/telemetry.cjs out/client-v1.wasm
+          node tests/telemetry_inventory.cjs out/client-v1.wasm
+          python3 -B tests/servers_collect.py "$BINARY"
           python3 tests/integrations.py "$BINARY"
           python3 tests/lan.py "$BINARY"
           python3 tests/hostile.py "$BINARY"

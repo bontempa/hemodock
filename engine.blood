@@ -62,16 +62,17 @@ priv fn split_reply(raw: [u8], post: bool) -> Vec<u8> fails { Problem } {
     fail bad
 }
 
-priv fn engine(socket: str, path: str, post: bool) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
-    let raw = try {
-        let until = std.sys.Clock.now() + (if post { 300000000000u64 } else { 5000000000u64 })
-        let fd = std.sys.Unix.connect(socket)?
-        defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.set_nonblocking(fd, true)?
-        let ask = std.bytes.Bytes.new()
-        let method = if post { "POST" } else { "GET" }
-        ask.push_str("$method $path HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n")
-        let timeout = Problem { message: "Docker timed out" }
+priv fn request(path: str, post: bool) -> std.bytes.Bytes {
+    let ask = std.bytes.Bytes.new()
+    let method = if post { "POST" } else { "GET" }
+    ask.push_str("$method $path HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n")
+    ask
+}
+
+/// Shared by both connect helpers so one-shot replies keep the exact same deadline and framing.
+priv fn exchange(socket: str, fd: std.os.Fd, ask: std.bytes.Bytes, until: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let timeout = Problem { message: "Docker timed out" }
+    try {
         if !send_by(fd, ask, until)? { fail timeout }
         let got = std.bytes.Bytes.new()
         while true {
@@ -84,11 +85,49 @@ priv fn engine(socket: str, path: str, post: bool) -> Vec<u8> needs { std.sys.Un
         std.sys.IoError { kind, .. } => fail Problem { message: "cannot reach Docker at $socket: ${kind.message()}" }
         _ => ?
     }
-    let body = split_reply(raw.view_of(),post)?
+}
+
+priv fn finish(socket: str, raw: [u8], path: str, post: bool) -> Vec<u8> fails { Problem } {
+    let body = split_reply(raw,post)?
     if !post && !path.contains("/logs?") {
         let cursor = std.json.Cursor.new(body)
         cursor.skip_value() ?? fail Problem { message: BAD_REPLY }
         if !cursor.at_end() { fail Problem { message: BAD_REPLY } }
     }
     body
+}
+
+priv fn engine(socket: str, path: str, post: bool) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now() + (if post { 300000000000u64 } else { 5000000000u64 })
+    let ask = request(path, post)
+    let raw = try {
+        let fd = std.sys.Unix.connect(socket)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        exchange(socket, fd, ask, until)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot reach Docker at $socket: ${kind.message()}" }
+        _ => ?
+    }
+    finish(socket, raw.view_of(), path, post)?
+}
+
+/// A one-shot GET that can run on worker threads: Libc is shareable, unlike std.sys.Unix.
+priv fn engine_once(socket: str, path: str) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5000000000u64
+    let ask = request(path, false)
+    let raw = try {
+        let fd = std.os.unix_connect(socket)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        exchange(socket, fd, ask, until)?
+    } catch {
+        std.os.Errno { .. } => return .None
+        std.sys.IoError { .. } => return .None
+        Problem { .. } => return .None
+    }
+    match try finish(socket, raw.view_of(), path, false) {
+        .Ok(body) => .Some(body),
+        .Err(_) => .None,
+    }
 }

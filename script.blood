@@ -96,6 +96,8 @@ const SCRIPT: str = r##"<script>
     data = {};
     usage.clear();
     icons = {};
+    resetAppNotes();
+    refreshInventory = false;
     lastSeen = 0;
     job = dismissed = null;
     ask.close();
@@ -135,7 +137,7 @@ const SCRIPT: str = r##"<script>
     ])
       $(id).replaceChildren();
     for (const k of chartKeys) for (const prefix of ['', 'panel']) $(prefix + k).replaceChildren();
-    for (const v of base) text(tabs[v].lastChild, dash);
+    badges();
     $('gate').prepend($('harbour'));
     $('gate').hidden = false;
     if (HD.passkeyGate) { HD.passkeyGate(message); return; }
@@ -249,6 +251,7 @@ const SCRIPT: str = r##"<script>
       closePanel();
       ask.close();
       const fresh = view !== next || extra[next].hash !== location.hash;
+      if (view !== next) viewEpoch++;
       view = next;
       extra[next].hash = location.hash;
       for (const v of views) {
@@ -274,8 +277,10 @@ const SCRIPT: str = r##"<script>
       closePanel();
       selected = name;
     }
-    if (view !== next) {
+    const switched = view !== next;
+    if (switched) {
       view = next;
+      viewEpoch++;
       chip = view === 'containers' ? wanted : 0;
       wanted = 0;
       placed.clear();
@@ -294,6 +299,8 @@ const SCRIPT: str = r##"<script>
       'Find ' + (view === 'history' ? 'an action' : view === 'images' ? 'an image' : 'a ' + view.slice(0, -1)) + '…';
     $('overview').hidden = view !== 'stacks';
     render();
+    // Navigation lazily loads only the newly active inventory view.
+    if (switched) requestInventory();
   }
   function requestClose() {
     if (history.state?.drawer) history.back();
@@ -345,7 +352,7 @@ const SCRIPT: str = r##"<script>
     placed.clear();
     render();
   };
-  $('reload').onclick = () => poll();
+  $('reload').onclick = () => reload();
   document.addEventListener('keydown', (e) => {
     if (!started) return;
     const effect = DockClient.run(178, {key:e.key || '', signed, confirming:ask.open, modified:e.ctrlKey || e.altKey || e.metaKey,
@@ -642,17 +649,77 @@ const SCRIPT: str = r##"<script>
     apply(initial);
   }
   // Feed status is separate from the Engine state and never enables an action.
+  const healthApps = new Set(['plex', 'jellyfin', 'sonarr', 'radarr', 'prowlarr', 'nzbget']);
+  let appFeeds = new WeakMap(),
+    appCache = new Map();
+  function resetAppNotes() {
+    appFeeds = new WeakMap();
+    appCache.clear();
+  }
   function appNote(node, name) {
-    const feed = data.app_health, local = at => at == null ? null : date(at);
-    const status = DockClient.run(75, {name, online, feed: feed && {
-      state: feed.state, checked: local(feed.at), apps: (feed.apps || []).map(app => ({...app, last_ok:local(app.last_ok)}))
-    }});
+    const feed = data.app_health;
+    if (!name || !feed || feed.state === 'disabled') {
+      if (node.appStamp !== 'empty') {
+        node.appStamp = 'empty';
+        node.className = 'app-note dim';
+        text(node, '');
+      }
+      return;
+    }
+    let index = appFeeds.get(feed);
+    const apps = feed.apps || [];
+    if (!index || index.state !== feed.state || index.at !== feed.at || index.apps !== apps || index.len !== apps.length) {
+      const byName = new Map();
+      for (const app of apps) {
+        let list = byName.get(app.name);
+        if (!list) byName.set(app.name, list = []);
+        list.push(app);
+      }
+      index = { state:feed.state, at:feed.at, apps, len:apps.length, byName,
+        checked:feed.at == null ? null : date(feed.at), inputs:new Map() };
+      appFeeds.set(feed, index);
+    }
+    const raw = index.byName.get(name) || [];
+    if (!raw.length && !healthApps.has(name)) {
+      if (node.appStamp !== 'empty') {
+        node.appStamp = 'empty';
+        node.className = 'app-note dim';
+        text(node, '');
+      }
+      return;
+    }
+    const stamp = [name, online ? 1 : 0, feed.state, index.checked ?? '', raw.length ? JSON.stringify(raw) : ''].join('|');
+    if (node.appStamp === stamp) return;
+    let status = appCache.get(stamp);
+    if (!status) {
+      const cached = index.inputs.get(name);
+      let local = cached && cached.key === stamp ? cached.apps : null;
+      if (!local) {
+        local = raw.map(app => ({ ...app, last_ok:app.last_ok == null ? null : date(app.last_ok) }));
+        index.inputs.set(name, { key:stamp, apps:local });
+      }
+      status = DockClient.run(75, { name, online, feed:{ state:feed.state, checked:index.checked, apps:local } });
+      if (appCache.size >= 512) appCache.delete(appCache.keys().next().value);
+      appCache.set(stamp, status);
+    }
+    node.appStamp = stamp;
     node.className = 'app-note ' + (status.hot ? 'hot' : 'dim');
     text(node, status.text);
   }
+  function badge(v, events) {
+    if (!tabs[v]?.lastChild) return;
+    const rows = v === 'history' ? (events === undefined ? timeline() : events) : data[v];
+    // Only show a count for data loaded in this session; missing views stay safe dashes.
+    text(tabs[v].lastChild, Array.isArray(rows) ? rows.length : dash);
+  }
+  function badges(events) {
+    for (const v of base) badge(v, events);
+  }
   function timeline() {
-    if (!data.history && !data.observations?.length) return data.history;
-    const rows = [...(data.history || []), ...(data.observations || [])];
+    const history = Array.isArray(data.history) ? data.history : [];
+    const observations = Array.isArray(data.observations) ? data.observations : [];
+    if (!data.history && !observations.length) return data.history;
+    const rows = [...history, ...observations];
     return DockClient.run(2, rows.map(x => x.at)).map(i => rows[i]);
   }
   function comparison(x) {
@@ -1011,7 +1078,7 @@ const SCRIPT: str = r##"<script>
       return;
     }
     const events = timeline();
-    for (const v of base) text(tabs[v].lastChild, (v === 'history' ? events : data[v])?.length ?? dash);
+    badges(events);
     const all = view === 'history' ? events : data[view],
       q = lower(filter.value.trim()),
       cs = data.containers || [];
@@ -1106,9 +1173,19 @@ const SCRIPT: str = r##"<script>
   }
   let again = false,
     inventory = false,
-    refreshInventory = false;
+    refreshInventory = false,
+    viewEpoch = 0;
   function refreshDecision(kind, phase, active, pending, running = false) {
     return DockClient.run(53, {kind, phase, active, pending, running, hidden: !!document.hidden, signed, online});
+  }
+  function requestInventory() {
+    if (!started || document.hidden || !signed || !online) return;
+    if (inventory) { refreshInventory = true; return; }
+    loadInventory(session);
+  }
+  function reload() {
+    if (inventory) refreshInventory = true;
+    poll();
   }
   async function syncLogout() {
     if (!HD.passkeyGate) return;
@@ -1168,24 +1245,26 @@ const SCRIPT: str = r##"<script>
     refreshInventory = next.pending;
     if (!next.run) return;
     inventory = true;
+    const epoch = viewEpoch;
     try {
-      // Serialize inventory reads to avoid queueing several calls on the host.
+      // Serialize active-view inventory reads to avoid queueing several calls on the host.
       for (const v of DockClient.run(54, {view, base, limited: !!data.limited})) {
-        if (document.hidden || key !== session) break;
+        if (document.hidden || key !== session || epoch !== viewEpoch || v !== view) break;
         try {
           const items = await api('/api/' + v);
-          if (key !== session) return;
+          // A reply is stale when the session or active view changed while it ran.
+          if (key !== session || epoch !== viewEpoch || v !== view) return;
           const loaded = v === 'images'
             ? DockClient.run(183, items.map(x => ({size:x.size ?? 0}))).map(i => items[i])
             : items;
           if (v !== 'history' || JSON.stringify(loaded) !== JSON.stringify(data[v])) data[v] = loaded;
           data[v + 'Error'] = '';
         } catch (e) {
-          if (key !== session) return;
+          if (key !== session || epoch !== viewEpoch || v !== view) return;
           data[v + 'Error'] = e.message;
         }
-        if (v === view) render();
-        else text(tabs[v].lastChild, (v === 'history' ? timeline() : data[v])?.length ?? '–');
+        render();
+        badge(v);
       }
     } finally {
       inventory = false;
@@ -1590,6 +1669,8 @@ const SCRIPT: str = r##"<script>
       closePanel();
       data = {};
       usage.clear();
+      resetAppNotes();
+      refreshInventory = false;
       lastSeen = 0;
       if (extra[view]) extra[view].hash = null;
       change();
@@ -1597,7 +1678,7 @@ const SCRIPT: str = r##"<script>
     },
     get signed() { return signed; },
     can: (what) => !!data[{ act: 'actions', manage: 'manage', shell: 'shell' }[what] + '_allowed'],
-    refresh: () => poll(),
+    refresh: () => reload(),
     go: (hash) => { location.hash = hash; },
     act: (action, kind, name) => confirmAction(action, kind, name),
     addView(v) {
@@ -1621,7 +1702,7 @@ const SCRIPT: str = r##"<script>
         return;
       }
       if (started) return;
-      $('reload').onclick = () => poll();
+      $('reload').onclick = () => reload();
       text($('offline'), '');
       started = true;
       const cadence = DockClient.run(56, {});

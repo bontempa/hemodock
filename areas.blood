@@ -89,7 +89,7 @@ priv fn is_area(word: str) -> bool {
 }
 
 /// `s.cmd` is the first word and `s.rest` everything after it.
-priv fn area_command(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty } fails { Problem, Usage, std.json.Bad } {
+priv fn area_command(s: Settings) needs { TransferIO, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, Journal, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.tasks.Tasks, StatsSource } fails { Problem, Usage, std.json.Bad } {
     match s.cmd {
         "transfer" => transfer_worker(s)?
         "file" => command_files(s)?

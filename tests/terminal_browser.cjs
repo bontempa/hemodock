@@ -116,6 +116,14 @@ async function packaged(binary) {
     const click=label=>page.getByRole('button',{name:label,exact:true}).click();
     const see=(where,text)=>page.locator(where).getByText(text,{exact:false}).first().waitFor();
     await page.goto(origin+mount+'#containers');
+    await page.evaluate(()=>{
+      const run=DockClient.run;
+      window.vtRequests=[];
+      DockClient.run=(op,value)=>{
+        if(op===11||op===16)window.vtRequests.push({op,data:typeof value.data,bytes:Object.hasOwn(value,'bytes')});
+        return run(op,value);
+      };
+    });
     await page.getByRole('link',{name,exact:true}).click();await click('Terminal');await click('Connect');
     await wait(()=>streams.has('term1'));
     const payload=Buffer.from('界\x1b[?2004h\x1b[6n');
@@ -158,6 +166,10 @@ async function packaged(binary) {
     const sample={time:1000,incoming:0,outgoing:10,read:0,written:0,processes:[['1','fake','1','2','example process']]};
     out('ps',JSON.stringify(sample)+'\n'+JSON.stringify({...sample,time:2000,incoming:2048,outgoing:0})+'\n');
     await see('.hd-console','example process');await see('.hd-rates','/s');
+    const vtRequests=await page.evaluate(()=>window.vtRequests);
+    assert.ok(vtRequests.some(r=>r.op===11),'terminal stream fed the client');
+    assert.ok(vtRequests.some(r=>r.op===16),'log stream fed the client');
+    assert.ok(vtRequests.every(r=>r.data==='string'&&!r.bytes),'stream bytes cross the client ABI as base64 strings');
     assert.equal(wasmRequests,1);assert.deepEqual(issues,[]);
     console.log('PASS packaged Chromium terminal: split SSE bytes, queued wire order, resize, session reset, pause/filter/download, process rates');
   }finally{

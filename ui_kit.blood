@@ -39,11 +39,11 @@ button.danger,button.danger:hover:enabled{background:color-mix(in srgb,var(--red
       (document.querySelector('dialog[open]') || document.body).append(n);
       setTimeout(() => n.remove(), bad ? 6000 : 2600);
     },
-    // Event stream. Handlers: out(Uint8Array), end(code), and any other event by name (parsed JSON).
+    // Event stream. Handlers: out(base64 string), end(code), and any other event by name (parsed JSON).
     // Returns a function that closes it. Browsers allow about six connections, so close what is not on screen.
     stream(topic, on) {
       const s = new EventSource('/api/stream?topic=' + encodeURIComponent(topic));
-      s.addEventListener('out', (e) => on.out?.(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0))));
+      s.addEventListener('out', (e) => on.out?.(e.data));
       s.addEventListener('end', (e) => {
         s.close();
         on.end?.(JSON.parse(e.data).code);
