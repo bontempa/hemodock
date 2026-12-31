@@ -63,6 +63,13 @@ priv fn term_targets(rows: str, marker: str) -> Vec<str> {
 const TERM_HELPER_TAG: str = "hemodock-helper:1"
 const TERM_DISPOSABLE: str = "io.hemodock.terminal.cancel"
 const TERM_ADAPTER: str = "io.hemodock.terminal.adapter"
+const TERM_CLEANUP: str = "io.hemodock.terminal.cleanup"
+const TERM_STOP_CAP_NS: u64 = 7200000000
+const TERM_SELECT_NS: u64 = 1200000000
+const TERM_REMOVE_NS: u64 = 1000000000
+
+@derive(Copy)
+priv enum TermCleanup { Selected, NoTargets, Unavailable, Incomplete }
 
 priv struct TermBinding { started: str, ns: str, user: str }
 
@@ -228,42 +235,111 @@ priv fn term_unshared(socket: str, container: str, image: str, until: u64, own: 
     true
 }
 
-priv fn term_remove_helper(socket: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn term_remove_helper(socket: str, id: str, cap: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let until = now+TERM_REMOVE_NS
+    if until > cap { until = cap }
+    if until <= now { return }
     let fd = std.sys.Unix.connect(socket) ?? return
     defer std.sys.Net.close_quiet(move fd)
     let raw = std.bytes.Bytes.new()
     // Never force-remove anything. Running helpers have their own short alarm
     // and AutoRemove; DELETE handles known helpers that never started.
-    term_http(fd,"/containers/$id","",false,mut raw,"DELETE",std.sys.Clock.now()+1000000000) ?? return
+    term_http(fd,"/containers/$id","",false,mut raw,"DELETE",until) ?? return
 }
 
-priv fn term_stop(socket: str, container: str, binding: Option<TermBinding>, marker: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(pin) = binding else { return }
-    let until = std.sys.Clock.now()+5000000000
-    if marker.is_empty() || term_binding_time(socket,container,until) != pin.started { return }
-    let image = term_helper_image(socket,until)
-    if image.is_empty() || !term_unshared(socket,container,image,until) { return }
+// A lost create response leaves no ID. Only a unique cleanup label can narrow
+// the search, and that label is not ownership proof on its own: require one
+// exact candidate, then verify its immutable ID, image and full helper
+// envelope before deleting by immutable ID. Never DELETE by name or label.
+priv fn term_unknown_safe(info: Vec<u8>, id: str, container: str, image: str, pin: TermBinding, marker: str, cleanup: str) -> bool {
+    let c = std.json.Cursor.new(info)
+    if (c.str_or("Id","") ?? "") != id || (c.str_or("Image","") ?? "") != image { return false }
+    let config = c.field("Config") ?? return false
+    if (config.str_or("User","") ?? "") != pin.user { return false }
+    let entry = (config.field("Entrypoint") ?? return false).decode<Vec<str>>() ?? return false
+    let cmd = (config.field("Cmd") ?? return false).decode<Vec<str>>() ?? return false
+    let env = (config.field("Env") ?? return false).decode<Vec<str>>() ?? return false
+    let labels = config.field("Labels") ?? return false
+    if entry != ["/usr/local/bin/hd-terminal"] || cmd != ["HD_SESSION=$marker"] { return false }
+    if !env.contains("HD_PID_NS=${pin.ns}") { return false }
+    if (labels.str_or(TERM_ADAPTER,"") ?? "") != "1" || (labels.str_or(TERM_CLEANUP,"") ?? "") != cleanup { return false }
+    let host = c.field("HostConfig") ?? return false
+    let mode = (host.field("PidMode") ?? return false).as_str() ?? return false
+    if mode != "container:$container" { return false }
+    if (host.str_or("NetworkMode","") ?? "") != "none" || (host.str_or("IpcMode","") ?? "") != "none" ||
+       (host.str_or("CgroupnsMode","") ?? "") != "private" { return false }
+    if !((host.field("ReadonlyRootfs") ?? return false).as_bool() ?? false) ||
+       !((host.field("AutoRemove") ?? return false).as_bool() ?? false) ||
+       ((host.field("Privileged") ?? return false).as_bool() ?? true) { return false }
+    let cap = (host.field("CapDrop") ?? return false).decode<Vec<str>>() ?? return false
+    let sec = (host.field("SecurityOpt") ?? return false).decode<Vec<str>>() ?? return false
+    cap == ["ALL"] && (sec == ["no-new-privileges"] || sec == ["no-new-privileges:true"])
+}
+
+priv fn term_remove_unknown_helper(socket: str, cleanup: str, container: str, image: str, pin: TermBinding, marker: str, cap: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let until = now+TERM_REMOVE_NS
+    if until > cap { until = cap }
+    if until <= now { return }
+    let filter = "%7B%22label%22%3A%5B%22$TERM_CLEANUP%3D$cleanup%22%5D%7D"
+    let raw = term_get(socket,"/containers/json?all=1&filters=$filter",until) ?? return
+    let rows = std.json.Cursor.new(raw)
+    let found = ""
+    let count: u64 = 0
+    while (rows.next_elem() ?? return) is .Some(row) {
+        count += 1
+        if count > 8 { return }
+        let id = row.str_or("Id","") ?? return
+        if !is_container_id(id) || id == container || !found.is_empty() { return }
+        found = id
+    }
+    if count != 1 || found.is_empty() { return }
+    let info = term_get(socket,"/containers/$found/json",until) ?? return
+    if !term_unknown_safe(info,found,container,image,pin,marker,cleanup) { return }
+    term_remove_helper(socket,found,until)
+}
+
+priv fn term_stop(socket: str, container: str, binding: Option<TermBinding>, marker: str) -> TermCleanup needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(pin) = binding else { return .Unavailable }
+    let cap = std.sys.Clock.now()+TERM_STOP_CAP_NS
+    let launch_until = cap-TERM_SELECT_NS
+    if marker.is_empty() || term_binding_time(socket,container,launch_until) != pin.started { return .Unavailable }
+    let image = term_helper_image(socket,launch_until)
+    if image.is_empty() || !term_unshared(socket,container,image,launch_until) { return .Unavailable }
+    let cleanup = random_hex() ?? return .Incomplete
     let env: Vec<str> = ["HD_PID_NS=${pin.ns}"]
     let entry: Vec<str> = ["/usr/local/bin/hd-terminal"]
     let cmd: Vec<str> = ["HD_SESSION=$marker"]
-    let data = "{\"Image\":${std.json.encode(image)},\"User\":${std.json.encode(pin.user)},\"Entrypoint\":${std.json.encode(entry)},\"Cmd\":${std.json.encode(cmd)},\"Env\":${std.json.encode(env)},\"Labels\":{\"$TERM_ADAPTER\":\"1\"},\"Healthcheck\":{\"Test\":[\"NONE\"]},\"OpenStdin\":true,\"StdinOnce\":true,\"Tty\":false,\"AttachStdin\":true,\"AttachStdout\":true,\"HostConfig\":{\"PidMode\":\"container:$container\",\"NetworkMode\":\"none\",\"IpcMode\":\"none\",\"CgroupnsMode\":\"private\",\"ReadonlyRootfs\":true,\"AutoRemove\":true,\"CapDrop\":[\"ALL\"],\"SecurityOpt\":[\"no-new-privileges\"],\"PidsLimit\":16,\"Memory\":33554432,\"MemorySwap\":33554432,\"Ulimits\":[{\"Name\":\"nofile\",\"Soft\":16384,\"Hard\":16384}],\"LogConfig\":{\"Type\":\"none\"}}}"
-    let made = term_post(socket,"/containers/create",data,until) ?? return
-    let id = std.json.Cursor.new(std.bytes.of_str(made)).str_or("Id","") ?? return
-    if !is_container_id(id) || id == container { return }
-    defer term_remove_helper(socket,id)
-    let fd = std.sys.Unix.connect(socket) ?? return
+    let data = "{\"Image\":${std.json.encode(image)},\"User\":${std.json.encode(pin.user)},\"Entrypoint\":${std.json.encode(entry)},\"Cmd\":${std.json.encode(cmd)},\"Env\":${std.json.encode(env)},\"Labels\":{\"$TERM_ADAPTER\":\"1\",\"$TERM_CLEANUP\":\"$cleanup\"},\"Healthcheck\":{\"Test\":[\"NONE\"]},\"OpenStdin\":true,\"StdinOnce\":true,\"Tty\":false,\"AttachStdin\":true,\"AttachStdout\":true,\"HostConfig\":{\"PidMode\":\"container:$container\",\"NetworkMode\":\"none\",\"IpcMode\":\"none\",\"CgroupnsMode\":\"private\",\"ReadonlyRootfs\":true,\"AutoRemove\":true,\"CapDrop\":[\"ALL\"],\"SecurityOpt\":[\"no-new-privileges\"],\"PidsLimit\":16,\"Memory\":33554432,\"MemorySwap\":33554432,\"Ulimits\":[{\"Name\":\"nofile\",\"Soft\":16384,\"Hard\":16384}],\"LogConfig\":{\"Type\":\"none\"}}}"
+    let made = try term_post(socket,"/containers/create",data,launch_until)
+    let .Ok(body) = move made else { term_remove_unknown_helper(socket,cleanup,container,image,pin,marker,cap); return .Incomplete }
+    let id = std.json.Cursor.new(std.bytes.of_str(body)).str_or("Id","") ?? ""
+    if !is_container_id(id) || id == container {
+        term_remove_unknown_helper(socket,cleanup,container,image,pin,marker,cap)
+        return .Incomplete
+    }
+    defer term_remove_helper(socket,id,cap)
+    let fd = std.sys.Unix.connect(socket) ?? return .Incomplete
     defer std.sys.Net.close_quiet(move fd)
     let raw = std.bytes.Bytes.new()
-    term_http(fd,"/containers/$id/attach?stream=1&stdin=1&stdout=1&stderr=0","",true,mut raw,"POST",until) ?? return
-    let _ = term_post(socket,"/containers/$id/start","{}",until) ?? return
+    term_http(fd,"/containers/$id/attach?stream=1&stdin=1&stdout=1&stderr=0","",true,mut raw,"POST",launch_until) ?? return .Incomplete
+    let _ = term_post(socket,"/containers/$id/start","{}",launch_until) ?? return .Incomplete
+    // Launch and selection are separate bounded phases inside one absolute
+    // monotonic cap. The reserved window lets the helper snapshot, final
+    // identity checks and one selection write finish before the helper's own
+    // 5 s selection alarm.
+    let now = std.sys.Clock.now()
+    let select_until = now+TERM_SELECT_NS
+    if select_until > cap { select_until = cap }
     let snapshot = std.bytes.Bytes.new()
     let received: u64 = raw.len()
     while received <= 1048576 {
         while raw.len() >= 8 {
             let bytes = raw.view_of()
-            if !term_stdout_header(bytes) { return }
+            if !term_stdout_header(bytes) { return .Incomplete }
             let len = term_frame_len(bytes)
-            if len > 1048576 { return }
+            if len > 1048576 { return .Incomplete }
             if raw.len() < len+8 { break }
             snapshot.push_bytes(bytes[8..len+8])
             raw.consume(len+8)
@@ -271,29 +347,31 @@ priv fn term_stop(socket: str, container: str, binding: Option<TermBinding>, mar
         // The helper does not close stdout until it has read a selection.
         // Wait for its explicit end record and refuse incomplete Docker frames.
         if raw.len() == 0 && snapshot.len() >= 2 {
-            let rows = snapshot.to_str() ?? return
+            let rows = snapshot.to_str() ?? return .Incomplete
             if rows == ".\n" || rows.ends_with("\n.\n") {
                 let pids = term_targets(rows,marker)
-                if pids.is_empty() || pids.len() > 4096 { return }
-                if term_binding_time(socket,container,until) != pin.started || !term_unshared(socket,container,image,until,id) { return }
+                if pids.len() > 4096 { return .Incomplete }
+                if pids.is_empty() { return .NoTargets }
+                if term_binding_time(socket,container,select_until) != pin.started || !term_unshared(socket,container,image,select_until,id) { return .Incomplete }
                 let reply = std.bytes.Bytes.new()
                 for pid in pids {
                     if reply.len() > 0 { reply.push_str(" ") }
                     reply.push_str(pid)
                 }
                 reply.push_str("\n")
-                if !(send_by(fd,reply,until) ?? false) { return }
+                if !(send_by(fd,reply,select_until) ?? false) { return .Incomplete }
                 // Keep stdin attached until the helper exits, without retrying
                 // or treating a transport close as proof of signal delivery.
-                if ready_by(fd,.Readable,until) ?? false {
-                    let _ = std.sys.Net.recv_upto(fd,mut raw,4096) ?? return
+                if ready_by(fd,.Readable,select_until) ?? false {
+                    let _ = std.sys.Net.recv_upto(fd,mut raw,4096) ?? 0
                 }
-                return
+                return .Selected
             }
         }
-        if !(ready_by(fd,.Readable,until) ?? false) { return }
-        let n = std.sys.Net.recv_upto(fd,mut raw,32768) ?? return
-        if n == 0 { return }
+        if !(ready_by(fd,.Readable,select_until) ?? false) { return .Incomplete }
+        let n = std.sys.Net.recv_upto(fd,mut raw,32768) ?? return .Incomplete
+        if n == 0 { return .Incomplete }
         received += n
     }
+    .Incomplete
 }

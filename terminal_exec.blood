@@ -178,7 +178,13 @@ priv fn term_exec(s: Settings, opt: TermOpen, bridge: bool) -> u8 needs { std.sy
     let got = std.bytes.Bytes.new()
     let opened = try term_connect(fd,s.socket,container,opt,marker,mut got)
     let recorded = try end_turn(s.state,turn,opened.is_ok())
-    let .Ok(id) = opened else { term_stop(s.socket,container,binding,marker); fail bad }
+    let .Ok(id) = opened else {
+        let cleanup = term_stop(s.socket,container,binding,marker)
+        if cleanup is .Incomplete && !bridge {
+            std.sys.Stdio.eprintln("hemodock: terminal cleanup incomplete; container processes may still be running")
+        }
+        fail bad
+    }
     let result = try {
         if recorded is .Err(e) { fail e.clone() }
         if live {
@@ -195,8 +201,14 @@ priv fn term_exec(s: Settings, opt: TermOpen, bridge: bool) -> u8 needs { std.sy
             std.sys.Clock.sleep(std.time.Duration { ns: 30000000 })
         }
     }
-    term_stop(s.socket,container,binding,marker)
-    if !bridge { std.sys.Stdio.eprintln("hemodock: terminal disconnected; container processes may still be running") }
+    let cleanup = term_stop(s.socket,container,binding,marker)
+    if !bridge {
+        if cleanup is .Incomplete {
+            std.sys.Stdio.eprintln("hemodock: terminal cleanup incomplete; container processes may still be running")
+        } else {
+            std.sys.Stdio.eprintln("hemodock: terminal disconnected; container processes may still be running")
+        }
+    }
     if result is .Err(e) { fail e.clone() }
     143
 }

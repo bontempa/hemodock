@@ -129,6 +129,7 @@ jobs:
           python3 -B tests/passkey.py "$BINARY"
           python3 -B tests/browse_bridge.py "$BINARY" out/hd-browse
           python3 -B tests/terminal_cleanup.py "$BINARY"
+          python3 -B tests/terminal_lifecycle.py "$BINARY"
       - name: Verify theme, log filters and embedded assets in Chromium
         if: matrix.target == 'linux-x86_64'
         run: |
